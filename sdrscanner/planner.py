@@ -48,7 +48,7 @@ def usable_half_span(sample_rate: float) -> float:
 
 
 def _edges(ch: ChannelConfig) -> tuple[float, float]:
-    return ch.frequency - ch.bandwidth / 2.0, ch.frequency + ch.bandwidth / 2.0
+    return ch.passband()
 
 
 def _dc_clearance(center: float, channels: Sequence[ChannelConfig]) -> float:

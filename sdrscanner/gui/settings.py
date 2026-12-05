@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import (
-    MAX_SCAN_BUSY, MAX_SCAN_DWELL, MAX_SCAN_LISTEN, MAX_SCAN_SETTLE_MS, MIN_SCAN_LISTEN, RTL_SAMPLE_RATES,
+    MAX_PRIORITY_INTERVAL, MAX_SCAN_BUSY, MAX_SCAN_DWELL, MAX_SCAN_LISTEN, MAX_SCAN_SETTLE_MS, MIN_SCAN_LISTEN, RTL_SAMPLE_RATES,
     SOURCE_FILE, SOURCE_RTLSDR, SOURCE_RTLTCP, AppConfig,
 )
 from ..sources import inspect_iq_file, list_rtlsdr_devices
@@ -102,7 +102,7 @@ class SettingsDialog(QDialog):
         self.ppm.setValue(r.ppm)
         self.auto_center = QCheckBox("Choose centre frequency automatically")
         self.auto_center.setChecked(r.auto_center)
-        self.manual_center = QDoubleSpinBox(decimals=4, minimum=24, maximum=2200, suffix=" MHz")
+        self.manual_center = QDoubleSpinBox(decimals=4, minimum=0.1, maximum=2200, suffix=" MHz")
         self.manual_center.setValue(r.manual_center / 1e6)
         self.auto_center.toggled.connect(lambda v: self.manual_center.setEnabled(not v))
         self.manual_center.setEnabled(not r.auto_center)
@@ -113,6 +113,27 @@ class SettingsDialog(QDialog):
         f.addRow("Frequency correction", self.ppm)
         f.addRow("", self.auto_center)
         f.addRow("Manual centre", self.manual_center)
+        self.direct = QComboBox()
+        for label, key in (("Off", "off"), ("I branch", "i"), ("Q branch (RTL-SDR Blog V3)", "q"),
+                           ("Automatic: Q branch below 24 MHz", "auto")):
+            self.direct.addItem(label, key)
+        self.direct.setCurrentIndex(max(0, self.direct.findData(r.direct_sampling)))
+        self.direct.setToolTip("Direct sampling receives HF (about 0.5-28.8 MHz) without an upconverter, on "
+                               "dongles wired for it such as the RTL-SDR Blog V3 (Q branch). Automatic "
+                               "switches it on only for tunings below 24 MHz, so HF and VHF can be scanned "
+                               "together. The RTL-SDR Blog V4 has an upconverter built in and needs none of this.")
+        self.upconv = QDoubleSpinBox(decimals=3, minimum=0, maximum=2000, singleStep=1, suffix=" MHz")
+        self.upconv.setSpecialValueText("none")
+        self.upconv.setValue(r.upconverter_hz / 1e6)
+        self.upconv.setToolTip("Offset of an external upconverter (e.g. 125 MHz for a Ham It Up). Enter the "
+                               "real frequencies; the dongle is tuned this much higher.")
+        self.bias = QCheckBox("Bias tee: power an LNA or active antenna")
+        self.bias.setChecked(r.bias_tee)
+        self.bias.setToolTip("Puts about 4.5 V on the antenna connector (RTL-SDR Blog dongles). Only use it "
+                             "with equipment made to be powered this way: a DC short can damage the dongle.")
+        f.addRow("Direct sampling (HF)", self.direct)
+        f.addRow("Upconverter offset", self.upconv)
+        f.addRow("", self.bias)
 
         sc = cfg.scan
         scan = QGroupBox("Scanning (channels too far apart for one tuning)")
@@ -142,14 +163,22 @@ class SettingsDialog(QDialog):
         self.scan_settle.setValue(int(round(sc.settle_ms)))
         self.scan_settle.setToolTip("Samples thrown away after each retune while the tuner settles and old "
                                     "samples drain (automatic: 50 ms for USB, 150 ms for rtl_tcp)")
+        self.scan_prio = QDoubleSpinBox(decimals=1, minimum=0.0, maximum=MAX_PRIORITY_INTERVAL, singleStep=0.5,
+                                        suffix=" s")
+        self.scan_prio.setSpecialValueText("off")
+        self.scan_prio.setValue(sc.priority_interval)
+        self.scan_prio.setToolTip("While the scanner is elsewhere - even staying on a busy set - it briefly "
+                                  "checks the sets with priority (★) channels this often, and stays there if "
+                                  "one is active. The interrupted transmission continues afterwards.")
         f = QFormLayout(scan)
         f.addRow("", self.scan_enabled)
         f.addRow("Time per set (scan speed)", self.scan_listen)
         f.addRow("Dwell after a transmission", self.scan_dwell)
         f.addRow("Leave a busy set after", self.scan_busy)
+        f.addRow("Check priority channels every", self.scan_prio)
         f.addRow("Retune settle time", self.scan_settle)
 
-        behaviour = QGroupBox("Priority and alerts")
+        behaviour = QGroupBox("Squelch, priority and alerts")
         self.duck = QDoubleSpinBox(decimals=0, minimum=-60, maximum=0, suffix=" dB")
         self.duck.setValue(cfg.priority_duck_db)
         self.duck.setToolTip("How much quieter other channels become while a priority channel is active "
@@ -158,7 +187,13 @@ class SettingsDialog(QDialog):
         self.alert_popup.setChecked(cfg.alert_popup)
         self.alert_sound = QCheckBox("Play the system alert sound")
         self.alert_sound.setChecked(cfg.alert_sound)
+        self.prebuffer = QCheckBox("Keep the start of tone-squelched transmissions")
+        self.prebuffer.setChecked(cfg.tone_prebuffer)
+        self.prebuffer.setToolTip("While a channel's CTCSS/DCS tone is being checked (about 0.3 s), its audio is "
+                                  "kept and played once the tone matches, so the first words are not lost. "
+                                  "Such channels are then heard that much later.")
         f = QFormLayout(behaviour)
+        f.addRow("Tone squelch", self.prebuffer)
         f.addRow("Other channels during priority", self.duck)
         f.addRow("Alert channels", self.alert_popup)
         f.addRow("", self.alert_sound)
@@ -239,7 +274,7 @@ class SettingsDialog(QDialog):
         """Write the dialog values back. Returns True if a restart is needed."""
         r = self.cfg.radio
         before = (r.source, r.device_index, r.tcp_host, r.tcp_port, r.file_path,
-                  r.file_center, r.file_rate, r.sample_rate, r.file_loop)
+                  r.file_center, r.file_rate, r.sample_rate, r.file_loop, r.direct_sampling, r.upconverter_hz)
         r.source = self.source.currentData()
         r.device_index = self.device_index.value()
         r.tcp_host = self.host.text().strip() or "127.0.0.1"
@@ -258,12 +293,17 @@ class SettingsDialog(QDialog):
         self.cfg.priority_duck_db = self.duck.value()
         self.cfg.alert_popup = self.alert_popup.isChecked()
         self.cfg.alert_sound = self.alert_sound.isChecked()
+        self.cfg.tone_prebuffer = self.prebuffer.isChecked()
         sc = self.cfg.scan
         sc.enabled = self.scan_enabled.isChecked()
         sc.listen_time = self.scan_listen.value()
         sc.dwell_time = self.scan_dwell.value()
         sc.max_dwell = self.scan_busy.value()
         sc.settle_ms = float(self.scan_settle.value())
+        sc.priority_interval = self.scan_prio.value()
+        r.direct_sampling = self.direct.currentData()
+        r.upconverter_hz = float(round(self.upconv.value() * 1e6))
+        r.bias_tee = self.bias.isChecked()
         after = (r.source, r.device_index, r.tcp_host, r.tcp_port, r.file_path,
-                 r.file_center, r.file_rate, r.sample_rate, r.file_loop)
+                 r.file_center, r.file_rate, r.sample_rate, r.file_loop, r.direct_sampling, r.upconverter_hz)
         return before != after

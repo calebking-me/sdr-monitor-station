@@ -2,7 +2,7 @@ from dataclasses import asdict
 
 import pytest
 
-from sdrscanner.config import MODE_AM, ChannelConfig
+from sdrscanner.config import MODE_AM, MODE_FM, ChannelConfig
 from sdrscanner.planner import plan_center
 from sdrscanner.presets import PRESETS, PRESETS_BY_KEY
 
@@ -15,8 +15,10 @@ def test_presets_are_valid_channels(preset):
     for c in chans:
         again = ChannelConfig.from_dict(asdict(c))                   # passes full validation
         assert again.frequency == c.frequency and again.mode == c.mode
-        assert 24e6 <= c.frequency <= 1766e6                         # R820T tuning range
-        if c.mode == MODE_AM:
+        assert 0.5e6 <= c.frequency <= 1766e6
+        if c.frequency < 24e6:                                       # below the R820T's range
+            assert "direct sampling" in preset.description
+        if c.mode != MODE_FM:
             assert c.ctcss_hz is None and c.deemphasis_us == 0
 
 

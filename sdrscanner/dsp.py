@@ -25,7 +25,9 @@ import scipy.fft as sfft
 from scipy import signal
 
 from . import dcs
-from .config import CTCSS_TONES, MODE_AM, MODE_FM  # noqa: F401  (CTCSS_TONES re-exported)
+from .config import (  # noqa: F401  (CTCSS_TONES re-exported)
+    CTCSS_TONES, MAX_FINE_TUNE, MODE_AM, MODE_FM, MODE_LSB, MODE_USB, SSB_LOW_HZ, SSB_MODES,
+)
 
 AUDIO_RATE = 48_000
 HEADROOM = 0.5         # full deviation / 100% AM -> -6 dBFS audio, leaves room for mixing
@@ -100,12 +102,27 @@ class Channelizer:
 
 
 def channel_cutoff(bandwidth: float, mode: str = MODE_FM) -> float:
-    """One-sided channel filter cutoff for a channel of the given width."""
+    """One-sided channel filter cutoff for a channel of the given width.
+
+    For SSB this is half the passband: the low-pass is then shifted onto one sideband
+    (see ssb_shift).
+    """
+    if mode in SSB_MODES:
+        return bandwidth / 2
     if mode == MODE_AM:
         return max(1_500.0, bandwidth / 2)
     if bandwidth <= 12_500:
         return 0.44 * bandwidth                       # 12.5 kHz -> 5.5 kHz
     return 5_500.0 + (bandwidth - 12_500.0) * 0.24    # 25 kHz -> 8.5 kHz
+
+
+def ssb_shift(bandwidth: float, mode: str) -> float:
+    """Centre of an SSB channel's passband relative to its (suppressed) carrier, Hz (0 = not SSB)."""
+    if mode == MODE_USB:
+        return SSB_LOW_HZ + bandwidth / 2
+    if mode == MODE_LSB:
+        return -(SSB_LOW_HZ + bandwidth / 2)
+    return 0.0
 
 
 def nominal_deviation(bandwidth: float) -> float:
@@ -142,8 +159,12 @@ def _frozen(a: np.ndarray) -> np.ndarray:
 # Filter designs depend only on the channel rate and are shared by every bank: scanning
 # rebuilds the bank at every retune, so designing them once keeps a retune cheap.
 @lru_cache(maxsize=32)
-def _channel_filter(ntaps: int, cutoff: float, rate: float, nc: int, n: int) -> np.ndarray:
+def _channel_filter(ntaps: int, cutoff: float, rate: float, nc: int, n: int, shift: float = 0.0) -> np.ndarray:
+    """Channel filter in the frequency domain; `shift` moves the passband (SSB sidebands)."""
     taps = signal.firwin(ntaps, cutoff, fs=rate, window=("kaiser", 7.0))
+    if shift:
+        k = np.arange(ntaps) - (ntaps - 1) / 2
+        taps = taps * np.exp(2j * np.pi * shift * k / rate)
     return _frozen((sfft.fft(taps, nc) * (nc / n)).astype(np.complex64))
 
 
@@ -163,7 +184,7 @@ def _deemphasis(tau_us: float, rate: float) -> tuple[np.ndarray, np.ndarray]:
     return b / abs(h[0]), a
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=32)
 def _ctcss_basis(ct_n: int, ct_rate: float) -> tuple[np.ndarray, np.ndarray, float, float]:
     """(window, tone basis (n, tones), amplitude norm, power norm) for the CTCSS detector."""
     win = np.hanning(ct_n)
@@ -171,6 +192,15 @@ def _ctcss_basis(ct_n: int, ct_rate: float) -> tuple[np.ndarray, np.ndarray, flo
     basis = (np.exp(-2j * np.pi * np.outer(CTCSS_TONES, t)) * win).T
     return _frozen(win), _frozen(np.ascontiguousarray(basis)), float((win.sum() / 2) ** 2), \
         float((win ** 2).sum() / 2)
+
+
+@lru_cache(maxsize=32)
+def _dcs_bounds(n: int, samples_per_bit: float, phases: int) -> np.ndarray:
+    """Bit boundaries (phases, bits + 1) for slicing the last n sub-audio samples at each clock phase."""
+    sp = samples_per_bit
+    nbits = int((n - sp) // sp)
+    return _frozen(np.array([[int(round(ph * sp / phases + k * sp)) for k in range(nbits + 1)]
+                             for ph in range(phases)], dtype=np.int64))
 
 
 @dataclass
@@ -190,6 +220,13 @@ class _Row:
     dcs_candidate: Optional[int] = None
     dcs_streak: int = 0
     dcs_miss: int = 0
+    # Fast check of the channel's own CTCSS tone / DCS code on a short window (see _fast_eval).
+    fast_ok: bool = False
+    fast_streak: int = 0
+    fast_miss: int = 0
+    fast_wrong: bool = False             # a different tone/code is clearly there
+    wrong_streak: int = 0
+    fine: float = 0.0                    # fine tune the row is tuned with (follows cfg.fine_tune_hz)
 
 
 @dataclass
@@ -201,6 +238,11 @@ class BankFrame:
     carrier: list[bool]
     tones: list[Optional[float]]
     dcs: list[Optional[str]] = field(default_factory=list)    # detected DCS code, e.g. "023N"
+    raw: Optional[np.ndarray] = None       # (C, hop) audio before the squelch gate
+    # Tone-squelched channel with a carrier whose tone/code is not accepted yet.
+    pending: list[bool] = field(default_factory=list)
+    # 1 = the channel's tone/code is present, -1 = a different one was decoded, 0 = unknown / none set.
+    tone_state: list[int] = field(default_factory=list)
 
 
 class ChannelBank:
@@ -216,6 +258,21 @@ class ChannelBank:
     DCS_EVERY = 8            # evaluate DCS every 8th frame (~8 Hz)
     DCS_MIN_HITS = 23        # a clean stream matches on every 23-bit window
     DCS_DOMINANCE = 0.8
+    # Fast path: a channel with tone squelch only needs to know whether *its* tone or code is
+    # there. That is checked on a shorter window (0.25-0.3 s for CTCSS; from 0.35 s up to the
+    # full window for DCS) and more often, so a tone-squelched channel opens in about 0.3 s
+    # instead of 0.5-0.9 s. The full detectors keep running and can veto it.
+    CT_FAST_MIN_S = 0.25
+    CT_FAST_MAX_S = 0.3
+    CT_FAST_STEP_S = 0.05    # window lengths are multiples of this (their bases are cached)
+    CT_FAST_EVERY = 2
+    DCS_FAST_MIN_S = 0.35
+    DCS_FAST_EVERY = 4
+    DCS_FAST_MIN_HITS = 12   # about half a code word of windows matching the wanted code
+    FAST_CONFIRM = 2         # agreeing fast checks in a row before the squelch may open
+    SSB_HANG_S = 0.6         # SSB AGC: hold the level this long after a peak...
+    SSB_DECAY_DB_S = 12.0    # ...then let it fall this fast
+    SSB_LEVEL_MIN = 3e-5     # most gain (-90 dBFS), so the noise between words isn't blown up
 
     def __init__(self, chz: Channelizer, cfgs: Sequence[Any], previous: Optional["ChannelBank"] = None):
         self.chz = chz
@@ -231,23 +288,22 @@ class ChannelBank:
 
         self.modes = [c.mode for c in cfgs]
         self.am_idx = np.array([i for i, c in enumerate(cfgs) if c.mode == MODE_AM], dtype=np.int64)
-        self.fm_mask = np.array([c.mode != MODE_AM for c in cfgs], dtype=bool)
+        self.ssb_idx = np.array([i for i, c in enumerate(cfgs) if c.mode in SSB_MODES], dtype=np.int64)
+        self.fm_mask = np.array([c.mode == MODE_FM for c in cfgs], dtype=bool)
 
-        off = np.array([c.frequency - chz.center for c in cfgs], dtype=np.float64)
-        k0 = np.round(off * n / chz.fs).astype(np.int64)
-        residual = off - k0 * chz.fs / n
-        bins = np.fft.fftfreq(nc, 1.0 / nc).astype(np.int64)
-        self.idx = (k0[:, None] + bins[None, :]) % n
-        self.k0_hop = (k0 * chz.hop) % n
-        self.nco_step = -residual / rate
-        ramp = np.arange(hop, dtype=np.float64)
-        self.nco_rot = np.exp(2j * np.pi * self.nco_step[:, None] * ramp[None, :]).astype(np.complex64)
+        self._bins = np.fft.fftfreq(nc, 1.0 / nc).astype(np.int64)
+        self.idx = np.empty((C, nc), dtype=np.int64)
+        self.k0_hop = np.empty(C, dtype=np.int64)
+        self.nco_step = np.empty(C)
+        self.nco_rot = np.empty((C, hop), dtype=np.complex64)
+        self._tune(list(range(C)), [self._fine(c) for c in cfgs], cfgs)
         self.ramp01 = np.linspace(0.0, 1.0, hop, dtype=np.float32)
 
         ntaps = min(nc - hop - 1, 255) | 1
         H = np.empty((C, nc), dtype=np.complex64)
         for i, c in enumerate(cfgs):
-            H[i] = _channel_filter(ntaps, channel_cutoff(c.bandwidth, c.mode), rate, nc, n)
+            H[i] = _channel_filter(ntaps, channel_cutoff(c.bandwidth, c.mode), rate, nc, n,
+                                   ssb_shift(c.bandwidth, c.mode))
         self.H = H
         self.scale = np.array([rate / (2 * np.pi * nominal_deviation(c.bandwidth)) for c in cfgs],
                               dtype=np.float32)
@@ -255,7 +311,7 @@ class ChannelBank:
         # De-emphasis: one-pole low-pass per distinct time constant (FM rows only).
         groups: dict[float, list[int]] = {}
         for i, c in enumerate(cfgs):
-            if c.mode != MODE_AM and c.deemphasis_us > 0:
+            if c.mode == MODE_FM and c.deemphasis_us > 0:
                 groups.setdefault(float(c.deemphasis_us), []).append(i)
         self.deemph = []
         for tau, rows in groups.items():
@@ -277,9 +333,12 @@ class ChannelBank:
         self.ring = np.zeros((C, self.ring_n))
         self.ring_pos = previous.ring_pos if prev_map else 0
         sp = ct_rate / dcs.BIT_RATE                       # ~22.3 samples per bit
-        nbits = int((self.dcs_n - sp) // sp)
-        self.dcs_bounds = np.array([[int(round(ph * sp / self.DCS_PHASES + k * sp)) for k in range(nbits + 1)]
-                                    for ph in range(self.DCS_PHASES)], dtype=np.int64)
+        self.ct_rate, self.dcs_sp = ct_rate, sp
+        self.dcs_bounds = _dcs_bounds(self.dcs_n, sp, self.DCS_PHASES)
+        self.ct_fast_step = max(1, int(round(self.CT_FAST_STEP_S * ct_rate)))
+        self.ct_fast_min = int(round(self.CT_FAST_MIN_S / self.CT_FAST_STEP_S)) * self.ct_fast_step
+        self.ct_fast_max = int(round(self.CT_FAST_MAX_S / self.CT_FAST_STEP_S)) * self.ct_fast_step
+        self.dcs_fast_min = int(self.DCS_FAST_MIN_S * ct_rate)
         self.dcs_weights = (1 << np.arange(dcs.WORD_BITS)).astype(np.int64)
         self.dcs_patterns, self.dcs_pattern_class = dcs.lookup_arrays()
         self.ct_win, self.ct_basis, self.ct_norm_amp, self.ct_norm_pow = _ctcss_basis(self.ct_n, ct_rate)
@@ -289,12 +348,16 @@ class ChannelBank:
         self.nco_phase = np.zeros(C)
         self.prev = np.ones(C, dtype=np.complex64)
         self.am_carrier = np.zeros(C)
+        self.ssb_level = np.zeros(C)          # SSB AGC: tracked peak level and hang frames left
+        self.ssb_hang = np.zeros(C)
+        self.ssb_hang_frames = max(1, int(round(self.SSB_HANG_S / chz.frame_seconds)))
+        self.ssb_decay = 10 ** (-self.SSB_DECAY_DB_S * chz.frame_seconds / 20)
 
         for i, c in enumerate(cfgs):
             key = c.dsp_key()
             j = prev_map.get(key)
             if j is None:
-                self.rows.append(_Row(cfg=c, key=key))
+                self.rows.append(_Row(cfg=c, key=key, fine=self._fine(c)))
                 continue
             old = previous.rows[j]
             old.cfg = c
@@ -302,6 +365,9 @@ class ChannelBank:
             self.nco_phase[i] = previous.nco_phase[j]
             self.prev[i] = previous.prev[j]
             self.am_carrier[i] = previous.am_carrier[j]
+            self.ssb_level[i] = previous.ssb_level[j]
+            self.ssb_hang[i] = previous.ssb_hang[j]
+            old.fine = self._fine(c)                       # tuned with the current fine tune above
             self.de_zi[i] = previous.de_zi[j]
             self.voice_zi[:, i] = previous.voice_zi[:, j]
             self.ct_zi[:, i] = previous.ct_zi[:, j]
@@ -309,6 +375,37 @@ class ChannelBank:
 
     def __len__(self) -> int:
         return len(self.rows)
+
+    @staticmethod
+    def _fine(c) -> float:
+        return float(min(MAX_FINE_TUNE, max(-MAX_FINE_TUNE, getattr(c, "fine_tune_hz", 0.0) or 0.0)))
+
+    def _tune(self, rows: list[int], fines: list[float], cfgs) -> None:
+        """Point rows at their frequency (+ fine tune): FFT bins, block phase step and fine NCO."""
+        if not rows:
+            return
+        chz = self.chz
+        n, hop = chz.n, chz.hop_c
+        lim = chz.max_offset()
+        off = np.array([c.frequency + f - chz.center for c, f in zip(cfgs, fines)], dtype=np.float64)
+        off = np.clip(off, -lim, lim)
+        k0 = np.round(off * n / chz.fs).astype(np.int64)
+        residual = off - k0 * chz.fs / n
+        r = np.asarray(rows, dtype=np.int64)
+        self.idx[r] = (k0[:, None] + self._bins[None, :]) % n
+        self.k0_hop[r] = (k0 * chz.hop) % n
+        self.nco_step[r] = -residual / chz.rate
+        ramp = np.arange(hop, dtype=np.float64)
+        self.nco_rot[r] = np.exp(2j * np.pi * self.nco_step[r][:, None] * ramp[None, :]).astype(np.complex64)
+
+    def _follow_fine_tune(self) -> None:
+        """Apply fine-tune changes made while running, without a rebuild (no gap, same recording)."""
+        moved = [i for i, r in enumerate(self.rows) if self._fine(r.cfg) != r.fine]
+        if moved:
+            fines = [self._fine(self.rows[i].cfg) for i in moved]
+            self._tune(moved, fines, [self.rows[i].cfg for i in moved])
+            for i, f in zip(moved, fines):
+                self.rows[i].fine = f
 
     def ids(self) -> list[str]:
         return [r.cfg.id for r in self.rows]
@@ -321,6 +418,7 @@ class ChannelBank:
             e = np.zeros((0, hop), dtype=np.float32)
             return BankFrame(e, np.zeros(0), np.zeros(0), [], [], [], [])
 
+        self._follow_fine_tune()
         # Extract every channel: gather bins, filter, batched inverse FFT.
         y = sfft.ifft(X[self.idx] * self.H, axis=1)[:, chz.overlap_c:]
         ph = ((self.k0_hop * (frame_index % n)) % n) / n
@@ -341,15 +439,19 @@ class ChannelBank:
             s[rows], self.de_zi[rows] = signal.lfilter(b, a, d[rows], axis=1, zi=self.de_zi[rows])
         if len(self.am_idx):
             s[self.am_idx] = self._am_detect(y[self.am_idx])
+        if len(self.ssb_idx):
+            s[self.ssb_idx] = self._ssb_detect(y[self.ssb_idx])
 
         audio, self.voice_zi = signal.sosfilt(self.voice_sos, s, axis=1, zi=self.voice_zi)
         audio = (audio * HEADROOM).astype(np.float32)
+        raw = audio.copy()                     # before the squelch gate (pre-buffering)
 
         self._subaudio(d)
 
         # Noise floor: fast down, slow up.
         rssi_l = rssi.tolist()
         opened, carrier, tones, codes, targets = [], [], [], [], np.empty(C, dtype=np.float32)
+        pending, tone_states = [], []
         gains = np.empty(C, dtype=np.float32)
         noise = np.empty(C)
         dt = chz.frame_seconds
@@ -361,15 +463,28 @@ class ChannelBank:
                 r.noise_db += (0.25 if v < r.noise_db else 0.002) * (v - r.noise_db)
             noise[i] = r.noise_db
             cfg = r.cfg
-            is_fm = self.modes[i] != MODE_AM
+            is_fm = self.fm_mask[i]
             tone = r.tone if is_fm else None
             code = r.dcs_class if is_fm else None
-            tone_ok = True
+            tone_ok, state, squelched = True, 0, False
             if is_fm and cfg.dcs_code:
-                tone_ok = code is not None and code in dcs.accept_classes(cfg.dcs_code, cfg.dcs_polarity)
+                squelched = True
+                if code is not None:
+                    state = 1 if code in dcs.accept_classes(cfg.dcs_code, cfg.dcs_polarity) else -1
             elif is_fm and cfg.ctcss_hz:
-                tone_ok = tone is not None and abs(tone - cfg.ctcss_hz) < 0.6
+                squelched = True
+                if tone is not None:
+                    state = 1 if abs(tone - cfg.ctcss_hz) < 0.6 else -1
+            if squelched:
+                # The full detector decides when it has a result; until then the fast check may.
+                if state == 0 and r.fast_ok:
+                    state = 1
+                elif state == 0 and r.fast_wrong:
+                    state = -1
+                tone_ok = state == 1
             is_open = r.squelch.update(v, cfg.squelch_db, cfg.hysteresis_db, cfg.hang_time, tone_ok, dt)
+            pending.append(squelched and r.squelch.carrier and not is_open)
+            tone_states.append(state)
             gains[i] = r.gain
             targets[i] = 1.0 if is_open else 0.0
             r.gain = float(targets[i])
@@ -380,7 +495,7 @@ class ChannelBank:
 
         g = gains[:, None] + (targets - gains)[:, None] * self.ramp01[None, :]
         audio *= g
-        return BankFrame(audio, rssi, noise, opened, carrier, tones, codes)
+        return BankFrame(audio, rssi, noise, opened, carrier, tones, codes, raw, pending, tone_states)
 
     def _am_detect(self, y: np.ndarray) -> np.ndarray:
         """Envelope detector with carrier-tracking AGC: output = modulation index."""
@@ -393,6 +508,26 @@ class ChannelBank:
         car = (start[:, None] + (new - start)[:, None] * self.ramp01[None, :]).astype(np.float32)
         self.am_carrier[self.am_idx] = new
         return env / np.maximum(car, np.float32(1e-9)) - np.float32(1.0)
+
+    def _ssb_detect(self, y: np.ndarray) -> np.ndarray:
+        """SSB: the sideband filter already removed the other side, so audio = real part.
+
+        AGC on the peak level: louder peaks take effect at once (no overshoot), then the level
+        is held for SSB_HANG_S and released at SSB_DECAY_DB_S, so speech pauses don't pump.
+        """
+        idx = self.ssb_idx
+        peak = np.abs(y).max(axis=1).astype(np.float64)
+        lvl, hang = self.ssb_level[idx], self.ssb_hang[idx]
+        louder = peak > lvl
+        released = np.where(hang > 0, lvl, np.maximum(lvl * self.ssb_decay, peak))
+        new = np.maximum(np.where(louder, peak, released), self.SSB_LEVEL_MIN)
+        g_old = 1.0 / np.maximum(lvl, self.SSB_LEVEL_MIN)
+        g_new = 1.0 / new
+        g0 = np.where(louder, g_new, g_old)                 # attack at once, release gradually
+        g = (g0[:, None] + (g_new - g0)[:, None] * self.ramp01[None, :]).astype(np.float32)
+        self.ssb_level[idx] = new
+        self.ssb_hang[idx] = np.where(louder, self.ssb_hang_frames, hang - 1)
+        return y.real * g
 
     def _subaudio(self, d: np.ndarray) -> None:
         """Feed the sub-audio ring buffer and run the CTCSS / DCS detectors when due."""
@@ -415,6 +550,8 @@ class ChannelBank:
             self._ctcss_eval()
         if self.ct_counter % self.DCS_EVERY == 2:
             self._dcs_eval()
+        if self.ct_counter % self.CT_FAST_EVERY == 1:
+            self._fast_eval()
 
     def _recent(self, rows: list[int], n: int) -> np.ndarray:
         """The last n ring-buffer samples of `rows`, oldest first."""
@@ -448,18 +585,8 @@ class ChannelBank:
             self._dcs_state(self.rows[i], None)
         if not ready:
             return
-        x = self._recent(ready, self.dcs_n)
-        lo, hi = np.percentile(x, [10, 90], axis=1)
-        x = x - ((lo + hi) / 2)[:, None]                 # slice at the middle of the two FSK levels
-        cs = np.concatenate((np.zeros((len(ready), 1)), np.cumsum(x, axis=1)), axis=1)
-        sums = cs[:, self.dcs_bounds[:, 1:]] - cs[:, self.dcs_bounds[:, :-1]]   # (R, phases, bits)
-        bits = (sums > 0).astype(np.int64)
-        windows = np.lib.stride_tricks.sliding_window_view(bits, dcs.WORD_BITS, axis=2)
-        ints = windows @ self.dcs_weights                                         # (R, phases, windows)
-        pos = np.minimum(np.searchsorted(self.dcs_patterns, ints), len(self.dcs_patterns) - 1)
-        hit = self.dcs_patterns[pos] == ints
-        cls = np.where(hit, self.dcs_pattern_class[pos], -1)
-        best_phase = np.argmax(hit.sum(axis=2), axis=1)
+        cls = self._dcs_classes(ready, self.dcs_n, self.dcs_bounds)
+        best_phase = np.argmax((cls >= 0).sum(axis=2), axis=1)
         for j, i in enumerate(ready):
             c = cls[j, best_phase[j]]
             c = c[c >= 0]
@@ -470,6 +597,88 @@ class ChannelBank:
                 if counts[top] >= self.DCS_MIN_HITS and counts[top] >= self.DCS_DOMINANCE * len(c):
                     found = top
             self._dcs_state(self.rows[i], found)
+
+    def _dcs_classes(self, rows: list[int], n: int, bounds: np.ndarray) -> np.ndarray:
+        """DCS class of every 23-bit window of the last n samples: (rows, phases, windows), -1 = none."""
+        x = self._recent(rows, n)
+        lo, hi = np.percentile(x, [10, 90], axis=1)
+        x = x - ((lo + hi) / 2)[:, None]                 # slice at the middle of the two FSK levels
+        cs = np.concatenate((np.zeros((len(rows), 1)), np.cumsum(x, axis=1)), axis=1)
+        sums = cs[:, bounds[:, 1:]] - cs[:, bounds[:, :-1]]                        # (R, phases, bits)
+        bits = (sums > 0).astype(np.int64)
+        windows = np.lib.stride_tricks.sliding_window_view(bits, dcs.WORD_BITS, axis=2)
+        ints = windows @ self.dcs_weights                                         # (R, phases, windows)
+        pos = np.minimum(np.searchsorted(self.dcs_patterns, ints), len(self.dcs_patterns) - 1)
+        hit = self.dcs_patterns[pos] == ints
+        return np.where(hit, self.dcs_pattern_class[pos], -1)
+
+    def _fast_eval(self) -> None:
+        """Quick yes/no for each tone-squelched channel with a carrier: is its own tone/code there?"""
+        ct_groups: dict[int, list[int]] = {}
+        dcs_groups: dict[int, list[int]] = {}
+        dcs_due = self.ct_counter % self.DCS_FAST_EVERY == 3
+        for i, r in enumerate(self.rows):
+            cfg = r.cfg
+            if not self.fm_mask[i] or not r.squelch.carrier or not (cfg.dcs_code or cfg.ctcss_hz):
+                if r.fast_ok or r.fast_streak or r.fast_wrong or r.wrong_streak:
+                    r.fast_ok, r.fast_streak, r.fast_miss = False, 0, 0
+                    r.fast_wrong, r.wrong_streak = False, 0
+                continue
+            if cfg.dcs_code:
+                if dcs_due and r.filled >= self.dcs_fast_min:
+                    n = min(r.filled, self.dcs_n)
+                    dcs_groups.setdefault(n - n % 64, []).append(i)
+            elif r.filled >= self.ct_fast_min:
+                n = min(r.filled, self.ct_fast_max)
+                ct_groups.setdefault(n - n % self.ct_fast_step, []).append(i)
+        for n, rows in ct_groups.items():
+            win, basis, norm_amp, norm_pow = _ctcss_basis(n, self.ct_rate)
+            x = self._recent(rows, n)
+            x = x - x.mean(axis=1, keepdims=True)
+            powers = np.abs(x @ basis) ** 2 / norm_amp
+            total = np.square(x * win).sum(axis=1) / norm_pow
+            best = np.argmax(powers, axis=1)
+            for j, i in enumerate(rows):
+                want = _tone_index(self.rows[i].cfg.ctcss_hz)
+                t = total[j] if total[j] > 1e-12 else np.inf
+                ratio = float(powers[j, want] / t)
+                other = best[j] != want and float(powers[j, best[j]] / t) >= self.CT_OPEN_RATIO
+                self._fast_state(self.rows[i], best[j] == want and ratio >= self.CT_OPEN_RATIO,
+                                 best[j] != want or ratio < self.CT_CLOSE_RATIO, other)
+        for n, rows in dcs_groups.items():
+            cls = self._dcs_classes(rows, n, _dcs_bounds(n, self.dcs_sp, self.DCS_PHASES))
+            for j, i in enumerate(rows):
+                cfg = self.rows[i].cfg
+                accept = np.fromiter(dcs.accept_classes(cfg.dcs_code, cfg.dcs_polarity), dtype=np.int64)
+                found = cls[j] >= 0
+                wanted = np.isin(cls[j], accept)
+                per_phase = wanted.sum(axis=1)
+                ph = int(np.argmax(per_phase))
+                hits, every = int(per_phase[ph]), int(found[ph].sum())
+                ok = hits >= self.DCS_FAST_MIN_HITS and hits >= self.DCS_DOMINANCE * every
+                # Another code clearly there: one class dominates the windows of some clock phase.
+                others = (found & ~wanted).sum(axis=1)
+                po = int(np.argmax(others))
+                other = False
+                if others[po] >= self.DCS_FAST_MIN_HITS:
+                    counts = np.bincount(cls[j, po][found[po] & ~wanted[po]])
+                    other = int(counts.max()) >= self.DCS_DOMINANCE * int(found[po].sum())
+                self._fast_state(self.rows[i], ok, hits < self.DCS_FAST_MIN_HITS // 2, other)
+
+    def _fast_state(self, r: _Row, ok: bool, bad: bool, other: bool = False) -> None:
+        r.wrong_streak = r.wrong_streak + 1 if other else 0
+        r.fast_wrong = r.wrong_streak >= self.FAST_CONFIRM
+        if ok:
+            r.fast_streak += 1
+            r.fast_miss = 0
+            if r.fast_streak >= self.FAST_CONFIRM:
+                r.fast_ok = True
+            return
+        r.fast_streak = 0
+        if r.fast_ok and bad:
+            r.fast_miss += 1
+            if r.fast_miss >= self.FAST_CONFIRM:          # lost for two checks in a row
+                r.fast_ok, r.fast_miss = False, 0
 
     @staticmethod
     def _dcs_state(r: _Row, found: Optional[int]) -> None:
@@ -500,6 +709,11 @@ class ChannelBank:
             r.tone = best
         elif r.tone is not None and (ratio < self.CT_CLOSE_RATIO or best != r.tone):
             r.tone = None
+
+
+@lru_cache(maxsize=64)
+def _tone_index(hz: float) -> int:
+    return int(np.argmin(np.abs(np.asarray(CTCSS_TONES) - hz)))
 
 
 @dataclass

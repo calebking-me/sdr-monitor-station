@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .config import MODE_AM, MODE_FM, ChannelConfig
+from .config import MODE_AM, MODE_FM, MODE_LSB, MODE_USB, SSB_HANG_TIME, SSB_MODES, ChannelConfig
 
 
 @dataclass(frozen=True)
@@ -23,7 +23,8 @@ class Preset:
     def make_channels(self, squelch_db: float = -50.0) -> list[ChannelConfig]:
         return [ChannelConfig(name=n, frequency=round(mhz * 1e6), mode=mode, bandwidth=bw,
                               squelch_db=squelch_db, ctcss_hz=None,
-                              deemphasis_us=750.0 if mode == MODE_FM else 0.0)
+                              deemphasis_us=750.0 if mode == MODE_FM else 0.0,
+                              hang_time=SSB_HANG_TIME if mode in SSB_MODES else 0.5)
                 for n, mhz, mode, bw in self.channels]
 
 
@@ -99,6 +100,22 @@ PRESETS: tuple[Preset, ...] = (
             ("UNICOM 123.000", 123.000, MODE_AM, 8_000.0),
             ("UNICOM 123.050", 123.050, MODE_AM, 8_000.0),
             ("UNICOM 123.075", 123.075, MODE_AM, 8_000.0))),
+    Preset("ssbcall", "SSB calling frequencies (6 m - 70 cm)", "US",
+           "Amateur SSB calling frequencies, upper sideband. They are hundreds of MHz apart, so turn "
+           "on Scan (F6) to monitor them together.",
+           (("6 m SSB call 50.125", 50.125, MODE_USB, 2_700.0),
+            ("2 m SSB call 144.200", 144.200, MODE_USB, 2_700.0),
+            ("1.25 m SSB call 222.100", 222.100, MODE_USB, 2_700.0),
+            ("70 cm SSB call 432.100", 432.100, MODE_USB, 2_700.0))),
+    Preset("cbssb", "CB SSB (channels 36-40)", "US",
+           "CB channels 36-40, by convention used for single sideband (lower sideband).",
+           tuple((f"CB {i} LSB", _CB_MHZ[i - 1], MODE_LSB, 2_700.0) for i in range(36, 41))),
+    Preset("hfmarine", "HF marine distress and calling (USB)", "International",
+           "MF/HF SSB distress and calling channels (upper sideband). Below 24 MHz the RTL-SDR needs "
+           "direct sampling (RTL-SDR Blog V3: Q-branch) or an upconverter - see Radio settings.",
+           (("2182 kHz distress", 2.182, MODE_USB, 2_700.0), ("4125 kHz", 4.125, MODE_USB, 2_700.0),
+            ("6215 kHz", 6.215, MODE_USB, 2_700.0), ("8291 kHz", 8.291, MODE_USB, 2_700.0),
+            ("12290 kHz", 12.290, MODE_USB, 2_700.0), ("16420 kHz", 16.420, MODE_USB, 2_700.0))),
 )
 
 PRESETS_BY_KEY = {p.key: p for p in PRESETS}
