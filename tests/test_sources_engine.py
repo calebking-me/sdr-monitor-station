@@ -134,14 +134,15 @@ def test_engine_end_to_end_file(tmp_path):
         by.setdefault(e.channel_name, []).append(e)
     assert len(by["A"]) == 2
     assert by["A"][0].tone == 100.0
-    # Tone squelch opens only once the CTCSS tone is confirmed (~0.5 s), so A is shorter.
-    assert 0.8 < by["A"][0].duration < 1.8
+    # The tone is confirmed ~0.3 s after key-up, but the pre-buffered start is kept: the entry and
+    # the recording begin at key-up (1.5 s burst + 0.3 s hang).
+    assert by["A"][0].duration == pytest.approx(1.5 + 0.3, abs=0.35)
     assert all(e.recording for e in by["A"])
     assert len(by["B"]) == 1 and by["B"][0].peak_dbfs == pytest.approx(-45, abs=1.5)
     assert by["B"][0].duration == pytest.approx(2.0 + 0.5, abs=0.4)   # burst + hang time
     assert "Quiet" not in by and "A wrong tone" not in by
     rate, audio = wavfile.read(by["A"][0].recording)
-    assert rate == 16_000 and len(audio) > 16_000
+    assert rate == 16_000 and len(audio) / rate == pytest.approx(by["A"][0].duration, abs=0.3)
     n = export_csv(events, tmp_path / "log.csv")
     assert n == len(events)
     assert len(eng.history_snapshot()) == len(events)

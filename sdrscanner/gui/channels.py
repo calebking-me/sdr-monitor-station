@@ -15,14 +15,15 @@ from PySide6.QtGui import QColor, QDrag
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QPushButton, QSlider, QToolButton, QVBoxLayout, QWidget,
+    QPushButton, QSlider, QSpinBox, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
 from .. import dcs
 from ..audio import list_output_devices
 from ..config import (
-    AM_BANDWIDTHS, CTCSS_TONES, DEFAULT_BANDWIDTH, FM_BANDWIDTHS, MAX_BANDWIDTH, MAX_FREQ, MIN_BANDWIDTH,
-    MIN_FREQ, MODE_AM, MODE_FM, ChannelConfig, ChannelGroup, clean_color, clean_text,
+    AM_BANDWIDTHS, CTCSS_TONES, DEFAULT_BANDWIDTH, FM_BANDWIDTHS, MAX_BANDWIDTH, MAX_FINE_TUNE, MAX_FREQ,
+    MIN_BANDWIDTH, MIN_FREQ, MODE_AM, MODE_FM, MODE_LSB, MODE_USB, SSB_BANDWIDTHS, SSB_HANG_TIME, SSB_MODES,
+    ChannelConfig, ChannelGroup, clean_color, clean_text,
 )
 from ..engine import ChannelStatus
 from . import theme
@@ -46,7 +47,17 @@ def bandwidth_label(bw: float) -> str:
 
 def channel_summary(c: ChannelConfig) -> str:
     tone = c.tone_text()
-    return f"{c.frequency / 1e6:.4f} MHz · {c.mode} {bandwidth_label(c.bandwidth)}" + (f" · {tone}" if tone else "")
+    fine = f" {c.fine_tune_hz:+.0f} Hz" if c.fine_tune_hz else ""
+    return (f"{c.frequency / 1e6:.4f} MHz{fine} · {c.mode} {bandwidth_label(c.bandwidth)}"
+            + (f" · {tone}" if tone else ""))
+
+
+def fine_tune_box(value: float) -> QSpinBox:
+    box = QSpinBox(minimum=-int(MAX_FINE_TUNE), maximum=int(MAX_FINE_TUNE), singleStep=10, suffix=" Hz")
+    box.setValue(int(round(value)))
+    box.setToolTip("Fine tune: receive this much above (+) or below (-) the channel frequency.\n"
+                   "For SSB, turn it until voices sound natural.")
+    return box
 
 
 def status_tone_text(st: Optional[ChannelStatus]) -> str:
@@ -57,6 +68,9 @@ def status_tone_text(st: Optional[ChannelStatus]) -> str:
     if st.tone:
         return f"CTCSS {st.tone:.1f}"
     return ""
+
+
+AUTO_MARGIN_DB = 8.0     # Auto squelch: this far above the noise floor
 
 
 class ChannelStrip(QFrame):
@@ -78,6 +92,8 @@ class ChannelStrip(QFrame):
         self.last_status: Optional[ChannelStatus] = None
         self._press_pos = None
         self._noise = -120.0
+        self._noise_seen = False               # a noise floor has been measured at least once
+        self._auto_level: Optional[float] = None   # squelch set by the last Auto press
         self._temp_mute: Optional[float] = None
         self.setObjectName("strip")
         self.setFrameShape(QFrame.StyledPanel)
@@ -107,7 +123,10 @@ class ChannelStrip(QFrame):
         self.squelch_lbl = QLabel()
         self.squelch_lbl.setFixedWidth(46)
         self.auto_btn = QToolButton(text="Auto")
-        self.auto_btn.setToolTip("Set squelch 8 dB above the current noise floor")
+        self.fine = fine_tune_box(cfg.fine_tune_hz)
+        self.fine.setFixedWidth(92)
+        self.auto_btn.setToolTip(f"Set the squelch {AUTO_MARGIN_DB:.0f} dB above the noise floor.\n"
+                                 "Press again to raise it 1 dB per press; Shift+click lowers it 1 dB.")
         self.volume = _slider(0, 200, int(cfg.volume * 100), 90)
         self.pan = _slider(-100, 100, int(cfg.pan * 100), 80)
         self.pan.setToolTip("Left / right fade (double-click to centre)")
@@ -134,7 +153,7 @@ class ChannelStrip(QFrame):
                       self.squelch_lbl, self.mute, self.solo, self.rec, edit, delete):
                 row.addWidget(w)
             row.setStretch(3, 1)
-            for w in (self.auto_btn, self.volume, self.pan, self.pan_lbl, self.heard):
+            for w in (self.auto_btn, self.volume, self.pan, self.pan_lbl, self.heard, self.fine):
                 w.hide()
             outer.addLayout(row, 1)
         else:
@@ -150,6 +169,12 @@ class ChannelStrip(QFrame):
             bottom.addWidget(self.squelch_lbl)
             bottom.addWidget(self.auto_btn)
             bottom.addSpacing(10)
+            if cfg.mode in SSB_MODES:
+                bottom.addWidget(QLabel("Tune"))
+                bottom.addWidget(self.fine)
+                bottom.addSpacing(10)
+            else:
+                self.fine.hide()
             bottom.addWidget(QLabel("Vol"))
             bottom.addWidget(self.volume)
             bottom.addSpacing(10)
@@ -171,7 +196,8 @@ class ChannelStrip(QFrame):
         self.refresh_from_config()
         self.enabled.toggled.connect(self._on_enabled)
         self.squelch.valueChanged.connect(self._on_squelch)
-        self.auto_btn.clicked.connect(self.auto_squelch)
+        self.auto_btn.clicked.connect(self._auto_clicked)
+        self.fine.valueChanged.connect(lambda v: self._set("fine_tune_hz", float(v)))   # applied live
         self.volume.valueChanged.connect(self._on_volume)
         self.pan.valueChanged.connect(self._on_pan)
         self.pan.mouseDoubleClickEvent = lambda e: self.pan.setValue(0)
@@ -184,7 +210,7 @@ class ChannelStrip(QFrame):
     # ---------------------------------------------------------------- appearance
     def refresh_from_config(self) -> None:
         c = self.cfg
-        widgets = (self.enabled, self.squelch, self.volume, self.pan, self.mute, self.solo, self.rec)
+        widgets = (self.enabled, self.squelch, self.volume, self.pan, self.mute, self.solo, self.rec, self.fine)
         for w in widgets:
             w.blockSignals(True)
         self.enabled.setChecked(c.enabled)
@@ -194,6 +220,7 @@ class ChannelStrip(QFrame):
         self.mute.setChecked(c.mute)
         self.solo.setChecked(c.solo)
         self.rec.setChecked(c.record)
+        self.fine.setValue(int(round(c.fine_tune_hz)))
         for w in widgets:
             w.blockSignals(False)
         self.swatch.setStyleSheet(f"background:{clean_color(c.color) or '#888888'}")
@@ -267,6 +294,7 @@ class ChannelStrip(QFrame):
             self.tone.setText(text)
             return
         self._noise = st.noise_db
+        self._noise_seen = True
         self.led.set_state(st.open, clean_color(self.cfg.color) or "#66ff66")
         self.meter.set_values(st.rssi_db, st.noise_db, self.cfg.squelch_db, st.open)
         text = status_tone_text(st)
@@ -317,8 +345,34 @@ class ChannelStrip(QFrame):
     def _on_squelch(self, v: int) -> None:
         self._set("squelch_db", float(v))
 
-    def auto_squelch(self, margin_db: float = 8.0) -> None:
-        self.squelch.setValue(int(round(min(0.0, self._noise + margin_db))))
+    def _auto_clicked(self) -> None:
+        shift = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
+        if not self.auto_squelch(step=-1 if shift else None):
+            QToolTip.showText(self.auto_btn.mapToGlobal(self.auto_btn.rect().bottomLeft()),
+                              "No noise measurement yet: start the receiver (while scanning, wait until "
+                              "the scanner reaches this channel)", self.auto_btn)
+
+    def auto_squelch(self, margin_db: float = AUTO_MARGIN_DB, step: Optional[int] = None,
+                     fresh: bool = False) -> bool:
+        """Squelch from the noise floor; pressing again nudges it instead.
+
+        If the squelch is still where the last Auto press put it, it goes up 1 dB. `step`
+        (Shift+click: -1) moves it by that much. `fresh` always starts from the noise floor.
+        Returns False when there is nothing to start from (no noise measured yet).
+        """
+        cur = float(self.cfg.squelch_db)
+        if step is not None:
+            new = cur + step
+        elif not fresh and self._auto_level is not None and abs(cur - self._auto_level) < 0.5:
+            new = cur + 1.0
+        elif self._noise_seen:
+            new = self._noise + margin_db
+        else:
+            return False
+        new = int(round(min(0.0, max(float(self.squelch.minimum()), new))))
+        self.squelch.setValue(new)
+        self._auto_level = float(new)
+        return True
 
     def _on_volume(self, v: int) -> None:
         self._set("volume", v / 100.0)
@@ -405,7 +459,10 @@ class ChannelDialog(QDialog):
         self.mode = QComboBox()
         self.mode.addItem("FM (voice)", MODE_FM)
         self.mode.addItem("AM (aviation, CB)", MODE_AM)
-        self.mode.setCurrentIndex(1 if cfg.mode == MODE_AM else 0)
+        self.mode.addItem("USB (upper sideband)", MODE_USB)
+        self.mode.addItem("LSB (lower sideband)", MODE_LSB)
+        self.mode.setCurrentIndex(max(0, self.mode.findData(cfg.mode)))
+        self.fine = fine_tune_box(cfg.fine_tune_hz)
         self.bw = QComboBox()
         self._fill_bandwidths(cfg.mode, cfg.bandwidth)
         self.enabled = QCheckBox("Enabled")
@@ -467,6 +524,7 @@ class ChannelDialog(QDialog):
         form.addRow("Frequency", self.freq)
         form.addRow("Mode", self.mode)
         form.addRow("Bandwidth", self.bw)
+        form.addRow("Fine tune", self.fine)
         form.addRow("", self.enabled)
         form.addRow(QLabel("<b>Squelch</b>"))
         form.addRow("Open level", self.squelch)
@@ -498,9 +556,11 @@ class ChannelDialog(QDialog):
     def _fill_bandwidths(self, mode: str, current: float) -> None:
         self.bw.blockSignals(True)
         self.bw.clear()
-        choices = AM_BANDWIDTHS if mode == MODE_AM else FM_BANDWIDTHS
+        choices = {MODE_AM: AM_BANDWIDTHS, MODE_USB: SSB_BANDWIDTHS, MODE_LSB: SSB_BANDWIDTHS}.get(
+            mode, FM_BANDWIDTHS)
         notes = {12_500.0: " (narrow FM)", 25_000.0: " (wide FM)", 6_000.0: " (narrow AM)",
-                 8_000.0: " (AM voice)", 10_000.0: " (wide AM)"}
+                 8_000.0: " (AM voice)", 10_000.0: " (wide AM)", 2_400.0: " (narrow SSB)",
+                 2_700.0: " (SSB voice)", 3_000.0: " (wide SSB)"}
         for bw in choices:
             self.bw.addItem(f"{bw / 1e3:g} kHz{notes.get(bw, '')}", bw)
         if MIN_BANDWIDTH <= current <= MAX_BANDWIDTH and current not in choices:
@@ -512,6 +572,11 @@ class ChannelDialog(QDialog):
     def _on_mode(self) -> None:
         mode = self.mode.currentData()
         self._fill_bandwidths(mode, DEFAULT_BANDWIDTH[mode])
+        # SSB has no carrier between words: a longer hang keeps the squelch from chattering.
+        if mode in SSB_MODES and abs(self.hang.value() - 0.5) < 1e-6:
+            self.hang.setValue(SSB_HANG_TIME)
+        elif mode not in SSB_MODES and abs(self.hang.value() - SSB_HANG_TIME) < 1e-6:
+            self.hang.setValue(0.5)
         self._update_mode_widgets()
 
     def _update_mode_widgets(self) -> None:
@@ -539,6 +604,7 @@ class ChannelDialog(QDialog):
         c.frequency = float(round(self.freq.value() * 1e6))
         c.mode = self.mode.currentData()
         c.bandwidth = float(self.bw.currentData())
+        c.fine_tune_hz = float(self.fine.value())
         c.enabled = self.enabled.isChecked()
         c.squelch_db = self.squelch.value()
         c.hysteresis_db = self.hyst.value()

@@ -15,7 +15,7 @@ from typing import Optional
 
 import numpy as np
 
-from ..config import MODE_AM, MODE_FM
+from ..config import MODE_AM, MODE_FM, MODE_LSB, MODE_USB
 from ..sources import IQSource
 from .gen_iq import dcs_waveform
 
@@ -104,6 +104,13 @@ class SimulatedSource(IQSource):
             elif tx.mode == MODE_FM and tx.dcs:
                 audio = 0.8 * audio + dcs_waveform(tx.dcs, tx.dcs_inverted, t)
             amp = 10 ** (tx.level_db / 20)
+            if tx.mode in (MODE_USB, MODE_LSB):
+                # Single-sideband with one audio tone: just a carrier offset by the tone.
+                sign = 1.0 if tx.mode == MODE_USB else -1.0
+                ph = self._phase[k] + 2 * np.pi * (off + sign * tx.audio_hz) / fs * np.arange(1, n + 1)
+                self._phase[k] = float(ph[-1] % (2 * np.pi))
+                x += on * amp * np.exp(1j * ph)
+                continue
             if tx.mode == MODE_AM:
                 ph = self._phase[k] + 2 * np.pi * off / fs * np.arange(1, n + 1)
                 env = amp * (1.0 + 0.6 * audio)

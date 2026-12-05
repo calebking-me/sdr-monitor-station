@@ -14,8 +14,8 @@ from typing import Optional
 import numpy as np
 
 from .config import (
-    MAX_FILE_RATE, MAX_FREQ, MIN_FILE_RATE, MIN_FREQ, SOURCE_FILE, SOURCE_RTLSDR, SOURCE_RTLTCP,
-    RadioConfig, parse_float,
+    DIRECT_SAMPLING_BELOW, MAX_FILE_RATE, MAX_FREQ, MIN_FILE_RATE, MIN_FREQ, SOURCE_FILE, SOURCE_RTLSDR,
+    SOURCE_RTLTCP, RadioConfig, parse_float,
 )
 from .dsp import u8_to_complex
 
@@ -38,6 +38,7 @@ class IQSource:
     def __init__(self):
         self.sample_rate = 0.0
         self.center = 0.0
+        self.notes: list[str] = []        # non-fatal problems found while opening (shown as messages)
 
     def open(self, center: float) -> None: ...
     def read(self, n: int) -> np.ndarray: ...
@@ -45,9 +46,37 @@ class IQSource:
     def set_center(self, center: float) -> None: ...
     def set_gain(self, agc: bool, gain_db: float) -> None: ...
     def set_ppm(self, ppm: int) -> None: ...
+    def set_bias_tee(self, on: bool) -> None: ...
 
     def describe(self) -> str:
         return self.name
+
+
+def direct_sampling_mode(cfg: RadioConfig, center: float) -> int:
+    """librtlsdr direct-sampling mode for a tuning: 0 off, 1 I branch, 2 Q branch."""
+    mode = cfg.direct_sampling
+    if mode == "auto":
+        return 2 if center < DIRECT_SAMPLING_BELOW and not cfg.upconverter_hz else 0
+    return {"i": 1, "q": 2}.get(mode, 0)
+
+
+class _HardwareTuning:
+    """Upconverter offset and direct sampling, shared by the USB and rtl_tcp sources.
+
+    `center` is always the real (antenna) frequency; the hardware is tuned to
+    center + upconverter offset.
+    """
+
+    def _hw(self, center: float) -> float:
+        return center + self.cfg.upconverter_hz
+
+    def _apply_direct_sampling(self, center: float) -> None:
+        mode = direct_sampling_mode(self.cfg, center)
+        if mode != self._ds:
+            self._set_direct_sampling(mode)
+            self._ds = mode
+
+    def _set_direct_sampling(self, mode: int) -> None: ...
 
 
 # --------------------------------------------------------------------------- RTL-SDR
@@ -68,13 +97,15 @@ def list_rtlsdr_devices() -> list[str]:
     return out
 
 
-class RtlSdrSource(IQSource):
+class RtlSdrSource(_HardwareTuning, IQSource):
     name = "RTL-SDR"
 
     def __init__(self, cfg: RadioConfig):
         super().__init__()
         self.cfg = cfg
         self._sdr = None
+        self._ds = 0
+        self._bias = False
 
     def open(self, center: float) -> None:
         try:
@@ -92,10 +123,15 @@ class RtlSdrSource(IQSource):
         sdr.sample_rate = self.cfg.sample_rate
         if self.cfg.ppm:
             sdr.freq_correction = int(self.cfg.ppm)
-        sdr.center_freq = center
+        self._apply_direct_sampling(center)
+        sdr.center_freq = self._hw(center)
         self.set_gain(self.cfg.agc, self.cfg.gain_db)
+        try:
+            self.set_bias_tee(self.cfg.bias_tee)
+        except RuntimeError as e:
+            self.notes.append(f"Bias tee: {e}")
         self.sample_rate = float(sdr.sample_rate)
-        self.center = float(sdr.center_freq)
+        self.center = float(sdr.center_freq) - self.cfg.upconverter_hz
         try:
             sdr.read_bytes(2 * 16384)   # flush stale samples from the USB buffers
         except Exception:
@@ -113,6 +149,8 @@ class RtlSdrSource(IQSource):
 
     def close(self) -> None:
         if self._sdr is not None:
+            if self._bias:
+                self.set_bias_tee(False)            # don't leave antenna power on after we stop
             try:
                 self._sdr.close()
             except Exception:
@@ -121,8 +159,24 @@ class RtlSdrSource(IQSource):
 
     def set_center(self, center: float) -> None:
         if self._sdr is not None:
-            self._sdr.center_freq = center
-            self.center = float(self._sdr.center_freq)
+            self._apply_direct_sampling(center)
+            self._sdr.center_freq = self._hw(center)
+            self.center = float(self._sdr.center_freq) - self.cfg.upconverter_hz
+
+    def _set_direct_sampling(self, mode: int) -> None:
+        try:
+            self._sdr.set_direct_sampling(mode)
+        except Exception as e:
+            raise RuntimeError(f"This RTL-SDR / librtlsdr does not support direct sampling: {e}") from e
+
+    def set_bias_tee(self, on: bool) -> None:
+        if self._sdr is None or bool(on) == self._bias:
+            return
+        try:
+            self._sdr.set_bias_tee(bool(on))
+            self._bias = bool(on)
+        except Exception as e:
+            raise RuntimeError(f"bias tee not supported by this dongle / librtlsdr ({e})") from e
 
     def set_gain(self, agc: bool, gain_db: float) -> None:
         if self._sdr is None:
@@ -145,18 +199,21 @@ class RtlSdrSource(IQSource):
 
 # --------------------------------------------------------------------------- rtl_tcp
 
-class RtlTcpSource(IQSource):
+class RtlTcpSource(_HardwareTuning, IQSource):
     """Minimal client for the rtl_tcp protocol (unsigned 8-bit IQ stream)."""
 
     name = "rtl_tcp"
     retune_settle = 0.15      # the server and the network buffer more data than USB does
     CMD_FREQ, CMD_RATE, CMD_GAIN_MODE, CMD_GAIN, CMD_PPM, CMD_AGC = 1, 2, 3, 4, 5, 8
+    CMD_DIRECT_SAMPLING, CMD_BIAS_TEE = 9, 14
 
     def __init__(self, cfg: RadioConfig):
         super().__init__()
         self.cfg = cfg
         self._sock: Optional[socket.socket] = None
         self.tuner = 0
+        self._ds = 0
+        self._bias = False
 
     def open(self, center: float) -> None:
         try:
@@ -174,6 +231,7 @@ class RtlTcpSource(IQSource):
         self._cmd(self.CMD_PPM, int(self.cfg.ppm))
         self.set_center(center)
         self.set_gain(self.cfg.agc, self.cfg.gain_db)
+        self.set_bias_tee(self.cfg.bias_tee)
         self.sample_rate = float(int(self.cfg.sample_rate))
 
     @staticmethod
@@ -208,6 +266,11 @@ class RtlTcpSource(IQSource):
 
     def close(self) -> None:
         if self._sock is not None:
+            if self._bias:
+                try:
+                    self.set_bias_tee(False)
+                except SourceError:
+                    pass
             try:
                 self._sock.close()
             except OSError:
@@ -215,8 +278,17 @@ class RtlTcpSource(IQSource):
             self._sock = None
 
     def set_center(self, center: float) -> None:
-        self._cmd(self.CMD_FREQ, int(round(center)))
+        self._apply_direct_sampling(center)
+        self._cmd(self.CMD_FREQ, int(round(self._hw(center))))
         self.center = float(int(round(center)))
+
+    def _set_direct_sampling(self, mode: int) -> None:
+        self._cmd(self.CMD_DIRECT_SAMPLING, mode)
+
+    def set_bias_tee(self, on: bool) -> None:
+        if bool(on) != self._bias:
+            self._cmd(self.CMD_BIAS_TEE, int(bool(on)))
+            self._bias = bool(on)
 
     def set_gain(self, agc: bool, gain_db: float) -> None:
         if agc:

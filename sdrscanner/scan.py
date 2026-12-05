@@ -25,10 +25,11 @@ from .config import ScanConfig
 
 LISTEN, ACTIVE, DWELL = "listen", "active", "dwell"
 
-# Time a tone decoder needs from the start of a carrier (see dsp.ChannelBank: CTCSS uses a
-# 0.5 s window and 3 agreeing estimates, DCS a 0.75 s window and 2 agreeing decodes).
-TONE_WAIT_CTCSS = 1.0
-TONE_WAIT_DCS = 1.3
+# Longest a tone decode can take from the start of a carrier. The fast check of the channel's
+# own tone (dsp.ChannelBank._fast_eval) usually decides in 0.3 s (CTCSS) / 0.45 s (DCS); these
+# leave room for the full detectors on weak signals. A wrong tone ends the wait at once.
+TONE_WAIT_CTCSS = 0.8
+TONE_WAIT_DCS = 1.1
 
 
 class ScanController:

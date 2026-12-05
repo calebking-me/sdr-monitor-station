@@ -42,6 +42,14 @@ def _dsp() -> str:
     level = float(np.std(y) * np.sqrt(2))
     if not 0.25 < level < 0.35:
         raise RuntimeError(f"AM demodulator level wrong: {level:.3f}")
+    # SSB: an upper-sideband 1 kHz tone is just a carrier 1 kHz above the dial frequency.
+    ssb_x = (0.05 * np.exp(2j * np.pi * (off + 1000.0) * t)).astype(np.complex64)
+    chz = Channelizer(fs, 0)
+    p = ChannelProcessor(chz, ChannelConfig(frequency=off, mode="USB", bandwidth=2_700, squelch_db=-60))
+    y = np.concatenate([p.process(X, i, chz).audio for i, X in chz.frames(ssb_x)])[AUDIO_RATE // 4:]
+    peak = float(np.fft.rfftfreq(len(y), 1 / AUDIO_RATE)[np.argmax(np.abs(np.fft.rfft(y * np.hanning(len(y)))))])
+    if abs(peak - 1000.0) > 5:
+        raise RuntimeError(f"SSB demodulator gave {peak:.0f} Hz for a 1 kHz tone")
     from .dsp import ChannelBank
     from .tools.gen_iq import dcs_waveform
     t = np.arange(int(fs * 1.6)) / fs
@@ -55,7 +63,7 @@ def _dsp() -> str:
     if code != "023N":
         raise RuntimeError(f"DCS decoder returned {code!r} for DCS 023")
     return (f"FM 1 kHz test tone SINAD {sinad:.1f} dB; AM level {level:.2f} (expected 0.30); "
-            f"DCS 023 decoded")
+            f"USB tone {peak:.0f} Hz; DCS 023 decoded")
 
 
 def _audio() -> str:

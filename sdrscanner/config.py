@@ -35,6 +35,8 @@ MIN_SCAN_LISTEN, MAX_SCAN_LISTEN = 0.1, 30.0
 MAX_SCAN_DWELL = 60.0
 MAX_SCAN_BUSY = 600.0
 MAX_SCAN_SETTLE_MS = 1000.0
+DEFAULT_PRIORITY_INTERVAL = 2.0   # s between priority checks while scanning (0 = off)
+MAX_PRIORITY_INTERVAL = 60.0
 
 SOURCE_RTLSDR = "rtlsdr"
 SOURCE_RTLTCP = "rtl_tcp"
@@ -49,14 +51,27 @@ RTL_SAMPLE_RATES = (
 
 MODE_FM = "FM"
 MODE_AM = "AM"
-MODES = (MODE_FM, MODE_AM)
+MODE_USB = "USB"
+MODE_LSB = "LSB"
+MODES = (MODE_FM, MODE_AM, MODE_USB, MODE_LSB)
+SSB_MODES = (MODE_USB, MODE_LSB)
 
 # Suggested channel bandwidths per mode (any value in MIN..MAX_BANDWIDTH is accepted).
 FM_BANDWIDTHS = (12_500.0, 25_000.0)
 AM_BANDWIDTHS = (6_000.0, 8_000.0, 10_000.0)
-DEFAULT_BANDWIDTH = {MODE_FM: 12_500.0, MODE_AM: 8_000.0}
-MIN_BANDWIDTH = 3_000.0
+SSB_BANDWIDTHS = (2_400.0, 2_700.0, 3_000.0)
+DEFAULT_BANDWIDTH = {MODE_FM: 12_500.0, MODE_AM: 8_000.0, MODE_USB: 2_700.0, MODE_LSB: 2_700.0}
+MIN_BANDWIDTH = 1_500.0
 MAX_BANDWIDTH = 30_000.0
+SSB_LOW_HZ = 300.0                # an SSB passband starts this far from the (suppressed) carrier
+SSB_HANG_TIME = 1.5               # default squelch hang for SSB (no carrier between words)
+MAX_FINE_TUNE = 5_000.0           # Hz either way
+
+# RTL-SDR direct sampling (HF without an upconverter): off, I or Q branch, or Q-branch for
+# tunings below the R820T's 24 MHz limit ("auto").
+DIRECT_SAMPLING = ("off", "i", "q", "auto")
+DIRECT_SAMPLING_BELOW = 24_000_000.0
+MAX_UPCONVERTER = 2_000_000_000.0
 
 MIN_FREQ = 100_000.0              # IQ files from other SDRs may be HF
 MAX_FREQ = 6_000_000_000.0
@@ -177,8 +192,8 @@ class ChannelConfig:
 
     name: str = "Channel"
     frequency: float = 146_520_000.0      # Hz
-    mode: str = MODE_FM                   # "FM" (narrow/wide voice FM) or "AM"
-    bandwidth: float = 12_500.0           # Hz, channel filter width
+    mode: str = MODE_FM                   # "FM" (narrow/wide voice FM), "AM", "USB" or "LSB"
+    bandwidth: float = 12_500.0           # Hz, channel filter width (SSB: audio passband width)
     enabled: bool = True
     squelch_db: float = -50.0             # dBFS, opens at this level
     hysteresis_db: float = 3.0            # closes at squelch_db - hysteresis_db
@@ -196,6 +211,7 @@ class ChannelConfig:
     hold_time: float = DEFAULT_HOLD_TIME  # s: gaps shorter than this stay in one recording / log entry
     priority: bool = False                # other channels are ducked while this one is active
     alert: bool = False                   # pop-up / sound when this channel becomes active
+    fine_tune_hz: float = 0.0             # receive this much above the frequency (SSB clarifier)
     color: str = ""
     id: str = field(default_factory=_new_id)
 
@@ -236,7 +252,7 @@ class ChannelConfig:
         ch.dcs_code = code
         polarity = str(d.get("dcs_polarity") or pol or "N")
         ch.dcs_polarity = polarity if polarity in dcs.POLARITIES else "N"
-        if ch.mode == MODE_AM:
+        if ch.mode != MODE_FM:                 # tone squelch is an FM thing
             ch.ctcss_hz = None
             ch.dcs_code = None
         if ch.dcs_code and ch.ctcss_hz:
@@ -251,6 +267,7 @@ class ChannelConfig:
         ch.hold_time = fx.num(d.get("hold_time", DEFAULT_HOLD_TIME), DEFAULT_HOLD_TIME, 0.0, 30.0, "hold time")
         ch.priority = fx.boolean(d.get("priority", False), False, "priority")
         ch.alert = fx.boolean(d.get("alert", False), False, "alert")
+        ch.fine_tune_hz = fx.num(d.get("fine_tune_hz", 0.0), 0.0, -MAX_FINE_TUNE, MAX_FINE_TUNE, "fine tune")
         ch.audio_device = clean_text(d.get("audio_device", ""), 256)
         ch.color = clean_color(d.get("color", ""))
         cid = str(d.get("id", "") or "")
@@ -266,9 +283,18 @@ class ChannelConfig:
         d.update(changes)
         return ChannelConfig(**d)
 
+    def passband(self) -> tuple[float, float]:
+        """The RF range the channel occupies, Hz (lo, hi), fine tune included."""
+        f = self.frequency + self.fine_tune_hz
+        if self.mode == MODE_USB:
+            return f + SSB_LOW_HZ, f + SSB_LOW_HZ + self.bandwidth
+        if self.mode == MODE_LSB:
+            return f - SSB_LOW_HZ - self.bandwidth, f - SSB_LOW_HZ
+        return f - self.bandwidth / 2, f + self.bandwidth / 2
+
     def tone_text(self) -> str:
         """Human-readable tone squelch setting ('' for carrier squelch)."""
-        if self.mode == MODE_AM:
+        if self.mode != MODE_FM:
             return ""
         if self.dcs_code:
             return dcs.describe(self.dcs_code, self.dcs_polarity)
@@ -301,6 +327,9 @@ class RadioConfig:
     ppm: int = 0
     auto_center: bool = True
     manual_center: float = 146_000_000.0
+    direct_sampling: str = "off"          # see DIRECT_SAMPLING
+    upconverter_hz: float = 0.0           # e.g. 125 MHz for a Ham It Up; 0 = none
+    bias_tee: bool = False                # 4.5 V on the antenna input (RTL-SDR Blog dongles)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], warnings: Optional[list[str]] = None) -> "RadioConfig":
@@ -327,6 +356,13 @@ class RadioConfig:
         rc.ppm = fx.integer(d.get("ppm", 0), 0, -500, 500, "PPM correction")
         rc.auto_center = fx.boolean(d.get("auto_center", True), True, "auto centre")
         rc.manual_center = fx.num(d.get("manual_center", 146e6), 146e6, MIN_FREQ, MAX_FREQ, "manual centre")
+        ds = str(d.get("direct_sampling", "off")).strip().lower()
+        if ds not in DIRECT_SAMPLING:
+            fx.warn(f"invalid direct sampling {ds!r}, using off")
+            ds = "off"
+        rc.direct_sampling = ds
+        rc.upconverter_hz = fx.num(d.get("upconverter_hz", 0.0), 0.0, 0.0, MAX_UPCONVERTER, "upconverter offset")
+        rc.bias_tee = fx.boolean(d.get("bias_tee", False), False, "bias tee")
         return rc
 
 
@@ -339,6 +375,7 @@ class ScanConfig:
     dwell_time: float = DEFAULT_SCAN_DWELL     # s to stay after the last transmission on a set ends
     max_dwell: float = 0.0                     # s; leave a set that stays busy this long (0 = never)
     settle_ms: float = 0.0                     # ms discarded after each retune (0 = automatic)
+    priority_interval: float = DEFAULT_PRIORITY_INTERVAL   # s; look at priority channels' sets (0 = off)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], warnings: Optional[list[str]] = None) -> "ScanConfig":
@@ -353,6 +390,8 @@ class ScanConfig:
                                0.0, MAX_SCAN_DWELL, "dwell time")
         sc.max_dwell = fx.num(d.get("max_dwell", 0.0), 0.0, 0.0, MAX_SCAN_BUSY, "maximum time on a busy set")
         sc.settle_ms = fx.num(d.get("settle_ms", 0.0), 0.0, 0.0, MAX_SCAN_SETTLE_MS, "retune settle time")
+        sc.priority_interval = fx.num(d.get("priority_interval", DEFAULT_PRIORITY_INTERVAL),
+                                      DEFAULT_PRIORITY_INTERVAL, 0.0, MAX_PRIORITY_INTERVAL, "priority interval")
         return sc
 
 
@@ -368,6 +407,9 @@ class AppConfig:
     alert_sound: bool = True
     alert_popup: bool = True
     scan: ScanConfig = field(default_factory=ScanConfig)
+    master_volume: float = 1.0            # 0..1, applied to every channel
+    master_mute: bool = False
+    tone_prebuffer: bool = True           # play the start of tone-squelched transmissions (adds delay)
     # Problems found while loading (not saved).
     load_warnings: list[str] = field(default_factory=list, repr=False, compare=False)
 
@@ -384,6 +426,9 @@ class AppConfig:
             "alert_sound": self.alert_sound,
             "alert_popup": self.alert_popup,
             "scan": asdict(self.scan),
+            "master_volume": self.master_volume,
+            "master_mute": self.master_mute,
+            "tone_prebuffer": self.tone_prebuffer,
         }
 
     @classmethod
@@ -420,6 +465,9 @@ class AppConfig:
             alert_sound=fx.boolean(d.get("alert_sound", True), True, "alert sound"),
             alert_popup=fx.boolean(d.get("alert_popup", True), True, "alert pop-up"),
             scan=ScanConfig.from_dict(d.get("scan", {}), warnings),
+            master_volume=fx.num(d.get("master_volume", 1.0), 1.0, 0.0, 1.0, "master volume"),
+            master_mute=fx.boolean(d.get("master_mute", False), False, "master mute"),
+            tone_prebuffer=fx.boolean(d.get("tone_prebuffer", True), True, "tone pre-buffer"),
         )
         cfg.groups = _load_groups(d.get("groups", []), {c.id for c in channels}, warnings)
         active = clean_text(d.get("active_group", ""), MAX_GROUP_NAME)
@@ -556,6 +604,17 @@ def user_config_dir() -> Path:
 
 def last_profile_path() -> Path:
     return user_config_dir() / "last_profile.json"
+
+
+def guess_mode(freq_hz: float) -> str:
+    """Usual voice mode at a frequency (click-to-listen default): AM for airband and CB, SSB on HF."""
+    if 108e6 <= freq_hz < 137e6 or 26.96e6 <= freq_hz <= 27.41e6:
+        return MODE_AM
+    if freq_hz < 10e6:
+        return MODE_LSB                    # amateur convention below 10 MHz
+    if freq_hz < 30e6:
+        return MODE_USB
+    return MODE_FM
 
 
 def format_mhz(hz: float) -> str:

@@ -11,7 +11,10 @@ from PySide6.QtWidgets import (
 )
 
 from ..audio import list_output_devices
-from ..config import MODE_AM, MODE_FM, AppConfig, ChannelConfig
+from ..config import (
+    DEFAULT_BANDWIDTH, MAX_FINE_TUNE, MODE_AM, MODE_FM, MODE_LSB, MODE_USB, SSB_HANG_TIME, SSB_MODES, AppConfig,
+    ChannelConfig,
+)
 from .channels import ToneSquelchEditor
 
 YES_NO = (("Yes", True), ("No", False))
@@ -80,11 +83,14 @@ class BulkEditDialog(QDialog):
             r += 1
 
         add("enabled", "Enabled", _combo(YES_NO))
-        add("mode", "Mode", _combo((("FM", MODE_FM), ("AM", MODE_AM))),
+        add("mode", "Mode", _combo((("FM", MODE_FM), ("AM", MODE_AM), ("USB", MODE_USB), ("LSB", MODE_LSB))),
             "Changing the mode also sets the default bandwidth for that mode.")
-        self.bw = QDoubleSpinBox(decimals=2, minimum=3, maximum=30, singleStep=0.5, suffix=" kHz")
+        self.bw = QDoubleSpinBox(decimals=2, minimum=1.5, maximum=30, singleStep=0.5, suffix=" kHz")
         self.bw.setValue(12.5)
         add("bandwidth", "Bandwidth", self.bw)
+        self.fine = QDoubleSpinBox(decimals=0, minimum=-MAX_FINE_TUNE, maximum=MAX_FINE_TUNE, singleStep=10,
+                                   suffix=" Hz")
+        add("fine_tune_hz", "Fine tune", self.fine, "Receive this much above (+) or below (-) each frequency.")
         sq = QWidget()
         sq_lay = QHBoxLayout(sq)
         sq_lay.setContentsMargins(0, 0, 0, 0)
@@ -202,14 +208,21 @@ class BulkEditDialog(QDialog):
         if "mode" in fields:
             new_mode = val["mode"].currentData()
             if new_mode != c.mode:
+                was_ssb = c.mode in SSB_MODES
                 c.mode = new_mode
-                c.bandwidth = 8_000.0 if new_mode == MODE_AM else 12_500.0
-                if new_mode == MODE_AM:
+                c.bandwidth = DEFAULT_BANDWIDTH[new_mode]
+                if new_mode != MODE_FM:
                     c.ctcss_hz, c.dcs_code, c.deemphasis_us = None, None, 0.0
                 else:
                     c.deemphasis_us = 750.0
+                if new_mode in SSB_MODES and not was_ssb and abs(c.hang_time - 0.5) < 1e-6:
+                    c.hang_time = SSB_HANG_TIME
+                elif new_mode not in SSB_MODES and was_ssb and abs(c.hang_time - SSB_HANG_TIME) < 1e-6:
+                    c.hang_time = 0.5
         if "bandwidth" in fields:
             c.bandwidth = float(self.bw.value() * 1000)
+        if "fine_tune_hz" in fields:
+            c.fine_tune_hz = float(self.fine.value())
         if "squelch" in fields:
             if self.sq_kind.currentData() == "auto":
                 noise = self.noise_of(c.id)

@@ -1,6 +1,6 @@
 # SDR Multi-Channel Scanner
 
-Monitor many FM and AM voice channels **at the same time** with a single RTL-SDR
+Monitor many FM, AM and SSB voice channels **at the same time** with a single RTL-SDR
 dongle. Every channel inside the dongle's capture bandwidth (about 2 MHz at
 2.4 MS/s) is demodulated in parallel. Each channel has its own squelch, CTCSS or
 DCS tone squelch, volume, left/right fade and audio output device. Channels that
@@ -13,26 +13,33 @@ steps between sets of channels and stops wherever something is heard.
 
 ![Screenshot: scanning four sets of channels (2 m, NOAA, FRS 1–7 and FRS 8–14), stopped on an active channel](docs/screenshot-scan.png)
 
-- **FM and AM.** Narrow (12.5 kHz) and wide (25 kHz) FM for land-mobile,
+- **FM, AM and SSB.** Narrow (12.5 kHz) and wide (25 kHz) FM for land-mobile,
   amateur, marine, FRS/GMRS and MURS. AM for aviation and CB, with
   carrier-tracking AGC so quiet and strong stations play at the same level.
+  **USB/LSB** with AGC and a per-channel **fine tune** for amateur, CB and marine
+  SSB. HF works with **direct sampling** (RTL-SDR Blog V3) or an **upconverter**,
+  and the **bias tee** can power an LNA or active antenna.
 - **Preset channel lists.** One click adds FRS, GMRS, MURS, CB (all 40 AM
-  channels), NOAA weather, marine VHF, 2 m amateur simplex, PMR446 or common US
-  aviation frequencies.
+  channels), NOAA weather, marine VHF, 2 m amateur simplex, PMR446, common US
+  aviation frequencies, SSB calling frequencies, CB SSB or HF marine SSB.
 - **CSV import/export.** Add many channels at once from a spreadsheet or a
   **CHIRP** export. Before anything is added, the picker shows which channels
   fit in the capture band.
 - **Spectrum + waterfall** of the whole captured band, with mouse-wheel zoom,
   peak hold and selectable colour maps. Each channel is marked and lights up
-  while its squelch is open. Double-click to add a channel; right-click for more.
+  while its squelch is open. **Click anywhere to listen** without adding a
+  channel, double-click to add one, right-click for more.
 - **CTCSS and DCS.** Tone squelch on all 50 CTCSS tones and all 104 DCS codes,
-  in normal or inverted polarity. The tone or code each FM channel is using is
-  shown live, logged, and can be adopted as its squelch with one click.
+  in normal or inverted polarity. A tone-squelched channel opens about 0.3 s
+  after key-up, and the start of the transmission is kept, not cut off. The
+  tone or code each FM channel is using is shown live, logged, and can be
+  adopted as its squelch with one click.
 - **Scanning across bands.** Monitor 146 MHz, 162 MHz and 462 MHz from one
   dongle. Channels are split into sets that each fit one tuning. The dongle steps
   between the sets and stays on a set while something is heard there, with an
   adjustable **scan speed** (time per set) and **dwell time** (how long to wait
-  for a reply), plus Hold, Next and Previous.
+  for a reply), plus Hold, Next and Previous. **Priority checks** look at
+  priority channels every few seconds, even while the scanner stays elsewhere.
 - **Channel lists.** Group channels ("Local", "Marine", "CB"…) and switch between
   them from the toolbar or with Ctrl+1…9. Only the chosen list is received, and
   the dongle retunes for it.
@@ -41,6 +48,7 @@ steps between sets of channels and stops wherever something is heard.
   record controls. A compact one-line layout is available for long lists.
 - **Organise channels in bulk.** Select several, drag them to reorder, or **edit
   any setting of many channels at once**.
+- **Master volume and mute-all** on the toolbar (Ctrl+Up/Down, Ctrl+Shift+M).
 - **Priority channels** turn the others down while they are active. **Alert
   channels** pop up a notification. **Temporary mute** silences a channel for
   5, 15 or 60 minutes.
@@ -57,7 +65,7 @@ steps between sets of channels and stops wherever something is heard.
 - **Sources:** USB dongle, rtl_tcp, or IQ file playback (no hardware needed).
 
 Out of scope: digital voice (P25, DMR, NXDN, D-STAR), trunking, broadcast FM,
-SSB/CW, transmit.
+CW, transmit.
 
 ---
 
@@ -160,18 +168,21 @@ You can also play any recording with `python -m sdrscanner --iq capture.sigmf-me
 ## Using it
 
 1. **Radio settings**: choose the source (RTL-SDR, rtl_tcp or IQ file), sample
-   rate, gain/AGC, and PPM correction.
+   rate, gain/AGC, and PPM correction. For HF, also direct sampling or an
+   upconverter offset (see [SSB and HF](#ssb-and-hf)).
 2. **Add channels** in any of these ways:
    - **Add channel…** (Ctrl+N), or double-click the spectrum. Set the name,
-     frequency, mode (FM/AM), bandwidth, squelch, hysteresis, hang time, tone
-     squelch (CTCSS or DCS), de-emphasis, volume, pan, output device, priority,
-     alert, recording, transmission hold and channel lists.
+     frequency, fine tune, mode (FM/AM/USB/LSB), bandwidth, squelch, hysteresis,
+     hang time, tone squelch (CTCSS or DCS), de-emphasis, volume, pan, output
+     device, priority, alert, recording, transmission hold and channel lists.
    - **Channels → Add from preset…** (Ctrl+P). See [Preset lists](#preset-lists).
    - **Channels → Import CSV…** (Ctrl+I). See
      [Importing channels from CSV](#importing-channels-from-csv).
 3. Press **Start** (F5). If your channels are spread over more than one
    tuning (about 2 MHz), press **⟳ Scan** (F6) as well. See
    [Scanning](#scanning-between-sets-of-channels).
+4. To hear something you haven't added as a channel yet, click it on the
+   spectrum. See [Click to listen](#click-to-listen).
 
 The status bar shows the chosen centre frequency, the usable span, and any
 warning. You get a warning when channels don't fit in the capture bandwidth or
@@ -240,6 +251,9 @@ Ctrl+` for all channels.
 | 2 m amateur simplex (US) | 13 | FM 25 kHz | yes |
 | PMR446 (Europe) | 16 | NFM 12.5 kHz | yes |
 | Aviation (US common) | 11 | AM 8 kHz | yes; add your local tower/ATIS yourself |
+| SSB calling (6 m – 70 cm) | 4 | USB 2.7 kHz | no: hundreds of MHz apart, turn on Scan |
+| CB SSB (36–40) | 5 | LSB 2.7 kHz | yes |
+| HF marine distress/calling | 6 | USB 2.7 kHz | needs direct sampling or an upconverter; spans 14 MHz, so scan |
 
 The picker plans the centre frequency for your current channels plus the
 selected ones, and marks each row *fits*, *outside capture band*, or *already in
@@ -360,10 +374,24 @@ toolbar.
   Channels in other sets show `scanning · set N` on their strip.
 - **⏸ Hold** (F7) stays on the current set. **⏭ Next set** (F8) and
   **⏮ Previous set** (Shift+F8) move by hand, also while holding.
-- Channels with CTCSS/DCS tone squelch need about 1 s to decode their tone.
-  When such a channel has a carrier, the scanner automatically stays long enough
-  to find out whether the tone matches, even with a short time per set.
-- **Radio settings → Scanning** has the same settings and two more:
+- Channels with CTCSS/DCS tone squelch have their tone checked within about
+  0.3 s (CTCSS) or 0.45 s (DCS) of the scanner arriving. When such a channel has
+  a carrier, the scanner stays until it knows whether the tone matches, even
+  with a short time per set.
+  - If the carrier has a different tone or code, the scanner moves on at once.
+    It also remembers that carrier, so it doesn't wait for it again on later
+    passes, until the channel is seen without a carrier.
+- **Priority checks.** Every few seconds the scanner briefly (about 0.25 s)
+  looks at the sets holding priority (★) channels, even while it stays on a busy
+  set.
+  - If a priority channel is active, it stays there.
+  - If not, it goes back to where it was. The transmission it interrupted
+    carries on in the same recording and log entry, with a short gap.
+  - Set the interval in *Radio settings → Scanning → Check priority channels
+    every* (default 2 s; *off* disables the checks). There are no checks while
+    holding.
+- Clicking the spectrum to listen pauses the scan until you stop listening.
+- **Radio settings → Scanning** has the same settings and these:
   - *Leave a busy set after*: move on from a set that has been busy this long,
     so a channel that never stops (a weather broadcast, a stuck transmitter)
     can't stop the scan. The default is *never*.
@@ -392,27 +420,89 @@ Things to know:
 - **Open level** (dBFS): the channel opens when its in-channel power reaches
   this level. Click **Auto** to set it 8 dB above the measured noise floor (the
   grey tick on the meter).
+  - Click **Auto** again, without moving the slider, to raise it 1 dB per click.
+  - **Shift+click** lowers it 1 dB.
+  - Once you've moved the slider, the next click starts from the noise floor
+    again.
+  - While scanning, a channel waiting in another set uses its last measurement.
 - **Hysteresis**: once open, the channel stays open until the signal drops this
   many dB below the open level. This stops it flapping on weak signals.
 - **Hang time**: how long the channel stays open after the signal goes away.
   This bridges short fades and pauses in speech.
 - **CTCSS** (FM only): when set, the channel only opens if that tone is present.
   The detected tone is shown on the strip for every FM channel either way, which
-  helps you find out what tone a channel uses. The tone must be confirmed first,
-  so a tone-squelched channel opens about 0.5 s after the carrier appears.
+  helps you find out what tone a channel uses.
+  - A tone-squelched channel only checks for *its own* tone, on a short window,
+    so it opens about 0.25–0.3 s after the carrier appears.
+  - Its audio from key-up is kept meanwhile and played once the tone matches,
+    so the first words aren't lost. The channel is then heard about that much
+    later, and the recording and log entry start at key-up.
+  - To turn this off, untick *Radio settings → Keep the start of tone-squelched
+    transmissions*.
 - **DCS** (FM only): when set, the channel only opens for that code. Every
   standard code is supported, and the detected code is shown on the strip
   (e.g. `♪ DCS 023N`) and logged. Polarity can be *Normal*, *Inverted* or
   *Either*. Several codes describe the same signal (023 = 340 = 766, and 023
-  inverted = 047 normal), so either name works. Detection takes about 0.5 s
-  after key-up.
+  inverted = 047 normal), so either name works. A DCS-squelched channel opens
+  about 0.35–0.45 s after key-up, with the same kept start as CTCSS.
 - **Transmission hold** (default 2 s): after the squelch closes, the recording
   and the log entry stay open this long. If the signal returns, for example
   between the dots and dashes of a repeater's morse ID or after a short fade, it
   continues the same WAV file (the gap is written as silence) and the same log
   entry. Set it to 0 to split at every drop.
 
+### SSB and HF
+
+- **USB / LSB** channels receive single sideband.
+  - **Bandwidth** is the audio passband, starting 300 Hz from the dial
+    frequency: 2.4, 2.7 (default) or 3 kHz.
+  - The **AGC** evens out loud and weak stations. It holds the level briefly
+    between words, so pauses don't turn into roaring noise.
+  - SSB has no carrier between words, so new SSB channels get a 1.5 s squelch
+    hang time.
+- **Fine tune** (±5 kHz) shifts a channel without changing its frequency. On SSB
+  channels it's the **Tune** box on the strip: turn it until voices sound
+  natural. It works while listening, without interrupting the recording. Every
+  mode has it in the channel dialog and the bulk editor.
+- **HF (below 24 MHz)** is outside the standard RTL-SDR tuner's range. In
+  *Radio settings → Tuner*, use one of:
+  - **Direct sampling:** *Q branch* for the RTL-SDR Blog V3 (or *I branch* for
+    modified dongles). *Automatic* switches it on only for tunings below 24
+    MHz, so HF and VHF channels can be scanned together.
+  - **Upconverter offset**, e.g. 125 MHz for a Ham It Up. You keep entering the
+    real frequencies; the dongle is tuned higher.
+
+  The RTL-SDR Blog V4 has an upconverter built in and needs neither.
+- **Bias tee** (*Radio → Bias tee*, or Radio settings) puts about 4.5 V on the
+  antenna connector of RTL-SDR Blog dongles to power an LNA or active antenna.
+  - It asks before switching on, because a DC short can damage the dongle.
+  - It's switched off again when receiving stops.
+  - Over rtl_tcp it's sent to the server.
+- Presets: *SSB calling frequencies* (50.125, 144.200, 222.100 and 432.100 MHz,
+  USB; turn on Scan), *CB SSB* (channels 36–40, LSB) and *HF marine distress and
+  calling* (USB).
+- CSV and CHIRP files can use the modes `USB` and `LSB`, and a `fine_tune_hz`
+  column.
+
+### Click to listen
+
+Click anywhere on the spectrum or waterfall to hear that frequency right away,
+without adding a channel. You can also right-click → *Listen at…*.
+
+- A bar above the spectrum shows the frequency and the signal level. It has
+  controls for mode (guessed from the band: AM for airband and CB, LSB below
+  10 MHz, USB up to 30 MHz, otherwise FM) and fine tune.
+- **Add as channel…** turns it into a real channel with the same settings.
+  **Stop** (or Esc) ends listening.
+- Clicking somewhere else moves the listen point.
+- The squelch is open, so you hear the noise too. Nothing is logged or recorded.
+- While scanning, listening holds the scanner on the current set.
+
 ### Audio routing
+
+**Master volume** (toolbar slider, Ctrl+Up / Ctrl+Down) scales every channel.
+The speaker button (Ctrl+Shift+M) mutes all channels. Both are saved in the
+profile.
 
 Each channel picks an output device. Channels on the same device are mixed.
 **Pan** fades the channel between left and right: at centre, both sides play at
@@ -449,6 +539,8 @@ F5 start/stop · Ctrl+N add channel · Ctrl+P presets · Ctrl+I import CSV ·
 Ctrl+O/Ctrl+S open/save profile · Ctrl+L channel lists · Ctrl+1…9 / Ctrl+` monitor a
 list / all · Ctrl+A select all · Ctrl+E edit selected · Alt+Up/Down move · Del delete
 selected · F6 scan on/off · F7 hold · F8 / Shift+F8 next / previous scan set ·
+Ctrl+Up / Ctrl+Down master volume · Ctrl+Shift+M mute all · click the spectrum to
+listen (Esc stops) · Shift+click Auto lowers the squelch 1 dB ·
 Ctrl+M streamlined view · Ctrl+B borderless · F11 full screen (Esc leaves) ·
 Alt+drag move a borderless window · Ctrl+= zoom to channels · Ctrl+0 full band.
 They're also listed under *Help → Keyboard shortcuts*.
@@ -462,7 +554,7 @@ They're also listed under *Help → Keyboard shortcuts*.
  ┌───────────┐  chunks   ┌────────────────────────────────────────────────┐   ┌──────────────┐
  │ RTL-SDR / ├──────────►│ FFT (shared) ─► all channels as matrix rows:   ├──►│ jitter buffer│─► device 1
  │ rtl_tcp / │  queue    │   bin select ×H ─► batched IFFT (= 48 kHz)     │   │ per device   │─► device 2
- │ IQ file   │           │   ─► FM discriminator / AM envelope + AGC      │   └──────────────┘
+ │ IQ file   │           │   ─► FM discriminator / AM envelope / SSB, AGC │   └──────────────┘
  └───────────┘           │   ─► CTCSS, squelch, de-emphasis, voice BPF    │
                          │   ─► volume/pan mix per device, WAV, log       │
                          └────────────────────────────────────────────────┘
@@ -489,6 +581,14 @@ They're also listed under *Help → Keyboard shortcuts*.
 - **AM**: envelope detector divided by a tracked carrier level. That AGC makes
   the output level depend only on modulation depth, not signal strength. Then
   the same voice band-pass.
+- **SSB**: each SSB channel's filter is the low-pass shifted onto one sideband
+  (300 Hz to 300 Hz + bandwidth above or below the dial frequency), so the other
+  sideband is rejected by about 70 dB in the same fast-convolution step. The
+  audio is then just the real part.
+  - The AGC follows the peak level: it attacks at once, holds for 0.6 s, then
+    releases at 12 dB/s.
+  - Fine tune moves a channel's FFT bins and NCO in place, without rebuilding
+    it, so a recording carries on while you tune.
 - **CTCSS**: the discriminator output is low-passed and decimated to 3 kHz into
   a ring buffer. The 51 standard tones are measured over a 0.5 s window, and a
   tone is accepted only when it dominates the sub-audio band in several
@@ -504,6 +604,18 @@ They're also listed under *Help → Keyboard shortcuts*.
     least 23 agreeing windows in two consecutive checks. Noise matches about
     0.03% of windows, so false codes are effectively impossible.
   - Polarity convention: *normal* means a 1 bit raises the carrier frequency.
+- **Fast tone squelch**: a channel with tone squelch only needs to know whether
+  *its* tone or code is there. Every 32 ms it checks just that, and the channel
+  opens after two agreeing checks in a row. The full detectors keep running and
+  can veto it.
+  - CTCSS: on a 0.25–0.3 s window, is the wanted tone the strongest of the 51
+    tones, and does it dominate the sub-audio band?
+  - DCS: do at least 12 bit windows of the last 0.35–0.75 s match the wanted
+    code?
+  - A clearly different tone or code is recognised just as fast, which ends the
+    scanner's wait.
+  - Until the tone is accepted, the channel's audio is kept (up to 1.5 s). It is
+    then played through a short delay line, so nothing is lost.
 - **Scanning** (`sdrscanner/planner.py`, `sdrscanner/scan.py`):
   - `plan_scan` sorts the channels by frequency and fills each set with every
     remaining channel that fits in the usable span above the lowest one. If the
@@ -621,14 +733,14 @@ does the same on every push and pull request. It runs the test suite on
 Windows, builds the exe, runs its self-test, and uploads the zip as an
 artifact.
 
-To publish a GitHub release with the zip, either push a tag such as `v0.3.0`,
+To publish a GitHub release with the zip, either push a tag such as `v0.3.1`,
 or run the workflow manually on `main` (*Actions → Windows build → Run
 workflow*) with *release_tag* set. A manual run creates the tag for you. In both
 cases the tag must match the app version. When you bump the version, update
 `sdrscanner/__init__.py`, `pyproject.toml` and `packaging/version_info.txt`
 (a test checks they agree).
 
-`--self-test` checks the FM and AM DSP chain, PortAudio, librtlsdr loading,
+`--self-test` checks the FM, AM and SSB DSP chain, PortAudio, librtlsdr loading,
 scanning (with a simulated radio), and the GUI with an IQ playback run. No dongle or sound card is needed. It exits
 non-zero on failure, and because the exe has no console window, it writes its
 report to the file you name.

@@ -24,14 +24,15 @@ from typing import Callable, Iterable, Optional
 from . import dcs
 from .activity import csv_safe
 from .config import (
-    DEFAULT_BANDWIDTH, MAX_FREQ, MIN_FREQ, MODE_AM, MODE_FM, ChannelConfig, parse_bool, parse_float,
+    DEFAULT_BANDWIDTH, MAX_FREQ, MIN_FREQ, MODE_AM, MODE_FM, MODE_LSB, MODE_USB, SSB_HANG_TIME, SSB_MODES,
+    ChannelConfig, parse_bool, parse_float,
 )
 
 MAX_IMPORT_BYTES = 2 * 1024 * 1024
 MAX_IMPORT_ROWS = 2000
 
 EXPORT_COLUMNS = [
-    "name", "frequency_mhz", "mode", "bandwidth_khz", "squelch_db", "hysteresis_db", "hang_time_s",
+    "name", "frequency_mhz", "mode", "bandwidth_khz", "fine_tune_hz", "squelch_db", "hysteresis_db", "hang_time_s",
     "hold_time_s", "ctcss_hz", "dcs", "dcs_polarity", "deemphasis_us", "volume_pct", "pan_pct", "enabled",
     "record", "priority", "alert", "audio_device", "color", "lists",
 ]
@@ -72,6 +73,8 @@ _ALIASES = {
     "hold": ("hold_time", None), "hold_time": ("hold_time", None), "hold_time_s": ("hold_time", None),
     "hold_s": ("hold_time", None), "record_hold": ("hold_time", None),
     "priority": ("priority", None), "prio": ("priority", None),
+    "fine_tune_hz": ("fine_tune_hz", None), "fine_tune": ("fine_tune_hz", None),
+    "clarifier": ("fine_tune_hz", None), "rit": ("fine_tune_hz", None),
     "alert": ("alert", None), "notify": ("alert", None),
     "list": ("lists", None), "lists": ("lists", None), "group": ("lists", None), "groups": ("lists", None),
     "channel_list": ("lists", None), "channel_lists": ("lists", None),
@@ -146,9 +149,11 @@ def parse_mode(value: str) -> tuple[str, Optional[float]]:
         return MODE_FM, 25_000.0
     if m in ("AM", "NAM", "AMN"):
         return MODE_AM, (6_000.0 if m in ("NAM", "AMN") else None)
+    if m in ("USB", "LSB"):
+        return (MODE_USB if m == "USB" else MODE_LSB), None
     if m in ("WFM", "FMW", "BFM"):
         raise ValueError("broadcast FM (WFM) is not supported")
-    raise ValueError(f"mode {value!r} is not supported (FM and AM only)")
+    raise ValueError(f"mode {value!r} is not supported (FM, AM, USB and LSB only)")
 
 
 def read_text_file(path: str | Path, max_bytes: int = MAX_IMPORT_BYTES) -> str:
@@ -253,9 +258,11 @@ def _native_row(cells: dict[str, str], res: ImportResult, line_no: int) -> dict:
     else:
         out["bandwidth"] = mode_bw or DEFAULT_BANDWIDTH[mode]
     out["name"] = d.get("name") or f"{out['frequency'] / 1e6:.4f} MHz"
-    for fname in ("squelch_db", "hysteresis_db", "hang_time", "hold_time", "deemphasis_us"):
+    for fname in ("squelch_db", "hysteresis_db", "hang_time", "hold_time", "deemphasis_us", "fine_tune_hz"):
         if fname in d and d[fname].strip().lower() not in ("off", "none"):
             out[fname] = _number(d[fname])
+    if mode in SSB_MODES:
+        out.setdefault("hang_time", SSB_HANG_TIME)
     if "ctcss_hz" in d:
         out["ctcss_hz"] = d["ctcss_hz"]
     if "volume" in d:
@@ -286,7 +293,9 @@ def _chirp_row(cells: dict[str, str], res: ImportResult, line_no: int) -> dict:
     out: dict = {"frequency": parse_frequency(freq, "mhz")}
     mode, bw = parse_mode(cells.get("mode", "FM") or "FM")
     out["mode"] = mode
-    out["bandwidth"] = bw or (25_000.0 if mode == MODE_FM else DEFAULT_BANDWIDTH[MODE_AM])
+    out["bandwidth"] = bw or (25_000.0 if mode == MODE_FM else DEFAULT_BANDWIDTH[mode])
+    if mode in SSB_MODES:
+        out["hang_time"] = SSB_HANG_TIME
     name = cells.get("name", "")
     out["name"] = name or f"Mem {cells.get('location', '?')}"
     tone_mode = cells.get("tone", "").strip().lower()
@@ -318,7 +327,8 @@ def channel_row(ch: ChannelConfig, lists: Iterable[str] = ()) -> list[str]:
     yn = {True: "yes", False: "no"}
     return [
         ch.name, f"{ch.frequency / 1e6:.6f}".rstrip("0").rstrip("."), ch.mode,
-        f"{ch.bandwidth / 1e3:g}", f"{ch.squelch_db:g}", f"{ch.hysteresis_db:g}", f"{ch.hang_time:g}",
+        f"{ch.bandwidth / 1e3:g}", f"{ch.fine_tune_hz:g}", f"{ch.squelch_db:g}", f"{ch.hysteresis_db:g}",
+        f"{ch.hang_time:g}",
         f"{ch.hold_time:g}", f"{ch.ctcss_hz:.1f}" if ch.ctcss_hz and not ch.dcs_code else "",
         ch.dcs_code or "", ch.dcs_polarity if ch.dcs_code else "", f"{ch.deemphasis_us:g}",
         f"{ch.volume * 100:g}", f"{ch.pan * 100:g}", yn[ch.enabled], yn[ch.record], yn[ch.priority],

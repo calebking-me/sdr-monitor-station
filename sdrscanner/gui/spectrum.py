@@ -6,9 +6,9 @@ from collections import OrderedDict
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPen
-from PySide6.QtWidgets import QMenu, QSplitter, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QMenu, QSplitter, QVBoxLayout, QWidget
 
 from ..config import clean_color
 from . import theme
@@ -81,6 +81,7 @@ class SpectrumView(QWidget):
 
     frequencyDoubleClicked = Signal(float)    # Hz
     addChannelRequested = Signal(float)       # Hz (context menu)
+    listenRequested = Signal(float)           # Hz, not snapped (single click / context menu)
     zoomToChannelsRequested = Signal()
 
     def __init__(self, view: ViewSettings, parent=None):
@@ -104,6 +105,11 @@ class SpectrumView(QWidget):
         self._manual_levels = (view.level_min, view.level_max)
         self._peak_on = view.peak_hold
         self.extra_actions: list = []          # added to the right-click menu by the main window
+        # A single click listens there, but only once it is clear it was not a double-click.
+        self._click_hz = 0.0
+        self._click_timer = QTimer(self)
+        self._click_timer.setSingleShot(True)
+        self._click_timer.timeout.connect(lambda: self.listenRequested.emit(self._click_hz))
 
         self.spec_plot = pg.PlotWidget()
         self.spec_plot.setLabel("left", "dBFS")
@@ -139,6 +145,14 @@ class SpectrumView(QWidget):
         self.bands_wf = ChannelBands(25, 110)
         self.bands_wf.setZValue(10)              # above the waterfall image
         self.wf_plot.addItem(self.bands_wf)
+        # Click-to-listen marker (one band in each plot).
+        self.listen_items = []
+        for plot in (self.spec_plot, self.wf_plot):
+            region = pg.LinearRegionItem(movable=False)
+            region.setZValue(20)
+            region.setVisible(False)
+            plot.addItem(region)
+            self.listen_items.append(region)
 
         self.split = QSplitter(Qt.Vertical)
         self.split.addWidget(self.spec_plot)
@@ -361,6 +375,18 @@ class SpectrumView(QWidget):
         if changed:
             self._refresh_bands()
 
+    def set_listen(self, band: tuple[float, float] | None) -> None:
+        """Mark the frequency range being listened to (Hz), or remove the marker."""
+        for region in self.listen_items:
+            if band is None:
+                region.setVisible(False)
+                continue
+            region.setRegion((band[0] / 1e6, band[1] / 1e6))
+            region.setBrush(pg.mkBrush(255, 255, 255, 55))
+            for line in region.lines:
+                line.setPen(pg.mkPen(255, 255, 255, 220, width=1, style=Qt.DashLine))
+            region.setVisible(True)
+
     def _refresh_bands(self) -> None:
         bands = [(m["lo"], m["hi"], m["color"], m["active"]) for m in self._markers.values()]
         self.bands_spec.set_bands(bands)
@@ -371,25 +397,31 @@ class SpectrumView(QWidget):
         m["label"].setVisible(mode == "all" or (mode == "active" and m["active"]))
 
     # ---------------------------------------------------------------- mouse
-    def _freq_at(self, ev) -> float | None:
+    def _freq_at(self, ev, raw: bool = False) -> float | None:
         for plot in (self.spec_plot, self.wf_plot):
             if not plot.isVisible():
                 continue
             vb = plot.getViewBox()
             if vb.sceneBoundingRect().contains(ev.scenePos()):
                 f = vb.mapSceneToView(ev.scenePos()).x() * 1e6
-                return round(f / FREQ_STEP_HZ) * FREQ_STEP_HZ
+                return f if raw else round(f / FREQ_STEP_HZ) * FREQ_STEP_HZ
         return None
 
     def _on_click(self, ev) -> None:
         f = self._freq_at(ev)
         if f is None:
             return
+        raw = self._freq_at(ev, raw=True)
         if ev.button() == Qt.LeftButton and ev.double():
+            self._click_timer.stop()
             self.frequencyDoubleClicked.emit(f)
+        elif ev.button() == Qt.LeftButton:
+            self._click_hz = raw
+            self._click_timer.start(QApplication.doubleClickInterval())
         elif ev.button() == Qt.RightButton:
             ev.accept()
             menu = QMenu(self)
+            menu.addAction(f"Listen at {raw / 1e6:.4f} MHz", lambda: self.listenRequested.emit(raw))
             menu.addAction(f"Add channel at {f / 1e6:.4f} MHz…", lambda: self.addChannelRequested.emit(f))
             menu.addSeparator()
             menu.addAction("Zoom to channels", self.zoomToChannelsRequested.emit)

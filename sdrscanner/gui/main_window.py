@@ -12,7 +12,8 @@ from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence,
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout, QHeaderView,
     QInputDialog,
-    QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter,
+    QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider, QSpinBox,
+    QSplitter,
     QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -20,14 +21,15 @@ from .. import __version__
 from ..activity import ActivityEvent, event_row, export_csv
 from ..channel_io import export_channels_csv, import_channels_csv
 from ..config import (
-    MAX_CHANNELS, MAX_GROUPS, MAX_SCAN_DWELL, MAX_SCAN_LISTEN, MIN_SCAN_LISTEN, MODE_FM, SOURCE_FILE, AppConfig,
-    ChannelConfig, ChannelGroup, last_profile_path, load_profile, save_profile, unique_group_name,
+    DEFAULT_BANDWIDTH, MAX_CHANNELS, MAX_GROUPS, MAX_SCAN_DWELL, MAX_SCAN_LISTEN, MIN_SCAN_LISTEN, MODE_AM,
+    MODE_FM, MODE_LSB, MODE_USB, SOURCE_FILE, SSB_MODES, AppConfig, ChannelConfig, ChannelGroup, guess_mode,
+    last_profile_path, load_profile, save_profile, unique_group_name,
 )
-from ..engine import Engine
+from ..engine import LISTEN_ID, Engine
 from ..planner import plan_center, plan_scan
 from . import theme
 from .bulk import BulkEditDialog
-from .channels import ChannelDialog, ChannelList, ChannelStrip
+from .channels import ChannelDialog, ChannelList, ChannelStrip, fine_tune_box
 from .lists import ListsDialog
 from .display import DisplayDialog
 from .picker import ChannelPickerDialog, describe_import
@@ -41,7 +43,8 @@ LOG_COLUMNS = ["Start", "Channel", "Frequency (MHz)", "Mode", "Duration (s)", "P
                "Recording"]
 ALERT_REPEAT_S = 15.0           # at most one alert per channel in this time
 SCAN_STATE_TEXT = {"scanning": "scanning", "active": "active", "dwell": "dwell – waiting for a reply",
-                   "hold": "hold"}
+                   "hold": "hold", "priority": "priority check", "listening": "paused while listening"}
+LISTEN_STEP_HZ = {MODE_FM: 1_250.0, MODE_AM: 1_000.0, MODE_USB: 100.0, MODE_LSB: 100.0}
 MANAGE_LISTS = "__manage__"
 MAX_LOG_ROWS = 5000
 RESIZE_MARGIN = 6
@@ -60,6 +63,9 @@ SHORTCUTS = (
     ("Ctrl+`", "Monitor all channels"),
     ("F6", "Scan on/off (step between sets of channels too far apart for one tuning)"),
     ("F7", "Hold on the current scan set"), ("F8 / Shift+F8", "Next / previous scan set"),
+    ("Ctrl+Up / Ctrl+Down", "Master volume up / down"), ("Ctrl+Shift+M", "Mute all channels on/off"),
+    ("Click spectrum", "Listen there without adding a channel (Esc stops)"),
+    ("Auto (on a channel)", "Squelch from the noise floor; again: +1 dB; Shift+click: -1 dB"),
     ("Ctrl+0", "Show the full captured band"), ("Ctrl+=", "Zoom to the enabled channels"),
     ("Mouse wheel / drag", "Zoom / pan the spectrum and waterfall"),
     ("Double-click spectrum", "Add a channel at that frequency"), ("Right-click spectrum", "More actions"),
@@ -97,6 +103,7 @@ class MainWindow(QMainWindow):
         self._tray = None
         self._app_filter = False
         self._last_scan = None          # engine.ScanStatus from the last poll
+        self._listen_cfg: ChannelConfig | None = None
         self._scan_tip_key = None
         theme.apply(QApplication.instance(), self.view.theme)
         self.menuBar().setNativeMenuBar(False)       # keep it in-window (needed for borderless dragging)
@@ -109,6 +116,8 @@ class MainWindow(QMainWindow):
         self.rebuild_channels()
         self._apply_view(initial=True)
         self._update_plan_preview()
+        self._sync_master_controls()
+        self._sync_bias_action()
         self._show_load_warnings(config)
 
         self.timer = QTimer(self)
@@ -142,6 +151,9 @@ class MainWindow(QMainWindow):
                             tip="Add channels from a CSV file (including CHIRP exports)")
         self.act_export_ch = A("Export channels to CSV…", self.export_channels)
         self.act_settings = A("⚙ Radio settings…", self.open_settings)
+        self.act_bias = A("Bias tee (antenna power)", self.set_bias_tee, checkable=True,
+                           tip="Put 4.5 V on the antenna connector to power an LNA or active antenna "
+                               "(RTL-SDR Blog dongles)")
         self.act_iq = A("● Record IQ", self._toggle_iq, checkable=True,
                         tip="Record the raw wideband IQ to a SigMF file for later playback")
         self.act_edit_sel = A("Edit selected channels…", self.edit_selected, "Ctrl+E",
@@ -158,6 +170,10 @@ class MainWindow(QMainWindow):
         self.act_streamlined = A("Streamlined view (hide bars)", lambda v: self._set_view("streamlined", v),
                                  "Ctrl+M", checkable=True,
                                  tip="Hide the menu bar, toolbars and panel tabs - press Ctrl+M to bring them back")
+        self.act_mute_all = A("🔊", self.set_master_mute, "Ctrl+Shift+M", checkable=True,
+                              tip="Mute all channels (Ctrl+Shift+M)")
+        self.act_vol_up = A("Master volume up", lambda: self.nudge_master_volume(0.05), "Ctrl+Up")
+        self.act_vol_down = A("Master volume down", lambda: self.nudge_master_volume(-0.05), "Ctrl+Down")
         self.act_scan = A("⟳ Scan", self.set_scan_enabled, "F6", checkable=True,
                           tip="Scan: step the receiver between sets of channels that are too far apart to "
                               "receive with one tuning (F6)")
@@ -182,6 +198,17 @@ class MainWindow(QMainWindow):
         self.list_combo.setToolTip("Which channel list to receive (Ctrl+1…9, Ctrl+` for all)")
         self.list_combo.activated.connect(self._on_list_combo)
         tb.addWidget(self.list_combo)
+        tb.addSeparator()
+        tb.addAction(self.act_mute_all)
+        self.master_slider = QSlider(Qt.Horizontal)
+        self.master_slider.setRange(0, 100)
+        self.master_slider.setFixedWidth(130)
+        self.master_slider.setToolTip("Master volume for every channel (Ctrl+Up / Ctrl+Down)")
+        self.master_slider.valueChanged.connect(self._on_master_slider)
+        tb.addWidget(self.master_slider)
+        self.master_label = plain_label("")
+        self.master_label.setFixedWidth(44)
+        tb.addWidget(self.master_label)
 
         stb = QToolBar("Scanner")
         stb.setObjectName("scan_toolbar")
@@ -247,10 +274,13 @@ class MainWindow(QMainWindow):
         m.addAction(A("Remove all channels…", self.remove_all_channels))
 
         m = mb.addMenu("&Radio")
-        for a in (self.act_start, self.act_settings, self.act_iq):
+        for a in (self.act_start, self.act_settings, self.act_iq, self.act_bias):
             m.addAction(a)
         m.addSeparator()
         for a in (self.act_scan, self.act_hold, self.act_scan_prev, self.act_scan_next):
+            m.addAction(a)
+        m.addSeparator()
+        for a in (self.act_mute_all, self.act_vol_up, self.act_vol_down):
             m.addAction(a)
 
         m = mb.addMenu("&View")
@@ -340,7 +370,16 @@ class MainWindow(QMainWindow):
         self.spectrum.frequencyDoubleClicked.connect(lambda f: self.add_channel(f))
         self.spectrum.addChannelRequested.connect(lambda f: self.add_channel(f))
         self.spectrum.zoomToChannelsRequested.connect(self.zoom_to_channels)
+        self.spectrum.listenRequested.connect(self.listen_at)
         self.spectrum.extra_actions = [self.act_streamlined]
+        self._build_listen_bar()
+        spec_box = QWidget()
+        spec_lay = QVBoxLayout(spec_box)
+        spec_lay.setContentsMargins(0, 0, 0, 0)
+        spec_lay.setSpacing(0)
+        spec_lay.addWidget(self.listen_bar)
+        spec_lay.addWidget(self.spectrum, 1)
+        self.spec_box = spec_box
 
         self.channel_list = ChannelList()
         self.channel_list.reorderRequested.connect(self.reorder_channels)
@@ -401,7 +440,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.messages, "Messages")
 
         self.main_split = QSplitter(Qt.Vertical)
-        self.main_split.addWidget(self.spectrum)
+        self.main_split.addWidget(self.spec_box)
         self.main_split.addWidget(self.tabs)
         self.main_split.setSizes([420, 480])
         self.main_split.setChildrenCollapsible(False)
@@ -459,6 +498,7 @@ class MainWindow(QMainWindow):
         self.main_split.setOrientation(Qt.Horizontal if v.layout == "horizontal" else Qt.Vertical)
         self.spectrum.set_parts(v.show_spectrum, v.show_waterfall)
         self.spectrum.setVisible(v.show_spectrum or v.show_waterfall)
+        self.spec_box.setVisible(v.show_spectrum or v.show_waterfall or self.listen_bar.isVisibleTo(self))
         self.tabs.setVisible(v.show_panel)
         # Streamlined view: no menu bar, toolbar or tab bar - just spectrum, waterfall and channels.
         self.menuBar().setVisible(not v.streamlined)
@@ -545,7 +585,9 @@ class MainWindow(QMainWindow):
             self.set_window_mode("fullscreen")
 
     def _escape(self) -> None:
-        if self.view.window_mode == "fullscreen":
+        if self._listen_cfg is not None:
+            self.stop_listening()
+        elif self.view.window_mode == "fullscreen":
             self.toggle_fullscreen()
 
     def set_always_on_top(self, on: bool) -> None:
@@ -699,15 +741,21 @@ class MainWindow(QMainWindow):
             box.setDetailedText(details)
         box.exec()
 
-    def add_channel(self, freq: float | None = None) -> None:
+    def add_channel(self, freq: float | None = None, like: ChannelConfig | None = None) -> bool:
+        """Add a channel (dialog). `like` pre-fills mode, bandwidth and fine tune."""
         if len(self.config.channels) >= MAX_CHANNELS:
             self._notify("Add channel", f"The channel list is full ({MAX_CHANNELS} channels).")
-            return
+            return False
         n = len(self.config.channels) + 1
         if freq is None:
             freq = self.config.channels[-1].frequency + 25_000 if self.config.channels else (
                 self.engine.center or self.config.radio.manual_center)
         ch = ChannelConfig(name=f"Channel {n}", frequency=float(freq), color=self.config.next_color())
+        if like is not None:
+            ch.mode, ch.bandwidth, ch.fine_tune_hz = like.mode, like.bandwidth, like.fine_tune_hz
+            ch.deemphasis_us = like.deemphasis_us
+            if ch.mode in SSB_MODES:
+                ch.hang_time = 1.5
         active = self.config.group(self.config.active_group)
         if active is not None:
             active.ids.append(ch.id)              # new channels join the list being monitored
@@ -717,8 +765,98 @@ class MainWindow(QMainWindow):
             self.config.channels.append(ch)
             self.rebuild_channels()
             self._channels_changed()
-        elif active is not None:
+            return True
+        if active is not None:
             active.ids.remove(ch.id)
+        return False
+
+    # ================================================================ click to listen
+    def _build_listen_bar(self) -> None:
+        bar = QWidget()
+        bar.setObjectName("listen_bar")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(6, 3, 6, 3)
+        self.listen_freq = plain_label("")
+        self.listen_mode = QComboBox()
+        for label, mode in (("FM", MODE_FM), ("AM", MODE_AM), ("USB", MODE_USB), ("LSB", MODE_LSB)):
+            self.listen_mode.addItem(label, mode)
+        self.listen_mode.activated.connect(self._listen_mode_changed)
+        self.listen_fine = fine_tune_box(0.0)
+        self.listen_fine.valueChanged.connect(self._listen_fine_changed)
+        self.listen_level = plain_label("")
+        self.listen_level.setMinimumWidth(110)
+        add = QPushButton("Add as channel…")
+        add.clicked.connect(self._listen_add)
+        stop = QPushButton("■ Stop (Esc)")
+        stop.clicked.connect(self.stop_listening)
+        lay.addWidget(QLabel("🎧 Listening"))
+        lay.addWidget(self.listen_freq)
+        lay.addWidget(self.listen_mode)
+        lay.addWidget(QLabel("Tune"))
+        lay.addWidget(self.listen_fine)
+        lay.addWidget(self.listen_level)
+        lay.addStretch(1)
+        lay.addWidget(add)
+        lay.addWidget(stop)
+        bar.setToolTip("Click anywhere on the spectrum to listen there. Scanning pauses while you listen.")
+        bar.hide()
+        self.listen_bar = bar
+
+    def listen_at(self, freq: float) -> None:
+        """Hear a frequency without adding a channel (click on the spectrum)."""
+        if not self.engine.running:
+            self.statusBar().showMessage("Start the receiver (F5) to listen", 5000)
+            return
+        mode = self._listen_cfg.mode if self._listen_cfg is not None else guess_mode(freq)
+        step = LISTEN_STEP_HZ[mode]
+        cfg = ChannelConfig(name="Listen", frequency=float(round(freq / step) * step), mode=mode,
+                            bandwidth=DEFAULT_BANDWIDTH[mode], squelch_db=-150.0, hang_time=0.0,
+                            deemphasis_us=750.0 if mode == MODE_FM else 0.0, hold_time=0.0)
+        self._listen_cfg = cfg
+        self.engine.set_listen(cfg)
+        self._sync_listen_bar()
+
+    def stop_listening(self) -> None:
+        if self._listen_cfg is None:
+            return
+        self._listen_cfg = None
+        self.engine.set_listen(None)
+        self._sync_listen_bar()
+
+    def _listen_mode_changed(self) -> None:
+        cfg = self._listen_cfg
+        if cfg is None:
+            return
+        mode = self.listen_mode.currentData()
+        cfg.mode, cfg.bandwidth = mode, DEFAULT_BANDWIDTH[mode]
+        cfg.deemphasis_us = 750.0 if mode == MODE_FM else 0.0
+        self.engine.set_listen(cfg)                 # a new mode needs a new DSP chain
+        self._sync_listen_bar()
+
+    def _listen_fine_changed(self, value: int) -> None:
+        if self._listen_cfg is not None:
+            self._listen_cfg.fine_tune_hz = float(value)    # applied live
+            self.spectrum.set_listen(self._listen_cfg.passband())
+
+    def _listen_add(self) -> None:
+        cfg = self._listen_cfg
+        if cfg is not None and self.add_channel(cfg.frequency, like=cfg):
+            self.stop_listening()
+
+    def _sync_listen_bar(self) -> None:
+        cfg = self._listen_cfg
+        self.listen_bar.setVisible(cfg is not None)
+        if cfg is None:
+            self.spectrum.set_listen(None)
+            self.listen_level.setText("")
+        else:
+            self.listen_freq.setText(f"{cfg.frequency / 1e6:.4f} MHz")
+            self.listen_mode.setCurrentIndex(self.listen_mode.findData(cfg.mode))
+            self.listen_fine.blockSignals(True)
+            self.listen_fine.setValue(int(round(cfg.fine_tune_hz)))
+            self.listen_fine.blockSignals(False)
+            self.spectrum.set_listen(cfg.passband())
+        self._apply_view()
 
     def edit_channel(self, ch_id: str) -> None:
         ch = self.config.channel(ch_id)
@@ -982,7 +1120,7 @@ class MainWindow(QMainWindow):
         for cid in ids:
             strip = self.channel_list.strips.get(cid)
             if strip is not None and strip.noise_db is not None:
-                strip.auto_squelch()
+                strip.auto_squelch(fresh=True)
 
     def add_channels(self, channels: list[ChannelConfig], replace: bool = False, list_name: str = "",
                      monitor: bool = False, memberships: dict | None = None) -> int:
@@ -1145,6 +1283,50 @@ class MainWindow(QMainWindow):
         self.status_plan.setText(f"Scanning {len(sets)} sets · full cycle ≈ {cycle:.1f} s when quiet")
         self.status_plan.setToolTip(tooltip_text("\n".join(lines)))
 
+    def set_bias_tee(self, on: bool) -> None:
+        if on and not self.config.radio.bias_tee and not self._ask(
+                "Bias tee", "Turn on the bias tee? This puts about 4.5 V on the antenna connector.\n\n"
+                            "Only do this with an LNA or active antenna made to be powered this way - "
+                            "a DC short can damage the dongle."):
+            self._sync_bias_action()
+            return
+        self.config.radio.bias_tee = bool(on)
+        self.engine.radio_changed()
+        self._sync_bias_action()
+
+    def _sync_bias_action(self) -> None:
+        self.act_bias.blockSignals(True)
+        self.act_bias.setChecked(self.config.radio.bias_tee)
+        self.act_bias.blockSignals(False)
+        self.act_bias.setEnabled(self.config.radio.source != SOURCE_FILE)
+
+    # ================================================================ master volume
+    def set_master_mute(self, on: bool) -> None:
+        self.config.master_mute = bool(on)           # read by the engine on every block
+        self._sync_master_controls()
+
+    def nudge_master_volume(self, delta: float) -> None:
+        self.master_slider.setValue(int(round((self.config.master_volume + delta) * 100)))
+
+    def _on_master_slider(self, value: int) -> None:
+        self.config.master_volume = value / 100.0
+        self._sync_master_controls()
+
+    def _sync_master_controls(self) -> None:
+        c = self.config
+        if self.master_slider.value() != int(round(c.master_volume * 100)):
+            self.master_slider.blockSignals(True)
+            self.master_slider.setValue(int(round(c.master_volume * 100)))
+            self.master_slider.blockSignals(False)
+        if self.act_mute_all.isChecked() != c.master_mute:
+            self.act_mute_all.blockSignals(True)
+            self.act_mute_all.setChecked(c.master_mute)
+            self.act_mute_all.blockSignals(False)
+        self.act_mute_all.setText("🔇" if c.master_mute else "🔊")
+        self.act_mute_all.setToolTip(("Unmute" if c.master_mute else "Mute") + " all channels (Ctrl+Shift+M)")
+        self.master_label.setText("muted" if c.master_mute else f"{c.master_volume * 100:.0f}%")
+        self.master_slider.setEnabled(not c.master_mute)
+
     # ================================================================ scanning
     def set_scan_enabled(self, on: bool) -> None:
         self.config.scan.enabled = bool(on)
@@ -1225,6 +1407,7 @@ class MainWindow(QMainWindow):
         running = self.engine.running
         self.act_start.setText("■ Stop" if running else "▶ Start")
         if not running:
+            self.stop_listening()
             self.status_src.setText("Stopped")
             self._last_scan = None
             self._update_plan_preview()
@@ -1242,6 +1425,7 @@ class MainWindow(QMainWindow):
                 self.engine.radio_changed()
         self._update_plan_preview()
         self._sync_scan_controls()
+        self._sync_bias_action()
 
     def _toggle_iq(self, on: bool) -> None:
         if on:
@@ -1298,6 +1482,12 @@ class MainWindow(QMainWindow):
             self._prev_open[cid] = st.open
         for ev in snap.events:
             self._add_event(ev)
+        if self._listen_cfg is not None:
+            st = snap.channels.get(LISTEN_ID)
+            text = ("outside this tuning" if st is not None and st.state == "out_of_band" else
+                    f"{st.rssi_db:.1f} dBFS" if st is not None and st.state in ("idle", "active") else "")
+            if self.listen_level.text() != text:
+                self.listen_level.setText(text)
         if snap.running:
             state = "receiving" if snap.source_ok else "waiting for source"
             self.status_src.setText(f"{state} · {snap.center / 1e6:.4f} MHz · {snap.sample_rate / 1e6:.3f} MS/s"
@@ -1465,6 +1655,8 @@ class MainWindow(QMainWindow):
         self.channel_list.set_selection([])
         self.rebuild_channels()
         self._update_plan_preview()
+        self._sync_master_controls()
+        self._sync_bias_action()
         self._show_load_warnings(cfg)
         if was_running:
             self.engine.start()
