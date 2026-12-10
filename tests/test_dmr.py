@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from plugin_helpers import FakeHost, feed
 
-from sdrscanner.plugins.builtin import dmr_codec as C
+from sdrscanner.plugins.builtin.dmr import codec as C
 from sdrscanner.plugins.builtin.dmr import DmrPlugin, Receiver, discriminator
 
 FAKE_DECODER = """

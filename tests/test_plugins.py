@@ -300,3 +300,100 @@ def test_the_readme_example_plugin_works(manager):
     assert [(r["channel"], r["seconds"], r["peak"], r["alert"]) for r in rows] == [
         ("Tower", 0.2, -25.0, True), ("Tower", 0.1, -50.0, False)]
     assert pm.take_alerts() == [("Level log", "Tower: -25 dBFS")]
+
+
+# ---------------------------------------------------------------------------- packaging plugins separately
+
+BUILTIN_DIR = __import__("pathlib").Path(__file__).resolve().parents[1] / "sdrscanner" / "plugins" / "builtin"
+PACKAGES = ["pocsag", "cw", "dmr"]
+
+
+def test_builtin_plugins_use_only_the_public_plugin_api():
+    """Each built-in plugin is a package that imports nothing of the program but sdrscanner.plugins(.api),
+    so it can be moved out and distributed on its own."""
+    import ast
+    import sys as _sys
+    allowed_third_party = {"numpy", "scipy", "PySide6"}
+    for name in PACKAGES:
+        for path in (BUILTIN_DIR / name).glob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level:
+                    assert node.level == 1, f"{path.name}: relative import leaves the package"
+                    continue
+                names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                         else [node.module] if isinstance(node, ast.ImportFrom) else [])
+                for full in names:
+                    top = full.split(".")[0]
+                    if top == "sdrscanner":
+                        assert full in ("sdrscanner.plugins", "sdrscanner.plugins.api"), f"{path.name}: {full}"
+                    else:
+                        assert top in _sys.stdlib_module_names or top in allowed_third_party, f"{path.name}: {full}"
+
+
+@pytest.mark.parametrize("name", PACKAGES)
+def test_each_builtin_works_as_a_plugin_folder(manager, tmp_path, name):
+    """Copied into the user plugin folder (as a separately distributed plugin would be), it loads, starts
+    and passes its own self-test - with the built-in copy not loaded at all."""
+    import shutil
+    from sdrscanner.selftest import _runner
+    shutil.copytree(BUILTIN_DIR / name, tmp_path / "plugins" / name,
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    pm = manager(builtins=[])
+    assert not pm.problems
+    lp = pm.get(name)
+    assert lp is not None and not lp.builtin and not lp.enabled
+    assert lp.cls.__module__.startswith("sdrscanner_user_plugin_")
+    pm.set_enabled(name, True)
+    assert lp.cls.self_test(_runner(pm, lp))
+
+
+def test_installed_packages_are_found_through_entry_points(manager, monkeypatch):
+    import importlib.metadata as md
+
+    class Dist:
+        name, version = "sdrscanner-hello", "1.2"
+
+    class EntryPoint:
+        def __init__(self, value, obj):
+            self.value, self._obj, self.dist = value, obj, Dist()
+
+        def load(self):
+            if isinstance(self._obj, Exception):
+                raise self._obj
+            return self._obj
+
+    class Hello(Plugin):
+        id = "hello_pkg"
+        name = "Hello"
+
+    eps = [EntryPoint("hello:Hello", Hello), EntryPoint("broken:Plugin", ImportError("no module named broken"))]
+    monkeypatch.setattr(md, "entry_points", lambda group=None: eps if group == "sdrscanner.plugins" else [])
+    pm = manager(builtins=[])
+    assert pm.get("hello_pkg") is None                           # only when asked to (the real app does)
+    pm = PluginManager(PluginStore(persist=False), builtins=[], entry_points=True)
+    pm.discover()
+    lp = pm.get("hello_pkg")
+    assert lp is not None and lp.source == "package sdrscanner-hello 1.2" and not lp.enabled
+    assert [p.source for p in pm.problems] == ["package sdrscanner-hello 1.2"]
+    assert "no module named broken" in pm.problems[0].error
+
+
+def test_plugins_needing_a_newer_api_are_refused(manager):
+    from sdrscanner.plugins.api import API_VERSION
+    pm = manager({"future.py": USER_PLUGIN.replace('name = "Level meter"',
+                                                   f'name = "Level meter"\n    api_version = {API_VERSION + 1}')},
+                 builtins=[])
+    assert pm.get("level_meter") is None
+    assert "needs plugin API version" in pm.problems[0].error
+
+
+def test_blocks_carry_the_discriminator_scale_of_the_channel(manager):
+    pm = manager({"level.py": USER_PLUGIN.replace('"start": block.start}', '"start": block.start, '
+                                                  '"dev": block.deviation_hz}')}, builtins=[])
+    pm.set_enabled("level_meter", True)
+    for bw in (12_500.0, 25_000.0):
+        cfg = ChannelConfig(name=f"bw{bw}", frequency=150e6, bandwidth=bw, decoders=["level_meter"])
+        block_feed(pm, cfg)
+    assert pm.wait_idle("level_meter")
+    assert sorted(r["dev"] for r in pm.take_records("level_meter")) == [2500.0, 5000.0]

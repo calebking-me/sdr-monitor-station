@@ -22,6 +22,7 @@ import shlex
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Optional
@@ -30,9 +31,12 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy import signal
 
-from ..api import AUDIO_RATE, INPUT_DISCRIMINATOR, ChannelBlock, Plugin, Setting
-from . import dmr_codec as C
-from .pocsag import parse_capcodes as parse_ids
+from sdrscanner.plugins.api import (
+    AUDIO_RATE, INPUT_DISCRIMINATOR, ChannelBlock, Plugin, Setting, word_wrap_setting,
+)
+from sdrscanner.plugins.api import parse_ranges as parse_ids
+
+from . import codec as C
 
 SPS = AUDIO_RATE // C.SYMBOL_RATE              # 10 samples per symbol
 SLOT = 144 * SPS                               # 30 ms between bursts: CACH (12 symbols) + burst (132)
@@ -470,6 +474,7 @@ class DmrPlugin(Plugin):
                 choices=(("1", "Mono"), ("2", "Stereo (mixed to mono)"))),
         Setting("ignore_squelch", "Decode while the squelch is closed", "bool", False,
                 "Normally only blocks with the squelch open are decoded"),
+        word_wrap_setting(False),
     )
 
     def __init__(self, host):
@@ -480,6 +485,7 @@ class DmrPlugin(Plugin):
         self._decoder_failed: dict[str, float] = {}
         self._decoder_seen: dict[str, float] = {}
         self._calls = 0
+        self._keys = uuid.uuid4().hex[:8]      # row keys unique across restarts
         self._ids: list[tuple[int, int]] = []
         self._mute = True
         self.settings_changed()
@@ -549,6 +555,14 @@ class DmrPlugin(Plugin):
             self.channel_removed(cid)
         self._close_decoders()
 
+    @classmethod
+    def self_test(cls, run) -> str:
+        call = C.voice_call_bursts(cc=1, dst=5678, src=1234, group=False, superframes=1)
+        calls = [(r["to"], r["from"]) for r in run(discriminator(C.repeater_symbols(call, [], cc=1)))]
+        if calls != [(5678, 1234)]:
+            raise RuntimeError(f"decoded {calls}")
+        return "call decoded"
+
     def _burst(self, cid: str, b: Burst) -> None:
         ch = self._chans[cid]
         self._active[cid] = time.monotonic()
@@ -617,7 +631,7 @@ class DmrPlugin(Plugin):
         call.dirty, call.shown_at = False, call.last
         alert = self._alert_match(call)
         self.host.publish({
-            "_key": f"{ch.cid}:{call.n}", "time": datetime.fromtimestamp(call.start).strftime("%H:%M:%S"),
+            "_key": f"{self._keys}:{ch.cid}:{call.n}", "time": datetime.fromtimestamp(call.start).strftime("%H:%M:%S"),
             "channel": ch.name, "frequency": round(ch.freq / 1e6, 5), "slot": str(call.slot or ""),
             "cc": "" if call.cc is None else call.cc, "type": call.kind(),
             "to": "" if call.dst is None else call.dst, "from": "" if call.src is None else call.src,

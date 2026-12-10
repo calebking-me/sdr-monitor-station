@@ -27,6 +27,7 @@ from ..config import (
 )
 from ..engine import LISTEN_ID, Engine
 from ..planner import plan_center, plan_scan
+from ..plugins.api import WORD_WRAP
 from ..plugins.manager import PluginManager, PluginStore, user_plugin_dir
 from . import theme
 from .bulk import BulkEditDialog
@@ -1561,7 +1562,8 @@ class MainWindow(QMainWindow):
     def _make_plugins(self, persist: bool) -> PluginManager:
         recordings = lambda: Path(self.config.effective_recordings_dir())      # noqa: E731
         if persist:
-            pm = PluginManager(PluginStore(), user_dir=user_plugin_dir(), recordings_dir=recordings)
+            pm = PluginManager(PluginStore(), user_dir=user_plugin_dir(), recordings_dir=recordings,
+                               entry_points=True)
         else:
             pm = PluginManager(PluginStore(persist=False), recordings_dir=recordings)
         pm.discover()
@@ -1587,7 +1589,17 @@ class MainWindow(QMainWindow):
     def open_plugins(self) -> None:
         dlg = PluginsDialog(self.plugins, self.open_plugin_folder, self)
         dlg.pluginsChanged.connect(self._plugins_changed)
+        dlg.settingsChanged.connect(self._apply_plugin_view)
         dlg.exec()
+
+    def _apply_plugin_view(self, pid: str) -> None:
+        """Settings of a plugin that the program uses for its tab (word wrap)."""
+        panel = self._plugin_tabs.get(pid)
+        lp = self.plugins.get(pid)
+        if panel is None or lp is None or not hasattr(panel, "set_word_wrap"):
+            return
+        if any(s.key == WORD_WRAP for s in lp.cls.settings):
+            panel.set_word_wrap(bool(self.plugins.settings_of(pid).get(WORD_WRAP)))
 
     def _plugins_changed(self) -> None:
         self._sync_plugin_tabs()
@@ -1618,6 +1630,7 @@ class MainWindow(QMainWindow):
                 if panel is not None:
                     self._plugin_tabs[lp.id] = panel
                     self.tabs.addTab(panel, lp.name)
+                    self._apply_plugin_view(lp.id)
             elif not lp.enabled and have:
                 panel = self._plugin_tabs.pop(lp.id)
                 self.tabs.removeTab(self.tabs.indexOf(panel))

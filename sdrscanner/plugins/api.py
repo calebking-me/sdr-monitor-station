@@ -6,7 +6,7 @@ of about 55 ms on its own thread, and reports what it finds through its
 `host`: records for its tab, alerts, messages, or audio to play instead of the
 channel's own.
 
-    from sdrscanner.plugins.api import Plugin, Setting
+    from sdrscanner.plugins import Plugin, Setting
 
     class Tone1750(Plugin):
         id = "tone1750"
@@ -19,8 +19,20 @@ channel's own.
             self.host.publish({"time": "...", "channel": block.channel_name, "length": 0.4})
 
 Put the file in the user plugin folder (Plugins -> Open plugin folder) and
-restart. Plugins run with the same rights as the program itself: only install
-plugins you trust.
+restart. A plugin made of several modules is a folder (a Python package) in the
+plugin folder; plugins can also be installed as Python packages that declare an
+"sdrscanner.plugins" entry point. Plugins run with the same rights as the program
+itself: only install plugins you trust.
+
+Everything a plugin needs from the program is in this module (and re-exported by
+sdrscanner.plugins): a plugin that imports nothing else from sdrscanner can be
+packaged and distributed on its own. The built-in plugins are written that way.
+
+API versions: 1 (SDR Scanner 0.4.0); 2 (0.5.0) adds ChannelBlock.deviation_hz,
+uncertainty marks in records, the word_wrap setting, csv_safe / parse_ranges / spans
+and Plugin.self_test.
+A plugin sets `api_version` to the version it needs; newer than this program's
+API_VERSION and it isn't loaded.
 """
 
 from __future__ import annotations
@@ -29,11 +41,13 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
-API_VERSION = 1
+from ..activity import csv_safe as _csv_safe
+
+API_VERSION = 2
 AUDIO_RATE = 48_000
 
 # What a plugin is given for each block (Plugin.input):
@@ -44,6 +58,13 @@ INPUT_DISCRIMINATOR = "discriminator"  # FM discriminator output, 1.0 = the chan
 
 ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 MAX_TEXT_SETTING = 500
+
+# A record field (dict: column key -> [(start, end), ...]) marking characters of that column's
+# text as uncertain: the program underlines them with a wavy line, like a spelling checker.
+MARKS = "_marks"
+
+# The setting key the program reads to wrap long text in a plugin's table (see word_wrap_setting).
+WORD_WRAP = "word_wrap"
 
 
 @dataclass(frozen=True)
@@ -108,6 +129,8 @@ class ChannelBlock:
     #                                (the plugin fell behind, the radio retuned, or scanning moved on)
     carrier: bool = False          # a signal above the squelch level at the end of the block (unlike
     #                                squelch_open: without the hang time and the tone squelch)
+    deviation_hz: float = 2_500.0  # FM channels: the frequency deviation that 1.0 stands for in
+    #                                discriminator samples (2.5 kHz on 12.5 kHz channels, 5 kHz on 25 kHz)
 
 
 class PluginHost:
@@ -145,6 +168,7 @@ class Plugin:
     description: str = ""
     version: str = "1.0"
     author: str = ""
+    api_version: int = 1           # the plugin API version (API_VERSION) the plugin needs
     input: str = INPUT_AUDIO
     modes: tuple = ("FM", "AM", "USB", "LSB")      # channel modes it works on
     settings: tuple = ()           # Setting(...) entries
@@ -182,6 +206,63 @@ class Plugin:
         """For replaces_audio plugins: whether it supplies a channel's audio right now (any thread)."""
         return False
 
+    # Called by `sdrscanner --self-test`:
+    @classmethod
+    def self_test(cls, run: Callable[..., list]) -> Optional[str]:
+        """Check the plugin end to end, or return None to be skipped.
+
+        Make a test signal and decode it with `run(samples, mode="FM", settings=None)`, which
+        feeds the samples (the plugin's `input`, 48 kHz) to a fresh instance of the plugin
+        attached to a test channel and returns the records it published (the last version
+        of each "_key"). Raise an exception if the result is wrong; return a short summary.
+        """
+        return None
+
+
+def word_wrap_setting(default: bool = False) -> Setting:
+    """The setting that makes the program wrap long text in the plugin's table."""
+    return Setting(WORD_WRAP, "Wrap long text in the table", "bool", default,
+                   "Long messages wrap onto several lines instead of being cut off at the column edge")
+
+
+def csv_safe(value: Any) -> str:
+    """Text for a CSV cell that a spreadsheet won't run as a formula (=, +, -, @ ... get a quote)."""
+    return _csv_safe(value)
+
+
+_RANGE_RE = re.compile(r"^\s*(\d{1,10})\s*(?:-\s*(\d{1,10})\s*)?$")
+
+
+def parse_ranges(text: Any) -> list[tuple[int, int]]:
+    """'1234567, 2000000-2000999' -> [(1234567, 1234567), (2000000, 2000999)]; junk is ignored."""
+    out = []
+    for part in str(text or "").replace(";", ",").split(","):
+        m = _RANGE_RE.match(part)
+        if m:
+            lo = int(m.group(1))
+            hi = int(m.group(2)) if m.group(2) else lo
+            out.append((min(lo, hi), max(lo, hi)))
+    return out
+
+
+def in_ranges(value: int, ranges: Sequence[tuple[int, int]]) -> bool:
+    return any(lo <= value <= hi for lo, hi in ranges)
+
+
+def spans(flags: Sequence[bool]) -> list[tuple[int, int]]:
+    """[(start, end), ...] of the runs of True in per-character flags (for MARKS)."""
+    out: list[tuple[int, int]] = []
+    start = None
+    for i, f in enumerate(flags):
+        if f and start is None:
+            start = i
+        elif not f and start is not None:
+            out.append((start, i))
+            start = None
+    if start is not None:
+        out.append((start, len(flags)))
+    return out
+
 
 def valid_plugin_class(cls: type) -> Optional[str]:
     """None if `cls` looks like a usable plugin class, else what is wrong with it."""
@@ -193,6 +274,11 @@ def valid_plugin_class(cls: type) -> Optional[str]:
         return "no name"
     if cls.input not in (INPUT_AUDIO, INPUT_DISCRIMINATOR):
         return f"unknown input {cls.input!r}"
+    api = getattr(cls, "api_version", 1)
+    if not isinstance(api, int) or isinstance(api, bool) or api < 1:
+        return f"invalid api_version {api!r}"
+    if api > API_VERSION:
+        return f"needs plugin API version {api}; this version of SDR Scanner has {API_VERSION} (update it)"
     for s in cls.settings:
         if not isinstance(s, Setting) or s.kind not in ("text", "bool", "int", "float", "choice"):
             return f"invalid setting {s!r}"

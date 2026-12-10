@@ -10,7 +10,7 @@ import pytest
 import sdrscanner.engine as engine_mod
 from sdrscanner.config import AppConfig, ChannelConfig
 from sdrscanner.engine import Engine
-from sdrscanner.plugins.builtin import dmr_codec as C
+from sdrscanner.plugins.builtin.dmr import codec as C
 from sdrscanner.plugins.builtin.cw import morse_audio
 from sdrscanner.plugins.builtin.pocsag import encode, fsk
 from sdrscanner.plugins.manager import PluginManager, PluginStore
