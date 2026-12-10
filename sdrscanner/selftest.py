@@ -123,6 +123,45 @@ def _wait_for_plugins(pm, most: int, timeout: float = 30.0) -> None:
         time.sleep(0.002)
 
 
+def _final(records: list[dict]) -> list[dict]:
+    rows: dict = {}
+    for i, r in enumerate(records):
+        rows[r.get("_key", i)] = r                      # a row updated in place: keep its last version
+    return list(rows.values())
+
+
+def _runner(pm, lp):
+    """The `run` function a plugin's self_test() decodes its test signal with."""
+    import numpy as np
+    from .config import ChannelConfig
+    from .plugins.api import INPUT_DISCRIMINATOR
+    count = [0]
+
+    def run(samples, mode: str = "FM", settings: dict | None = None) -> list[dict]:
+        count[0] += 1
+        if settings:
+            pm.set_settings(lp.id, settings)
+        cfg = ChannelConfig(name=f"Self-test {count[0]}", frequency=150e6 + count[0] * 25e3, mode=mode,
+                            decoders=[lp.id])
+        x = np.asarray(samples, dtype=np.float32)
+        disc = lp.cls.input == INPUT_DISCRIMINATOR
+        t0 = time.time()
+        for i in range(0, len(x), 2640):
+            b = x[i:i + 2640]
+            pm.feed(cfg, b if disc else None, None if disc else b, t0 + i / 48_000, -40.0, True)
+            _wait_for_plugins(pm, 32)
+        pm.channels_now(set())              # the channel ends: the plugin finishes what it was decoding
+        if not pm.wait_idle(lp.id):
+            raise RuntimeError(f"{lp.name} did not finish")
+        if settings:
+            pm.set_settings(lp.id, {})
+        problems = [m for m in pm.take_messages() if "error" in m.lower()]
+        if problems:
+            raise RuntimeError("; ".join(problems))
+        return _final(pm.take_records(lp.id))
+    return run
+
+
 # A plugin file as a user would write one (loaded from a folder, using numpy and the standard library).
 _USER_PLUGIN = '''
 import json
@@ -137,19 +176,24 @@ class SelfTestPlugin(Plugin):
     name = "Self-test"
     columns = (("peak", "Peak"),)
 
+    @classmethod
+    def self_test(cls, run):
+        rows = run(np.full(4800, 0.5, dtype=np.float32))
+        peak = max(float(r["peak"]) for r in rows)
+        if abs(peak - 0.5) > 0.01:
+            raise RuntimeError(f"saw a peak of {peak} (expected 0.5)")
+        return "loaded from a file and ran"
+
     def process(self, block):
         self.host.publish({"peak": json.dumps(round(float(np.max(np.abs(block.samples))), 2))})
 '''
 
 
 def _plugins() -> str:
-    """The plugin manager: a pager message, a Morse word and a DMR call through the built-in decoders,
-    and a plugin loaded from a file like a user's."""
-    import numpy as np
-    from .config import MODE_USB, ChannelConfig
-    from .plugins.builtin import cw, dmr, dmr_codec, pocsag
+    """Each plugin's own end-to-end check (Plugin.self_test), including one loaded from a file."""
     from .plugins.manager import PluginManager, PluginStore
 
+    results = []
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp) / "plugins"
         folder.mkdir()
@@ -157,48 +201,20 @@ def _plugins() -> str:
         pm = PluginManager(PluginStore(persist=False), user_dir=folder, recordings_dir=lambda: Path(tmp))
         pm.discover()
         try:
-            on = sorted(lp.id for lp in pm.enabled_plugins())
-            if pm.problems or on != ["cw", "dmr", "pocsag"] or pm.get("selftest_file") is None:
-                raise RuntimeError(f"plugins on: {on}; loaded: {sorted(pm.loaded)}; problems: {pm.problems}")
+            if pm.problems or pm.get("selftest_file") is None:
+                raise RuntimeError(f"loaded: {sorted(pm.loaded)}; problems: {pm.problems}")
             pm.set_enabled("selftest_file", True)              # a user's plugin starts off
-            page = pocsag.fsk(pocsag.encode([(1234567, "SELF TEST", "alpha")]), 1200) * 1.8
-            call = dmr_codec.voice_call_bursts(cc=1, dst=5678, src=1234, group=False, superframes=1)
-            signals = [  # (channel, signal, is it the FM discriminator (else audio))
-                (ChannelConfig(name="Pager", frequency=152.84e6, decoders=["pocsag"]),
-                 np.concatenate((np.zeros(4800), page, np.zeros(9600))), True),
-                (ChannelConfig(name="Morse", frequency=7.03e6, mode=MODE_USB, decoders=["cw", "selftest_file"]),
-                 np.concatenate((cw.morse_audio("TEST", 20), np.zeros(3 * 48_000))), False),
-                (ChannelConfig(name="Rpt", frequency=441.0e6, decoders=["dmr"]),
-                 dmr.discriminator(dmr_codec.repeater_symbols(call, [], cc=1)), True),
-            ]
-            t0 = time.time()
-            for cfg, x, is_disc in signals:
-                x = x.astype(np.float32)
-                for i in range(0, len(x), 2640):
-                    b = x[i:i + 2640]
-                    pm.feed(cfg, b if is_disc else None, None if is_disc else b, t0 + i / 48_000, -40.0, True)
-                    _wait_for_plugins(pm, 32)
-            _wait_for_plugins(pm, 0)
+            for lp in pm.plugins():
+                if not lp.enabled:
+                    raise RuntimeError(f"{lp.name} is off: {lp.error or 'not started'}")
+                summary = lp.cls.self_test(_runner(pm, lp))
+                if summary:
+                    results.append(f"{lp.name}: {summary}")
         finally:
-            pm.shutdown()                  # the plugins finish their last block and stop
-        problems = pm.take_messages()
-        if problems:
-            raise RuntimeError("; ".join(problems))
-
-        def final(pid: str) -> list[dict]:
-            rows: dict = {}
-            for i, r in enumerate(pm.take_records(pid)):
-                rows[r.get("_key", i)] = r                  # a row updated in place: keep its last version
-            return list(rows.values())
-        pages = [(r["capcode"], r["message"]) for r in final("pocsag")]
-        words = [r["text"] for r in final("cw")]
-        calls = [(r["to"], r["from"]) for r in final("dmr")]
-        peak = max((float(r["peak"]) for r in final("selftest_file")), default=0.0)
-    if pages != [("1234567", "SELF TEST")] or words != ["TEST"] or calls != [(5678, 1234)]:
-        raise RuntimeError(f"unexpected decodes: POCSAG {pages}, Morse {words}, DMR {calls}")
-    if abs(peak - 0.5) > 0.01:
-        raise RuntimeError(f"the plugin loaded from a file saw a peak of {peak} (expected 0.5)")
-    return "POCSAG page, Morse word and DMR call decoded; a plugin file loaded and ran"
+            pm.shutdown()
+    if len(results) < 2:
+        raise RuntimeError(f"too few plugins checked: {results}")
+    return "; ".join(results)
 
 
 def _gui_and_playback() -> str:
@@ -245,7 +261,7 @@ def run(report_path: str | None = None) -> int:
         ("Audio (PortAudio)", _audio, True),
         ("librtlsdr", _librtlsdr, True),
         ("Scanning", _scanning, True),
-        ("Decoder plugins", _plugins, True),
+        ("Plugins", _plugins, True),
         ("GUI + IQ playback", _gui_and_playback, True),
     ]
     for name, fn, required in checks:

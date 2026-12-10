@@ -9,13 +9,16 @@ dots and dashes. Dot length adapts to the sender (5-60 WPM).
 
 from __future__ import annotations
 
+import uuid
 from collections import deque
 from datetime import datetime
 from typing import Optional
 
 import numpy as np
 
-from ..api import AUDIO_RATE, INPUT_AUDIO, ChannelBlock, Plugin, Setting
+from sdrscanner.plugins.api import (
+    AUDIO_RATE, INPUT_AUDIO, ChannelBlock, Plugin, Setting, word_wrap_setting,
+)
 
 MORSE = {
     ".-": "A", "-...": "B", "-.-.": "C", "-..": "D", ".": "E", "..-.": "F", "--.": "G", "....": "H",
@@ -66,6 +69,7 @@ class _Channel:
         self.line_no = line_no
         self.line_time = 0.0
         self.silent = 0.0
+        self.now = 0.0                                   # end time of the last block
 
 
 class CwPlugin(Plugin):
@@ -88,12 +92,14 @@ class CwPlugin(Plugin):
                 "Normally only audio with a signal above the channel's squelch level is decoded (the noise "
                 "after an FM carrier drops would otherwise look like elements). Turn on for weak CW on SSB "
                 "channels whose squelch is set above it."),
+        word_wrap_setting(True),
     )
 
     def __init__(self, host):
         super().__init__(host)
         self._ch: dict[str, _Channel] = {}
         self._lines = 0
+        self._keys = uuid.uuid4().hex[:8]      # row keys unique across restarts
 
     def process(self, block: ChannelBlock) -> None:
         st = self._ch.get(block.channel_id)
@@ -101,6 +107,7 @@ class CwPlugin(Plugin):
             st = self._ch[block.channel_id] = _Channel(block.channel_id, block.channel_name,
                                                        float(self.host.setting("wpm")), self._next_line())
         st.name = block.channel_name
+        st.now = block.time + len(block.samples) / AUDIO_RATE
         if not block.carrier and not self.host.setting("ignore_squelch"):
             self._idle(st, len(block.samples), block.time)      # no signal: as if the key were up
             return
@@ -341,7 +348,7 @@ class CwPlugin(Plugin):
             st.line_time = st.line_time or now
         st.line += text
         wpm = 1200.0 / (st.dot * 5.0)
-        self.host.publish({"_key": f"{st.cid}:{st.line_no}",
+        self.host.publish({"_key": f"{self._keys}:{st.cid}:{st.line_no}",
                            "time": datetime.fromtimestamp(st.line_time).strftime("%H:%M:%S"),
                            "channel": st.name, "wpm": int(round(wpm)), "pitch": int(round(st.pitch)),
                            "text": st.line.strip()})
@@ -351,7 +358,20 @@ class CwPlugin(Plugin):
         return self._lines
 
     def channel_removed(self, channel_id: str) -> None:
-        self._ch.pop(channel_id, None)
+        st = self._ch.pop(channel_id, None)
+        if st is not None:                       # finish what was being sent when the channel went away
+            if st.key:
+                self._edge(st, st.run, st.now)
+                st.key = False
+            self._flush_backlog(st, st.now)
+
+    @classmethod
+    def self_test(cls, run) -> str:
+        x = np.concatenate((morse_audio("TEST DE SDR", 20), np.zeros(AUDIO_RATE // 2, dtype=np.float32)))
+        text = [r["text"] for r in run(x, mode="USB")]
+        if text != ["TEST DE SDR"]:
+            raise RuntimeError(f"decoded {text}")
+        return "Morse decoded"
 
 
 # ---------------------------------------------------------------------------- test signals

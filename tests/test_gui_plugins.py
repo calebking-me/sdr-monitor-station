@@ -202,3 +202,53 @@ def test_user_plugin_with_its_own_panel(window, tmp_path):
     assert win._plugin_tabs["broken"].rows() == [{"word": "there"}]
     from sdrscanner.gui.channels import ChannelStrip
     assert ChannelStrip.decoder_name("hello") == "Hello"
+
+
+def test_doubtful_characters_are_marked_and_drawn(app):
+    from sdrscanner.gui.plugins import DOUBTFUL_TIP, MARKS_ROLE, RecordTable, clean_marks
+    t = RecordTable((("capcode", "Capcode"), ("message", "Message")))
+    t.resize(500, 200)
+    t.add_records([{"capcode": "???????", "message": "MEDICAL: 67 YOF", "_marks": {
+        "message": [(9, 11), [10, 14], ("x", 1), (40, 50)], "capcode": [(0, 7)], "bogus": [(0, 1)]}},
+        {"capcode": "1234567", "message": "clean", "_marks": "not a dict"}])
+    item = t.table.item(1, 1)                                  # the first record is the bottom row
+    assert item.data(MARKS_ROLE) == [(9, 14)] and item.toolTip() == DOUBTFUL_TIP
+    assert t.table.item(1, 0).data(MARKS_ROLE) == [(0, 7)]
+    assert t.table.item(0, 1).data(MARKS_ROLE) is None and not t.table.item(0, 1).toolTip()
+    assert clean_marks([(5, 2), (-3, 2), (1, 99)], 10) == [(0, 10)]
+    t.show()
+    assert not t.grab().isNull()                               # the delegate paints (marks, then wrap)
+    t.set_word_wrap(True)
+    assert t.table.wordWrap() and not t.grab().isNull()
+
+
+def test_word_wrap_follows_each_plugins_setting(window):
+    win = window()
+    pocsag, dmr = win._plugin_tabs["pocsag"], win._plugin_tabs["dmr"]
+    assert pocsag.table.wordWrap() and win._plugin_tabs["cw"].table.wordWrap() and not dmr.table.wordWrap()
+    values = win.plugins.settings_of("pocsag")
+    win.plugins.set_settings("pocsag", {**values, "word_wrap": False})
+    win._apply_plugin_view("pocsag")
+    assert not pocsag.table.wordWrap()
+    long = "A LONG PAGER MESSAGE " * 12
+    pocsag.add_records([{"time": "12:00:00", "message": long, "_marks": {"message": [(0, 6)]}}])
+    one_line = pocsag.table.rowHeight(0)
+    win.plugins.set_settings("pocsag", {**values, "word_wrap": True})
+    win._apply_plugin_view("pocsag")
+    assert pocsag.table.wordWrap() and pocsag.table.rowHeight(0) > one_line
+
+
+def test_settings_dialog_scrolls_and_signals(window):
+    from PySide6.QtWidgets import QScrollArea
+
+    from sdrscanner.gui.plugins import PluginsDialog, PluginSettingsDialog
+    dlg = PluginSettingsDialog("POCSAG settings", PocsagPlugin.settings,
+                               {s.key: s.default for s in PocsagPlugin.settings})
+    assert dlg.findChild(QScrollArea) is not None
+    assert set(dlg.values()) == {s.key for s in PocsagPlugin.settings}
+    win = window()
+    plugins_dlg = PluginsDialog(win.plugins, win.open_plugin_folder, win)
+    seen = []
+    plugins_dlg.settingsChanged.connect(seen.append)
+    plugins_dlg.settingsChanged.emit("pocsag")
+    assert seen == ["pocsag"]

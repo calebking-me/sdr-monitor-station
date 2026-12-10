@@ -1,4 +1,9 @@
-"""Plugins that come with the program (imported explicitly so packaged builds include them)."""
+"""The plugins that come with the program.
+
+Each is a self-contained package that uses only the public plugin API
+(sdrscanner.plugins.api), so it can also be distributed on its own: copied as a
+folder into the user plugin folder, or installed as a Python package.
+"""
 
 from .cw import CwPlugin
 from .dmr import DmrPlugin

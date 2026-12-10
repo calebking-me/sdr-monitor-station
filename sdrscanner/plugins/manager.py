@@ -1,7 +1,9 @@
 """Finds, runs and isolates plugins.
 
-Built-in plugins live in sdrscanner.plugins.builtin; user plugins are .py
-files in the user plugin folder (user_config_dir()/plugins). Each enabled
+Built-in plugins live in sdrscanner.plugins.builtin. User plugins are .py files,
+or folders (Python packages) for plugins made of several modules, in the user
+plugin folder (user_config_dir()/plugins); plugins installed as Python packages
+are found through the "sdrscanner.plugins" entry point group. Each enabled
 plugin gets its own worker thread with a bounded queue, so a slow or broken
 plugin can't hold up reception: blocks are dropped when it falls behind, and
 its exceptions are reported (and, if it keeps failing, it is turned off).
@@ -29,6 +31,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from ..config import user_config_dir
+from ..dsp import nominal_deviation
 from .api import (
     AUDIO_RATE, ID_RE, INPUT_DISCRIMINATOR, ChannelBlock, Plugin, PluginHost, valid_plugin_class,
 )
@@ -40,6 +43,8 @@ MAX_STORE_BYTES = 512 * 1024
 MAX_AUDIO_S = 2.0              # plugin audio buffered per channel
 PRIME_S = 0.12                 # plugin audio buffered before it starts playing (absorbs timing jitter)
 USER_PLUGIN_PREFIX = "sdrscanner_user_plugin_"
+ENTRY_POINT_GROUP = "sdrscanner.plugins"   # installed packages: [project.entry-points."sdrscanner.plugins"]
+MAX_USER_PLUGINS = 100
 
 
 def user_plugin_dir() -> Path:
@@ -105,7 +110,7 @@ class PluginStore:
 @dataclass
 class LoadedPlugin:
     cls: type
-    source: str                          # "built-in" or the file it came from
+    source: str                          # "built-in", the file or folder it came from, or "package ..."
     enabled: bool = False
     instance: Optional[Plugin] = None
     host: Optional["_Host"] = None
@@ -169,9 +174,10 @@ class _Host(PluginHost):
 class PluginManager:
     def __init__(self, store: Optional[PluginStore] = None, user_dir: Optional[Path] = None,
                  recordings_dir: Callable[[], Path] = lambda: Path.home() / "SDRScanner" / "recordings",
-                 builtins: Optional[list[type]] = None):
+                 builtins: Optional[list[type]] = None, entry_points: bool = False):
         self.store = store or PluginStore(persist=False)
         self.user_dir = user_dir
+        self.entry_points = entry_points            # also load installed plugin packages
         self.recordings_dir = recordings_dir
         self._builtins = builtins
         self.loaded: dict[str, LoadedPlugin] = {}
@@ -197,8 +203,18 @@ class PluginManager:
             builtins = self._builtins
         classes += [(c, "built-in") for c in builtins]
         if self.user_dir is not None and self.user_dir.is_dir():
-            for path in sorted(self.user_dir.glob("*.py"))[:100]:
-                classes += self._load_file(path)
+            try:
+                entries = sorted(self.user_dir.iterdir())
+            except OSError as e:
+                entries = []
+                self.problems.append(LoadProblem(str(self.user_dir), f"cannot read the plugin folder: {e}"))
+            found = [e for e in entries
+                     if (e.suffix == ".py" and e.is_file())
+                     or (e.is_dir() and not e.name.startswith((".", "_")) and (e / "__init__.py").is_file())]
+            for path in found[:MAX_USER_PLUGINS]:
+                classes += self._load_source(path)
+        if self.entry_points:
+            classes += self._load_entry_points()
         for cls, source in classes:
             problem = valid_plugin_class(cls)
             if problem:
@@ -212,25 +228,56 @@ class PluginManager:
             if self.store.enabled(cls.id, default=lp.builtin):
                 self._start(lp)
 
-    def _load_file(self, path: Path) -> list[tuple[type, str]]:
-        name = USER_PLUGIN_PREFIX + "".join(ch if ch.isalnum() else "_" for ch in path.stem)
+    def _load_source(self, path: Path) -> list[tuple[type, str]]:
+        """Plugin classes from a .py file, or from a folder that is a Python package."""
+        package = path.is_dir()
+        stem = path.name if package else path.stem
+        name = USER_PLUGIN_PREFIX + "".join(ch if ch.isalnum() else "_" for ch in stem)
         try:
-            spec = importlib.util.spec_from_file_location(name, path)
+            if package:              # relative imports between the package's modules work
+                spec = importlib.util.spec_from_file_location(name, path / "__init__.py",
+                                                              submodule_search_locations=[str(path)])
+            else:
+                spec = importlib.util.spec_from_file_location(name, path)
             if spec is None or spec.loader is None:
                 raise ImportError("cannot load this file")
             module = importlib.util.module_from_spec(spec)
             sys.modules[name] = module
             spec.loader.exec_module(module)
         except Exception as e:             # a user's file can raise anything
-            sys.modules.pop(name, None)
+            for mod in [m for m in sys.modules if m == name or m.startswith(name + ".")]:
+                sys.modules.pop(mod, None)
             self.problems.append(LoadProblem(str(path), f"failed to load: {type(e).__name__}: {e}"))
             return []
-        found = [obj for obj in vars(module).values()
-                 if isinstance(obj, type) and issubclass(obj, Plugin) and obj is not Plugin
-                 and obj.__module__ == module.__name__]
+        found: list[type] = []
+        for obj in vars(module).values():
+            if (isinstance(obj, type) and issubclass(obj, Plugin) and obj is not Plugin and obj not in found
+                    and (obj.__module__ == name or obj.__module__.startswith(name + "."))):
+                found.append(obj)
         if not found:
             self.problems.append(LoadProblem(str(path), "no Plugin subclass found"))
         return [(cls, str(path)) for cls in found]
+
+    def _load_entry_points(self) -> list[tuple[type, str]]:
+        """Plugin classes of installed packages ("sdrscanner.plugins" entry points)."""
+        try:
+            from importlib.metadata import entry_points
+            eps = list(entry_points(group=ENTRY_POINT_GROUP))
+        except Exception as e:
+            self.problems.append(LoadProblem("installed packages", f"cannot list plugins: {e}"))
+            return []
+        out: list[tuple[type, str]] = []
+        for ep in eps[:MAX_USER_PLUGINS]:
+            dist = getattr(ep, "dist", None)
+            source = f"package {dist.name} {dist.version}" if dist is not None else f"package {ep.value}"
+            try:
+                obj = ep.load()
+            except Exception as e:         # an installed package can raise anything
+                self.problems.append(LoadProblem(source, f"failed to load: {type(e).__name__}: {e}"))
+                continue
+            for cls in (obj if isinstance(obj, (list, tuple)) else [obj]):
+                out.append((cls, source))
+        return out
 
     def plugins(self) -> list[LoadedPlugin]:
         return list(self.loaded.values())
@@ -292,6 +339,19 @@ class PluginManager:
                 self._audio_owner.pop(cid, None)
                 self._audio.pop(cid, None)
         self._attached.pop(lp.id, None)
+
+    def wait_idle(self, pid: str, timeout: float = 10.0) -> bool:
+        """Wait until a plugin has processed everything queued for it so far (tests, self-test)."""
+        lp = self.loaded.get(pid)
+        q = lp.queue if lp is not None else None
+        if q is None or not lp.enabled:
+            return False
+        done = threading.Event()
+        try:
+            q.put(done, timeout=timeout)
+        except queue.Full:
+            return False
+        return done.wait(timeout)
 
     def shutdown(self) -> None:
         for lp in self.loaded.values():
@@ -370,7 +430,8 @@ class PluginManager:
                 continue
             block = ChannelBlock(cfg.id, cfg.name, float(cfg.frequency), cfg.mode, AUDIO_RATE, samples,
                                  t0, float(rssi_db), bool(squelch_open), start,
-                                 bool(squelch_open if carrier is None else carrier))
+                                 bool(squelch_open if carrier is None else carrier),
+                                 nominal_deviation(float(getattr(cfg, "bandwidth", 12_500.0))))
             self._attached.setdefault(lp.id, set()).add(cfg.id)
             self._put(lp, block)
 
@@ -407,6 +468,9 @@ class PluginManager:
                 continue
             if item is None:
                 break
+            if isinstance(item, threading.Event):           # wait_idle(): everything before it is done
+                item.set()
+                continue
             if item == "settings":
                 self._call(lp, inst.settings_changed)
             elif isinstance(item, tuple) and item[0] == "removed":

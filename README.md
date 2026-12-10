@@ -62,11 +62,13 @@ steps between sets of channels and stops wherever something is heard.
   tabs; a **borderless window** mode, full screen, and always-on-top (for a
   dedicated monitor).
 - **Decoders.** Attach a decoder to any channel: **POCSAG** pager messages
-  (saved to CSV if you like, with alerts on capcodes or keywords), **Morse code
-  (CW)**, and **DMR** (calls with talkgroup, radio ID and time slot, alerts, and
-  the digital buzz silenced). Each decoder lists what it finds in its own tab.
-- **Plugins.** Decoders are plugins, and you can add your own: a Python file in
-  the plugin folder adds a feature without changing the program.
+  (strong error correction, with doubtful characters underlined like a spelling
+  checker does; saved to CSV if you like, with alerts on capcodes or keywords),
+  **Morse code (CW)**, and **DMR** (calls with talkgroup, radio ID and time slot,
+  alerts, and the digital buzz silenced). Each decoder lists what it finds in its
+  own tab.
+- **Plugins.** Decoders are plugins, and you can add your own: a Python file (or
+  folder) in the plugin folder adds a feature without changing the program.
 - **Recording:** per-transmission WAV files, and raw IQ (SigMF) for playback.
 - **Sources:** USB dongle, rtl_tcp, or IQ file playback (no hardware needed).
 
@@ -519,31 +521,85 @@ A decoder turns what a channel receives into text. Three come with the program:
   them. The strip shows the channel's decoders (`⌁ POCSAG`).
 - **Results** appear in the decoder's own tab, newest first, with a filter box,
   *Clear* and *Export CSV…*. Rows that raised an alert are highlighted.
+  Characters a decoder isn't sure of are underlined with a red wavy line (hover
+  over them for a reminder). Each decoder has a *Wrap long text in the table*
+  setting.
 - **Alerts** follow the same options as channel alerts: a pop-up
   notification, a beep, and a line in *Messages*.
 - **Plugins → Plugins…** turns decoders on and off and opens their settings.
   The settings are stored for your user account, not in profiles. A shared
   profile can attach a decoder to a channel, but it can't change what the
   decoder does.
-- By default, decoders only look at a channel while its squelch is open, so
-  noise doesn't produce false results. Each decoder has an option to decode
-  all the time.
+- By default, the Morse and DMR decoders only look at a channel while its
+  squelch is open, so noise doesn't produce false results; each has an option to
+  decode all the time. POCSAG decodes all the time by default: it finds pager
+  signals reliably in noise, and this catches weak pagers that never open the
+  squelch.
 - Every decoder runs in its own thread, so a slow one can't hold up the audio.
   If one can't keep up, it skips blocks, and *Plugins…* shows how many.
 
 #### POCSAG pagers
 
+![Screenshot: the POCSAG tab - pages received through fades, the damaged parts underlined](docs/screenshot-pocsag.png)
+
 Decodes POCSAG pager messages at 512, 1200 and 2400 baud at once, in either
-polarity, correcting up to two bit errors per code word. Put an FM channel on
-the paging frequency and attach *POCSAG*. Each message shows its time, channel,
-capcode, function, type (numeric, alphanumeric or tone only), speed and text.
+polarity. Put an FM channel on the paging frequency and attach *POCSAG*. Each
+message shows its time, channel, capcode, function, type (numeric, alphanumeric
+or tone only), speed, quality (*good*, *fixed N* bits, or *damaged*) and text.
+
+How it gets weak and damaged pages through:
+
+- **Bit timing and soft bits.** A timing loop follows the transmitter's bit clock
+  (and its error), each bit is averaged over its whole length, and every bit gets
+  a reliability: how clearly it was received, lowered when the signal within the
+  bit is noisy (a fade).
+- **Errors and erasures.** POCSAG code words (BCH plus a parity bit) have a
+  minimum distance of 6, so they can correct 2 wrong bits, or fill in up to 5
+  unknown ones, or 1 wrong and 3 unknown. Unreliable bits are treated as unknown
+  instead of guessed, and a code word is only trusted when it is the only one
+  that close (Forney's generalized distance).
+- **What's known about the signal.** Sync words come every 544 bits: one too
+  damaged to recognise is assumed to be where it should be, and more wrong bits
+  are accepted there than when searching. A word near the idle code word is
+  idle, so a page ends cleanly. When several readings are possible, the one that
+  is valid text wins (printable characters, ordinary digits, only padding after
+  the end-of-message character).
+- **Bit slips.** The code is cyclic, so a word read a bit out of step can look
+  valid; slips are found by the number of corrections the words need and by
+  where the next sync word turns up, and the batch is read again.
+- **Pages never mix.** A damaged word is judged by what is around it: it doesn't
+  split a message, or join the next page's text onto it. A message whose address
+  was lost is still shown, with its capcode as `???????`.
+
+Characters it still isn't sure of are **underlined**; a page with any is marked
+*damaged*. A message whose start was lost begins with an underlined `…` (and
+one whose end may be missing ends with one). If the pager is received well off the channel's centre, *Messages*
+says how far, and which fine tune to set. On a 12.5 kHz channel decoding holds
+up to about ±900 Hz off (then one of the two tones falls outside the channel
+filter); a 25 kHz channel tolerates much more, at the cost of a little
+sensitivity. The hint appears from 600 Hz, before it gets that far.
+
+On a modelled channel (`tests/bench_pocsag.py`) it decodes every page from about
+6 dB signal-to-noise ratio in the channel at all three speeds (7 dB at 2400 baud
+when the signal is also 800 Hz off and its clock 300 ppm out). Through 40 ms
+fades it underlines the damage rather than showing wrong text, and above 6 dB
+it practically never shows wrong text without underlining it.
 
 | Setting | |
 |---|---|
+| Decode | *All the time* (default), *while a signal is above the squelch level*, or *while the squelch is open* |
+| Decode 512 / 1200 / 2400 baud | Turn off speeds not used where you listen (saves processing) |
+| Error correction | *Best*: soft decisions and erasures, doubtful characters underlined. *Strict*: only the standard 2-bit correction; damaged parts shown as `?` |
+| Messages with damaged parts | Show them (underlined) or hide them |
 | Message format | *Automatic*: function 0 is numeric and the others alphanumeric (the usual convention). Or always numeric, or always alphanumeric |
-| Alert on capcodes | Capcodes or ranges, e.g. `1234567, 2000000-2000999` |
-| Alert on keywords | Words or phrases, e.g. `fire, smoke`. A message containing any of them alerts (any case) |
-| Save messages to CSV | One file per day: `<recordings folder>/pocsag/pocsag_YYYY-MM-DD.csv`, with date, time, channel, frequency, capcode, function, type, baud and message |
+| Character set | ASCII, or the German, Swedish/Finnish or Danish/Norwegian letters some pagers send in place of `[ \ ] { \| } ~` |
+| Show tone-only pages | Pages without a message |
+| Only show capcodes, Hide capcodes | Capcodes or ranges, e.g. `1234567, 2000000-2000999` |
+| Hide repeats within (seconds) | The same message to the same capcode again is shown once; a clean repeat replaces a damaged first copy. 0 = show every one |
+| Alert on capcodes | Capcodes or ranges |
+| Alert on keywords | Words or phrases, e.g. `fire, smoke`. A message containing any of them alerts (any case); optionally *whole words only* |
+| Save messages to CSV | One file per day, `pocsag_YYYY-MM-DD.csv`, in *CSV folder* (empty = `<recordings folder>/pocsag`), with date, time, channel, frequency, capcode, function, type, baud, message, quality and the positions of doubtful characters |
+| Wrap long text in the table | On by default |
 
 #### Morse code (CW)
 
@@ -561,7 +617,8 @@ sending speed (5–60 WPM) by itself. A pause of 3 s starts a new line.
   would otherwise look like dots and dashes.
 
 It was tested with machine-sent Morse. Hand-sent Morse with uneven timing may
-decode less well, and a signal buried in noise turns into random letters.
+decode less well, and a signal buried in noise turns into random letters. Long
+lines wrap in the table (*Wrap long text in the table*).
 
 #### DMR
 
@@ -613,7 +670,7 @@ full level. **Solo** on any channel mutes every channel that isn't soloed.
 | IQ recordings | Same folder, SigMF `cu8` (`.sigmf-data` + `.sigmf-meta`), about 4.8 MB/s at 2.4 MS/s |
 | Activity log | *File → Export activity log (CSV)* |
 | Plugin settings | `plugins.json` next to `last_profile.json` (which plugins are on, and their settings) |
-| Your plugins | The `plugins` folder next to `last_profile.json` (*Plugins → Open plugin folder*) |
+| Your plugins | The `plugins` folder next to `last_profile.json` (*Plugins → Open plugin folder*): `.py` files and plugin folders |
 | Decoder results | A decoder tab's *Export CSV…*; POCSAG can also save every message (see [POCSAG](#pocsag-pagers)) |
 
 Supported IQ playback formats: SigMF (`cu8`, `ci8`, `ci16_le`, `cf32_le`); WAV IQ
@@ -653,9 +710,11 @@ folder* opens it:
 - Linux: `~/.config/SDRScanner/plugins/`
 - macOS: `~/Library/Application Support/SDRScanner/plugins/`
 
-Plugin files are loaded when the program starts. A new plugin is off until you
-turn it on under *Plugins → Plugins…*. Then attach it to channels like a
-built-in decoder. If a file can't be loaded, *Plugins…* and *Messages* say why.
+Plugin files are loaded when the program starts. A plugin made of several
+modules is a folder (a Python package, with `__init__.py`) in the plugin
+folder. A new plugin is off until you turn it on under *Plugins → Plugins…*.
+Then attach it to channels like a built-in decoder. If a plugin can't be loaded,
+*Plugins…* and *Messages* say why.
 
 > **Plugins are programs.** A plugin runs inside the scanner with your rights:
 > it can read and change your files and use the network. Only install plugins
@@ -715,6 +774,7 @@ What a plugin class can set:
 | `columns` | `(key, title)` pairs: the plugin gets a tab with a table of the records it publishes |
 | `settings` | `Setting(key, label, kind, default, help, choices=…, minimum=…, maximum=…)`, where kind is `"text"`, `"bool"`, `"int"`, `"float"` or `"choice"` (`choices=(("value", "Label"), …)`). The settings form under *Plugins…* is built from these |
 | `replaces_audio` | `True` if the plugin can play audio for its channels instead of their own (see `host.play`) |
+| `api_version` | The plugin API version it needs (default 1). A plugin needing a newer API than the program has isn't loaded |
 
 Methods it can override. All but the last two run on the plugin's own thread:
 
@@ -726,29 +786,51 @@ Methods it can override. All but the last two run on the plugin's own thread:
 | `settings_changed()` | After the user changes the plugin's settings |
 | `create_panel(parent)` | GUI thread. Optional: your own Qt widget for the tab instead of the table. It needs an `add_records(records)` method |
 | `wants_audio_for(channel_id)` | Any thread. With `replaces_audio`: whether the plugin plays this channel's audio right now |
+| `self_test(run)` | A class method that `--self-test` calls: make a test signal, decode it with `run(samples, mode="FM", settings=None)` (which returns the records), and raise if they're wrong |
 
 `block` has `channel_id`, `channel_name`, `frequency` (Hz), `mode`, `rate`
 (48000), `samples` (a float32 NumPy array), `time` (Unix time of the first
 sample), `rssi_db` (dBFS), `squelch_open`, `carrier` (a signal above the
-squelch level, without the hang time and tone squelch), and `start` (the
-position of the first sample in the channel's stream: a jump means samples were
-skipped).
+squelch level, without the hang time and tone squelch), `start` (the position
+of the first sample in the channel's stream: a jump means samples were
+skipped), and `deviation_hz` (what 1.0 means in discriminator samples: 2.5 kHz
+on 12.5 kHz channels, 5 kHz on 25 kHz ones).
 
 `self.host` gives the plugin:
 
 | | |
 |---|---|
 | `setting(key)` | The current value of one of its settings |
-| `publish(record)` | Adds a row (a dict) to its tab. A record with a `"_key"` replaces the earlier row with the same key, for something that is still going on. `"alert": True` highlights the row |
+| `publish(record)` | Adds a row (a dict) to its tab. A record with a `"_key"` replaces the earlier row with the same key, for something that is still going on. `"alert": True` highlights the row. `"_marks": {"message": [(start, end), ...]}` underlines those characters of a column as doubtful |
 | `alert(text)` | An alert: notification, beep and *Messages*, as set for channel alerts |
 | `message(text)` | A line in *Messages* |
 | `play(channel_id, samples, rate)` | Audio played instead of the channel's own (with `replaces_audio`) |
 | `data_dir()` | A folder for the plugin's files: `<recordings folder>/<plugin id>` |
 
+`sdrscanner.plugins` also has helpers: `word_wrap_setting(default)` (the
+*Wrap long text in the table* setting, which the program applies to the tab),
+`parse_ranges("1, 5-9")`, `in_ranges(value, ranges)`, `spans(flags)` (runs of
+`True` as `_marks` ranges) and `csv_safe(value)` (a CSV cell a spreadsheet won't
+run as a formula).
+
 An exception in a plugin is reported in *Messages* and doesn't stop the
 scanner. After 50 failures in a row, the plugin is turned off. Settings are
 checked against their kind and limits before the plugin sees them. The
 built-in decoders in `sdrscanner/plugins/builtin/` are complete examples.
+
+**Distributing a plugin.** A plugin that imports nothing from `sdrscanner`
+except `sdrscanner.plugins` can be shared on its own: as a `.py` file or a
+folder to put in the plugin folder, or as a Python package that declares an
+entry point (then it is found when installed with `pip`, running from source):
+
+```toml
+[project.entry-points."sdrscanner.plugins"]
+level_log = "level_log:LevelLog"
+```
+
+The built-in decoders are written that way, one self-contained package each, so
+they can move out of the program later; a test checks that each still works
+when copied into a plugin folder on its own.
 
 Running from source, a plugin can use any installed package. The Windows
 build includes NumPy, SciPy (signal processing), PySide6 and the commonly used
@@ -896,7 +978,7 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-The suite has 341 tests:
+The suite has 380 tests:
 
 - **DSP**: tone recovery at every supported sample rate, FM and AM including
   AGC, mixed multi-channel banks, seamless bank rebuilds, adjacent-channel
@@ -914,11 +996,16 @@ The suite has 341 tests:
   transmission hold (merging and splitting), DCS end to end, IQ record and
   playback, and restarts.
 - **Security regressions**.
-- **Plugins**: loading users' plugin files (and reporting broken ones), the
-  README example, settings validation, profiles that try to configure plugins,
-  error isolation, slow plugins, audio from plugins, and lost-sample detection.
-- **Decoders**: POCSAG at every speed and polarity, with bit errors, CSV output
-  and alerts; Morse at 5–60 WPM, in noise, and messages of only dots or dashes;
+- **Plugins**: loading users' plugin files and folders and installed packages
+  (and reporting broken ones), the README example, settings validation, profiles
+  that try to configure plugins, error isolation, slow plugins, audio from
+  plugins, lost-sample detection, and each built-in decoder working on its own
+  from a plugin folder (and importing only the plugin API).
+- **Decoders**: POCSAG's errors-and-erasures decoding against its guarantees,
+  weak, mistuned and fading signals on a modelled radio channel (no wrong text,
+  no pages from noise), the sync flywheel, bit slips, damaged idle and address
+  words, content-based choices, every setting and the CSV file; Morse at
+  5–60 WPM, in noise, and messages of only dots or dashes;
   DMR error-correcting codes against published values, repeater and direct
   mode, noise, clock error, call tracking, alerts and a voice decoder program.
   An end-to-end run decodes a pager, a DMR repeater and a repeater's Morse ID
@@ -930,6 +1017,10 @@ The suite has 341 tests:
   decoder tabs.
 
 On a headless Linux box, run with `QT_QPA_PLATFORM=offscreen`.
+
+`python tests/bench_pocsag.py` measures the POCSAG decoder on the modelled radio
+channel: how many pages come through correct, marked, wrong or not at all, at a
+range of signal-to-noise ratios, mistuned, with clock error and with fades.
 
 ### Building the Windows .exe
 
@@ -988,7 +1079,10 @@ sdrscanner/
   native.py      librtlsdr DLL discovery (user-supplied DLL overrides the bundled one)
   selftest.py    --self-test installation check
   plugins/       plugin API (api.py), loading and running plugins (manager.py)
-    builtin/     the POCSAG, Morse (CW) and DMR decoders
+    builtin/     the decoders, one self-contained package each:
+      pocsag/    receiver (bit clock, soft bits), framer (sync, slips), code (errors and erasures), text
+      cw/        Morse
+      dmr/       DMR receiver and codes
   gui/           PySide6 + pyqtgraph interface (main window, spectrum, picker, themes, view settings, plugins)
   tools/gen_iq.py  synthetic multi-channel FM/AM test-signal generator
 packaging/       PyInstaller spec, launcher, icon, Windows build script

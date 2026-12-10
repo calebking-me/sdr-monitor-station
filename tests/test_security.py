@@ -102,7 +102,7 @@ def test_no_shell_or_eval_in_sources():
     # Bare builtins only: Qt's dialog.exec() / app.exec() are fine.
     bad = re.compile(r"\b(os\.system|os\.popen|pickle|shell=True|yaml\.load\()|(?<![.\w])(eval|exec)\(")
     starts_programs = re.compile(r"\bsubprocess\b")
-    allowed = {root / "plugins" / "builtin" / "dmr.py"}
+    allowed = {root / "plugins" / "builtin" / "dmr" / "plugin.py"}
     hits = [f"{p.name}:{i}" for p in root.rglob("*.py")
             for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
             if bad.search(line) or (starts_programs.search(line) and p not in allowed)]

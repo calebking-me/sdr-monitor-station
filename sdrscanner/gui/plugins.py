@@ -1,4 +1,9 @@
-"""Plugins in the GUI: the Plugins dialog, plugin settings forms and the tables of decoder tabs."""
+"""Plugins in the GUI: the Plugins dialog, plugin settings forms and the tables of decoder tabs.
+
+Records may mark characters of a column as doubtful (api.MARKS); the table underlines
+them with a red wavy line, like a spelling checker. A plugin's "word_wrap" setting
+(api.WORD_WRAP) makes its table wrap long text.
+"""
 
 from __future__ import annotations
 
@@ -6,21 +11,135 @@ import csv
 import html
 from typing import Callable, Optional
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QBrush, QColor, QFont, QPainterPath, QPalette, QPen, QTextCharFormat, QTextCursor, QTextDocument, QTextOption,
+)
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
+    QScrollArea, QSpinBox, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QTableWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 from ..activity import csv_safe
-from ..plugins.api import MAX_TEXT_SETTING, Setting
+from ..plugins.api import MARKS, MAX_TEXT_SETTING, Setting
 from ..plugins.manager import LoadedPlugin, PluginManager
 from . import theme
 
 MAX_TABLE_ROWS = 5000
 INT_LIMIT = 2_000_000_000
+MARKS_ROLE = Qt.UserRole + 1          # [(start, end), ...] of doubtful characters in a cell
+DOUBTFUL_TIP = "Underlined characters were received damaged and may be wrong"
+
+
+def clean_marks(marks, length: int) -> list[tuple[int, int]]:
+    """Valid, sorted, non-overlapping character ranges within a text of `length`."""
+    out: list[tuple[int, int]] = []
+    if not isinstance(marks, (list, tuple)):
+        return out
+    for m in marks[:500]:
+        try:
+            a, b = int(m[0]), int(m[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        a, b = max(0, a), min(length, b)
+        if a < b:
+            out.append((a, b))
+    out.sort()
+    merged: list[tuple[int, int]] = []
+    for a, b in out:
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+class MarkedTextDelegate(QStyledItemDelegate):
+    """Draws cells with doubtful characters, underlining those with a wavy line (wrapping if the
+    table wraps); other cells are drawn as usual."""
+
+    def __init__(self, view: QTableWidget):
+        super().__init__(view)
+        self.view = view
+
+    def _document(self, option: QStyleOptionViewItem, index, width: float | None) -> QTextDocument:
+        doc = QTextDocument()
+        doc.setDocumentMargin(3)
+        doc.setDefaultFont(option.font)
+        text_option = QTextOption()
+        text_option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere if width is not None
+                                else QTextOption.NoWrap)
+        doc.setDefaultTextOption(text_option)
+        selected = bool(option.state & QStyle.State_Selected)
+        normal = QTextCharFormat()
+        normal.setForeground(option.palette.color(QPalette.HighlightedText if selected else QPalette.Text))
+        QTextCursor(doc).insertText(str(index.data(Qt.DisplayRole) or ""), normal)
+        if width is not None:
+            doc.setTextWidth(max(10.0, width))
+        return doc
+
+    @staticmethod
+    def _squiggles(painter, doc: QTextDocument, marks: list[tuple[int, int]]) -> None:
+        """A red wavy line under each doubtful character range (on every line it spans)."""
+        doc.documentLayout()                           # lays the text out
+        block = doc.firstBlock()
+        layout = block.layout()
+        if layout is None:
+            return
+        pen = QPen(theme.color("bad"))
+        pen.setWidthF(1.2)
+        pen.setCapStyle(Qt.RoundCap)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        origin = layout.position()
+        for a, b in marks:
+            for i in range(layout.lineCount()):
+                line = layout.lineAt(i)
+                start, end = max(a, line.textStart()), min(b, line.textStart() + line.textLength())
+                if start >= end:
+                    continue
+                x0 = origin.x() + line.cursorToX(start)[0]
+                x1 = origin.x() + line.cursorToX(end)[0]
+                y = origin.y() + line.y() + line.ascent() + 2.0
+                path = QPainterPath()
+                path.moveTo(x0, y)
+                x, up, step = x0, True, 2.0
+                while x < x1:
+                    nx = min(x1, x + step)
+                    path.lineTo(nx, y - 1.5 if up else y + 0.5)
+                    x, up = nx, not up
+                painter.drawPath(path)
+
+    def paint(self, painter, option, index) -> None:
+        if not index.data(MARKS_ROLE):
+            super().paint(painter, option, index)
+            return
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""                                   # background, selection and focus only
+        style = opt.widget.style() if opt.widget is not None else QApplication.style()
+        style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
+        rect = opt.rect
+        doc = self._document(opt, index, rect.width() if self.view.wordWrap() else None)
+        text = str(index.data(Qt.DisplayRole) or "")
+        painter.save()
+        top = max(0.0, (rect.height() - doc.size().height()) / 2)
+        painter.translate(rect.left(), rect.top() + top)
+        painter.setClipRect(QRectF(0, -top, rect.width(), rect.height()))
+        doc.drawContents(painter, QRectF(0, -top, rect.width(), rect.height()))
+        self._squiggles(painter, doc, clean_marks(index.data(MARKS_ROLE), len(text)))
+        painter.restore()
+
+    def sizeHint(self, option, index) -> QSize:
+        if not index.data(MARKS_ROLE):
+            return super().sizeHint(option, index)
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        width = self.view.columnWidth(index.column()) if self.view.wordWrap() else None
+        doc = self._document(opt, index, width)
+        return QSize(int(doc.idealWidth()) + 2, int(doc.size().height()) + 2)
 
 
 def cell_text(value) -> str:
@@ -64,6 +183,10 @@ class RecordTable(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.verticalHeader().setVisible(False)
         self.table.setWordWrap(False)
+        self.table.setItemDelegate(MarkedTextDelegate(self.table))
+        self._relayout = QTimer(self, singleShot=True, interval=150)
+        self._relayout.timeout.connect(self._fit_rows)
+        hdr.sectionResized.connect(lambda *_: self.table.wordWrap() and self._relayout.start())
         row = QHBoxLayout()
         row.addWidget(self.filter, 1)
         row.addWidget(self.count)
@@ -91,7 +214,20 @@ class RecordTable(QWidget):
         if not self._sized and self.table.rowCount():
             self._sized = True
             self.table.resizeColumnsToContents()
+            if self.table.wordWrap():
+                self._fit_rows()
         self._update_count()
+
+    def set_word_wrap(self, on: bool) -> None:
+        """Wrap long text onto several lines (rows grow), or keep every row one line high."""
+        on = bool(on)
+        if on == self.table.wordWrap():
+            return
+        self.table.setWordWrap(on)
+        self._fit_rows()
+
+    def _fit_rows(self) -> None:
+        self.table.resizeRowsToContents()
 
     def _add(self, rec: dict) -> None:
         key = rec.get("_key")
@@ -108,8 +244,14 @@ class RecordTable(QWidget):
             row = 0
         self._records[key] = rec
         alert = bool(rec.get("alert"))
+        marks = rec.get(MARKS) if isinstance(rec.get(MARKS), dict) else {}
         for c, (k, _) in enumerate(self.columns):
-            item = QTableWidgetItem(cell_text(rec.get(k)))
+            text = cell_text(rec.get(k))
+            item = QTableWidgetItem(text)
+            doubtful = clean_marks(marks.get(k), len(text))
+            if doubtful:
+                item.setData(MARKS_ROLE, doubtful)
+                item.setToolTip(DOUBTFUL_TIP)
             if alert:
                 f = QFont(item.font())
                 f.setBold(True)
@@ -118,6 +260,8 @@ class RecordTable(QWidget):
                 color.setAlpha(60)
                 item.setBackground(QBrush(color))
             self.table.setItem(row, c, item)
+        if self.table.wordWrap():
+            self.table.resizeRowToContents(row)
         self._filter_row(row)
 
     def _row_text(self, row: int) -> str:
@@ -209,7 +353,8 @@ class PluginSettingsDialog(QDialog):
         self.setWindowTitle(title)
         self.settings = list(settings)
         self.widgets = {}
-        form = QFormLayout()
+        body = QWidget()
+        form = QFormLayout(body)
         for s in self.settings:
             w = _setting_widget(s, values.get(s.key, s.default))
             self.widgets[s.key] = w
@@ -223,10 +368,17 @@ class PluginSettingsDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         buttons.button(QDialogButtonBox.RestoreDefaults).clicked.connect(self.restore_defaults)
+        scroll = QScrollArea()                         # plugins can have many settings
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(body)
         lay = QVBoxLayout(self)
-        lay.addLayout(form)
+        lay.addWidget(scroll)
         lay.addWidget(buttons)
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(560)
+        screen = QApplication.primaryScreen()
+        tall = screen.availableGeometry().height() if screen is not None else 900
+        self.resize(600, min(int(tall * 0.8), body.sizeHint().height() + 90))
 
     def restore_defaults(self) -> None:
         for s in self.settings:
@@ -248,6 +400,7 @@ class PluginsDialog(QDialog):
     """Turn plugins on and off, change their settings, see what failed to load."""
 
     pluginsChanged = Signal()
+    settingsChanged = Signal(str)                      # plugin id
 
     COLUMNS = ["On", "Plugin", "Version", "From", "Status"]
 
@@ -364,3 +517,4 @@ class PluginsDialog(QDialog):
         dlg = PluginSettingsDialog(f"{lp.name} settings", lp.cls.settings, self.manager.settings_of(lp.id), self)
         if dlg.exec() == QDialog.Accepted:
             self.manager.set_settings(lp.id, dlg.values())
+            self.settingsChanged.emit(lp.id)
