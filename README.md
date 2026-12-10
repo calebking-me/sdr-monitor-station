@@ -896,7 +896,7 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-The suite has 220 tests:
+The suite has 341 tests:
 
 - **DSP**: tone recovery at every supported sample rate, FM and AM including
   AGC, mixed multi-channel banks, seamless bank rebuilds, adjacent-channel
