@@ -774,7 +774,7 @@ What a plugin class can set:
 | `columns` | `(key, title)` pairs: the plugin gets a tab with a table of the records it publishes |
 | `settings` | `Setting(key, label, kind, default, help, choices=…, minimum=…, maximum=…)`, where kind is `"text"`, `"bool"`, `"int"`, `"float"` or `"choice"` (`choices=(("value", "Label"), …)`). The settings form under *Plugins…* is built from these |
 | `replaces_audio` | `True` if the plugin can play audio for its channels instead of their own (see `host.play`) |
-| `api_version` | The plugin API version it needs (default 1). A plugin needing a newer API than the program has isn't loaded |
+| `api_version` | The plugin API version it needs (default 1; 2 for what SDR Scanner 0.5.0 added: `deviation_hz`, `_marks`, the helpers, `self_test`). A plugin needing a newer API than the program has isn't loaded |
 
 Methods it can override. All but the last two run on the plugin's own thread:
 
@@ -1049,7 +1049,7 @@ does the same on every push and pull request. It runs the test suite on
 Windows, builds the exe, runs its self-test, and uploads the zip as an
 artifact.
 
-To publish a GitHub release with the zip, either push a tag such as `v0.4.0`,
+To publish a GitHub release with the zip, either push a tag such as `v0.5.0`,
 or run the workflow manually on `main` (*Actions → Windows build → Run
 workflow*) with *release_tag* set. A manual run creates the tag for you. In both
 cases the tag must match the app version. When you bump the version, update

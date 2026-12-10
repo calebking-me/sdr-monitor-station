@@ -28,8 +28,9 @@ Everything a plugin needs from the program is in this module (and re-exported by
 sdrscanner.plugins): a plugin that imports nothing else from sdrscanner can be
 packaged and distributed on its own. The built-in plugins are written that way.
 
-API versions: 1 (SDR Scanner 0.4.0); 2 adds ChannelBlock.deviation_hz, uncertainty
-marks in records, the word_wrap setting, csv_safe / parse_ranges and Plugin.self_test.
+API versions: 1 (SDR Scanner 0.4.0); 2 (0.5.0) adds ChannelBlock.deviation_hz,
+uncertainty marks in records, the word_wrap setting, csv_safe / parse_ranges / spans
+and Plugin.self_test.
 A plugin sets `api_version` to the version it needs; newer than this program's
 API_VERSION and it isn't loaded.
 """
