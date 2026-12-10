@@ -10,6 +10,10 @@ on, the DSP thread receives one scan set at a time and asks the reader thread
 to retune between sets (planner.plan_scan, scan.ScanController). Every retune
 request has a sequence number; the reader tags each chunk with the request it
 was read after, and the DSP thread drops chunks from before the latest one.
+
+Plugins (decoders): every chunk, the channels with plugins attached hand their
+discriminator output and/or audio to the PluginManager (`plugins`), which runs
+each plugin on its own thread; a plugin may also supply a channel's audio.
 """
 
 from __future__ import annotations
@@ -49,6 +53,7 @@ class Chunk:
     fs: float
     center: float
     seq: int = 0              # the retune request this chunk was read after
+    pos: int = 0              # position of samples[0] in the source's stream (discarded samples count)
 
 
 @dataclass
@@ -169,6 +174,9 @@ class Engine:
         self.source_factory: Optional[Callable[[object], IQSource]] = None
         # channel id -> unix time until which the channel is muted (temporary mutes)
         self.mute_until: dict[str, float] = {}
+        # Plugins (a PluginManager, set by the application): fed from the DSP thread.
+        self.plugins = None
+        self._plug_end: dict[str, tuple[int, int]] = {}   # channel id -> (channelizer id, stream pos fed to)
 
     # ----------------------------------------------------------------- control
     @property
@@ -353,6 +361,7 @@ class Engine:
         cfg = self.config.radio
         applied = 0          # sequence number of the last retune request carried out
         discard = 0          # samples still to throw away after a retune
+        pos = 0              # stream position of the next sample (a gap is left when the source reopens)
         try:
             while self._running:
                 if src is None:
@@ -360,6 +369,7 @@ class Engine:
                         src = (self.source_factory or make_source)(cfg)
                         applied, center = self._initial_tuning()
                         discard = 0
+                        pos += 1 << 24
                         src.open(center)
                         self._source_tunable = src.tunable
                         self._center, self._fs = src.center, src.sample_rate
@@ -407,7 +417,9 @@ class Engine:
                 try:
                     if discard > 0:
                         # Samples in the USB / network buffers were taken before the retune.
-                        discard -= max(1, len(src.read(min(discard, CHUNK_SAMPLES))))
+                        got = len(src.read(min(discard, CHUNK_SAMPLES)))
+                        discard -= max(1, got)
+                        pos += got
                         continue
                     x = src.read(CHUNK_SAMPLES)
                 except EndOfStream:
@@ -421,7 +433,8 @@ class Engine:
                     src = None
                     self._sleep(RECONNECT_DELAY)
                     continue
-                chunk = Chunk(x, src.sample_rate, src.center, applied)
+                chunk = Chunk(x, src.sample_rate, src.center, applied, pos)
+                pos += len(x)
                 try:
                     self._q.put_nowait(chunk)
                 except queue.Full:
@@ -455,6 +468,9 @@ class Engine:
             rec, self._iq_rec = self._iq_rec, None
             if rec:
                 rec.close()
+            if self.plugins is not None:
+                self.plugins.channels_now(set())
+            self._plug_end.clear()
 
     def _dsp_loop_inner(self) -> None:
         chz: Optional[Channelizer] = None
@@ -506,7 +522,7 @@ class Engine:
             with self._lock:
                 self._spectrum.append((chunk.center, row))
 
-            any_open, tone_wait = self._process_frames(chz, bank, chunk.samples)
+            any_open, tone_wait = self._process_frames(chz, bank, chunk.samples, chunk.pos)
             if self._scan_on:
                 self._scan_after_chunk(chz, chunk, any_open, tone_wait)
 
@@ -751,10 +767,24 @@ class Engine:
                 self._close_event(cid, ev.last_open + chz.frame_seconds)
         self._look, self._suspended, self._resume_idx = None, set(), None
 
-    def _process_frames(self, chz: Channelizer, bank: ChannelBank, x: np.ndarray) -> tuple[bool, float]:
+    def _process_frames(self, chz: Channelizer, bank: ChannelBank, x: np.ndarray,
+                        pos: int = -1) -> tuple[bool, float]:
         rows = bank.rows
         cfgs = [r.cfg for r in rows]
         C = len(cfgs)
+        pm = self.plugins
+        # Plugins: which rows feed them (row, cfg, wants discriminator, wants audio), which they play.
+        feeds: list[tuple[int, ChannelConfig, bool, bool]] = []
+        replaced: list[int] = []
+        if pm is not None:
+            for i, c in enumerate(cfgs):
+                if c.decoders and c.id != LISTEN_ID:
+                    want_d, want_a = pm.needs(c)
+                    if want_d or want_a:
+                        feeds.append((i, c, want_d, want_a))
+                    if pm.replaces_audio(c):
+                        replaced.append(i)
+        parts: dict[int, tuple[list, list]] = {i: ([], []) for i, *_ in feeds}
         rec_dir = self.config.effective_recordings_dir()
         frame_dur = chz.frame_seconds
         hop = chz.hop_c
@@ -779,6 +809,17 @@ class Engine:
             any_open = any_open or any(f.open)
             now = time.time()
             out = f.audio                 # what each row plays this frame (rows may be swapped below)
+            for i, _c, want_d, want_a in feeds:
+                if want_d and f.disc is not None:
+                    parts[i][0].append(f.disc[i].astype(np.float32))
+                if want_a and f.raw is not None:
+                    parts[i][1].append(f.raw[i].copy())
+            if replaced:
+                # A plugin plays these channels (e.g. decoded digital voice, or silence for its noise).
+                out = f.audio.copy()
+                for i in replaced:
+                    a = pm.take_audio(cfgs[i].id, hop)
+                    out[i] = a if a is not None and len(a) == hop else 0.0
             for i, cfg in enumerate(cfgs):
                 cid = cfg.id
                 is_open = f.open[i]
@@ -863,7 +904,7 @@ class Engine:
 
             if self.audio and self.audio.enabled:
                 any_solo = any(c.solo for c in cfgs)
-                audible = [(f.open[i] or c.id in delay) and not c.mute and c.id not in muted
+                audible = [(f.open[i] or c.id in delay or i in replaced) and not c.mute and c.id not in muted
                            and (c.solo or not any_solo or c.id == LISTEN_ID) and c.volume > 0
                            for i, c in enumerate(cfgs)]
                 priority_on = any(audible[i] and cfgs[i].priority for i in range(C))
@@ -883,6 +924,8 @@ class Engine:
                     np.clip(mix, -1.0, 1.0, out=mix)
                     self.audio.write(key, mix)
 
+        if pm is not None:
+            self._feed_plugins(pm, chz, feeds, parts, last, pos, len(x))
         if last is not None:
             with self._lock:
                 for i, cfg in enumerate(cfgs):
@@ -894,6 +937,28 @@ class Engine:
                     st.dcs = last.dcs[i]
                     st.state = "active" if last.open[i] else "idle"
         return any_open, self._tone_wait(cfgs, last)
+
+    def _feed_plugins(self, pm, chz: Channelizer, feeds: list, parts: dict, last, pos: int, n_in: int) -> None:
+        """Hand this chunk of every channel with plugins attached to them (one block per channel)."""
+        fed = {cfg.id for _i, cfg, _d, _a in feeds}
+        t_end = time.time()
+        for i, cfg, _want_d, _want_a in feeds:
+            disc_parts, audio_parts = parts[i]
+            if not disc_parts and not audio_parts:
+                continue
+            disc = np.concatenate(disc_parts) if disc_parts else None
+            audio = np.concatenate(audio_parts) if audio_parts else None
+            n = len(disc) if disc is not None else len(audio)
+            here = (id(chz), pos)
+            continuous = pos >= 0 and self._plug_end.get(cfg.id) == here
+            self._plug_end[cfg.id] = (id(chz), pos + n_in)
+            rssi = float(last.rssi[i]) if last is not None else -150.0
+            is_open = bool(last.open[i]) if last is not None else False
+            carrier = bool(last.carrier[i]) if last is not None else False
+            pm.feed(cfg, disc, audio, t_end - n / AUDIO_RATE, rssi, is_open, continuous, carrier)
+        pm.channels_now(fed)
+        for cid in [k for k in self._plug_end if k not in fed]:
+            del self._plug_end[cid]
 
     def _tone_wait(self, cfgs: list, f) -> float:
         """How long the scanner should wait for tone-squelched carriers whose tone is not known yet.

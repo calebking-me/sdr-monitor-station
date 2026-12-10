@@ -31,6 +31,12 @@ class SimTransmitter:
     ctcss: Optional[float] = None
     dcs: Optional[str] = None
     dcs_inverted: bool = False
+    # A modulating signal in place of the test tone (FM: frequency offset = deviation x value), e.g. a
+    # data waveform for decoder plugins. Sampled at baseband_rate from stream time baseband_start;
+    # unmodulated carrier before and after.
+    baseband: Optional[np.ndarray] = None
+    baseband_rate: float = 48_000.0
+    baseband_start: float = 0.0
 
     def on(self, t: np.ndarray) -> np.ndarray:
         if not self.bursts:
@@ -98,8 +104,14 @@ class SimulatedSource(IQSource):
             on = tx.on(t)
             if not on.any():
                 continue
-            audio = 0.8 * np.sin(2 * np.pi * tx.audio_hz * t)
-            if tx.mode == MODE_FM and tx.ctcss:
+            if tx.baseband is not None:
+                bt = tx.baseband_start + np.arange(len(tx.baseband)) / tx.baseband_rate
+                audio = np.interp(t, bt, tx.baseband, left=0.0, right=0.0)
+            else:
+                audio = 0.8 * np.sin(2 * np.pi * tx.audio_hz * t)
+            if tx.baseband is not None:
+                pass
+            elif tx.mode == MODE_FM and tx.ctcss:
                 audio = 0.85 * audio + 0.15 * np.sin(2 * np.pi * tx.ctcss * t)
             elif tx.mode == MODE_FM and tx.dcs:
                 audio = 0.8 * audio + dcs_waveform(tx.dcs, tx.dcs_inverted, t)

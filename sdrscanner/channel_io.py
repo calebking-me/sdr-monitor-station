@@ -34,7 +34,7 @@ MAX_IMPORT_ROWS = 2000
 EXPORT_COLUMNS = [
     "name", "frequency_mhz", "mode", "bandwidth_khz", "fine_tune_hz", "squelch_db", "hysteresis_db", "hang_time_s",
     "hold_time_s", "ctcss_hz", "dcs", "dcs_polarity", "deemphasis_us", "volume_pct", "pan_pct", "enabled",
-    "record", "priority", "alert", "audio_device", "color", "lists",
+    "record", "priority", "alert", "audio_device", "color", "lists", "decoders",
 ]
 LIST_SEPARATOR = "|"
 
@@ -78,6 +78,7 @@ _ALIASES = {
     "alert": ("alert", None), "notify": ("alert", None),
     "list": ("lists", None), "lists": ("lists", None), "group": ("lists", None), "groups": ("lists", None),
     "channel_list": ("lists", None), "channel_lists": ("lists", None),
+    "decoders": ("decoders", None), "decoder": ("decoders", None), "plugins": ("decoders", None),
 }
 
 
@@ -278,7 +279,7 @@ def _native_row(cells: dict[str, str], res: ImportResult, line_no: int) -> dict:
             out.pop("ctcss_hz", None)
     if "lists" in d:
         out["_lists"] = [n.strip() for n in d["lists"].split(LIST_SEPARATOR) if n.strip()][:16]
-    for fname in ("audio_device", "color"):
+    for fname in ("audio_device", "color", "decoders"):
         if fname in d:
             out[fname] = d[fname]
     if "deemphasis_us" in d and d["deemphasis_us"].lower() in ("off", "none"):
@@ -332,7 +333,7 @@ def channel_row(ch: ChannelConfig, lists: Iterable[str] = ()) -> list[str]:
         f"{ch.hold_time:g}", f"{ch.ctcss_hz:.1f}" if ch.ctcss_hz and not ch.dcs_code else "",
         ch.dcs_code or "", ch.dcs_polarity if ch.dcs_code else "", f"{ch.deemphasis_us:g}",
         f"{ch.volume * 100:g}", f"{ch.pan * 100:g}", yn[ch.enabled], yn[ch.record], yn[ch.priority],
-        yn[ch.alert], ch.audio_device, ch.color, LIST_SEPARATOR.join(lists),
+        yn[ch.alert], ch.audio_device, ch.color, LIST_SEPARATOR.join(lists), LIST_SEPARATOR.join(ch.decoders),
     ]
 
 

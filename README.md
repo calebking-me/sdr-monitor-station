@@ -61,11 +61,18 @@ steps between sets of channels and stops wherever something is heard.
   show/hide any panel; a **streamlined view** without the menu bar, toolbar and
   tabs; a **borderless window** mode, full screen, and always-on-top (for a
   dedicated monitor).
+- **Decoders.** Attach a decoder to any channel: **POCSAG** pager messages
+  (saved to CSV if you like, with alerts on capcodes or keywords), **Morse code
+  (CW)**, and **DMR** (calls with talkgroup, radio ID and time slot, alerts, and
+  the digital buzz silenced). Each decoder lists what it finds in its own tab.
+- **Plugins.** Decoders are plugins, and you can add your own: a Python file in
+  the plugin folder adds a feature without changing the program.
 - **Recording:** per-transmission WAV files, and raw IQ (SigMF) for playback.
 - **Sources:** USB dongle, rtl_tcp, or IQ file playback (no hardware needed).
 
-Out of scope: digital voice (P25, DMR, NXDN, D-STAR), trunking, broadcast FM,
-CW, transmit.
+Out of scope: P25, NXDN and D-STAR, trunking, broadcast FM and transmit. DMR
+calls are decoded, but DMR voice needs a separate decoder program (see
+[DMR](#dmr)).
 
 ---
 
@@ -183,6 +190,8 @@ You can also play any recording with `python -m sdrscanner --iq capture.sigmf-me
    [Scanning](#scanning-between-sets-of-channels).
 4. To hear something you haven't added as a channel yet, click it on the
    spectrum. See [Click to listen](#click-to-listen).
+5. To read pagers, Morse code or DMR calls, attach a decoder to the channel.
+   See [Decoders](#decoders).
 
 The status bar shows the chosen centre frequency, the usable span, and any
 warning. You get a warning when channels don't fit in the capture bandwidth or
@@ -292,6 +301,7 @@ CB 19,27.185,AM,,,,,,yes
 | `volume_pct`, `pan_pct` | 0–200 %, −100 (left) … +100 (right) |
 | `enabled`, `record` | yes/no, true/false, 1/0 |
 | `audio_device`, `color` | Output device name as shown in the channel dialog; `#rrggbb` |
+| `decoders` / `decoder` / `plugins` | Decoder plugins for the channel, by id, separated by `\|` (e.g. `pocsag` or `cw\|dmr`). See [Decoders](#decoders) |
 
 **CHIRP exports** are recognised automatically. For those, `Frequency` is the
 receive frequency, `Mode` FM = 25 kHz and NFM = 12.5 kHz, and `Tone` = TSQL uses
@@ -498,6 +508,90 @@ without adding a channel. You can also right-click → *Listen at…*.
 - The squelch is open, so you hear the noise too. Nothing is logged or recorded.
 - While scanning, listening holds the scanner on the current set.
 
+### Decoders
+
+A decoder turns what a channel receives into text. Three come with the program:
+[POCSAG](#pocsag-pagers) (pagers), [Morse code](#morse-code-cw) and
+[DMR](#dmr). Decoders are [plugins](#writing-plugins), so more can be added.
+
+- **Attach a decoder** in the channel's settings (*Decoders*), or right-click a
+  channel → *Decoders*. Select several channels first to attach it to all of
+  them. The strip shows the channel's decoders (`⌁ POCSAG`).
+- **Results** appear in the decoder's own tab, newest first, with a filter box,
+  *Clear* and *Export CSV…*. Rows that raised an alert are highlighted.
+- **Alerts** follow the same options as channel alerts: a pop-up
+  notification, a beep, and a line in *Messages*.
+- **Plugins → Plugins…** turns decoders on and off and opens their settings.
+  The settings are stored for your user account, not in profiles. A shared
+  profile can attach a decoder to a channel, but it can't change what the
+  decoder does.
+- By default, decoders only look at a channel while its squelch is open, so
+  noise doesn't produce false results. Each decoder has an option to decode
+  all the time.
+- Every decoder runs in its own thread, so a slow one can't hold up the audio.
+  If one can't keep up, it skips blocks, and *Plugins…* shows how many.
+
+#### POCSAG pagers
+
+Decodes POCSAG pager messages at 512, 1200 and 2400 baud at once, in either
+polarity, correcting up to two bit errors per code word. Put an FM channel on
+the paging frequency and attach *POCSAG*. Each message shows its time, channel,
+capcode, function, type (numeric, alphanumeric or tone only), speed and text.
+
+| Setting | |
+|---|---|
+| Message format | *Automatic*: function 0 is numeric and the others alphanumeric (the usual convention). Or always numeric, or always alphanumeric |
+| Alert on capcodes | Capcodes or ranges, e.g. `1234567, 2000000-2000999` |
+| Alert on keywords | Words or phrases, e.g. `fire, smoke`. A message containing any of them alerts (any case) |
+| Save messages to CSV | One file per day: `<recordings folder>/pocsag/pocsag_YYYY-MM-DD.csv`, with date, time, channel, frequency, capcode, function, type, baud and message |
+
+#### Morse code (CW)
+
+Decodes Morse code on any channel: CW on USB/LSB, AM beacons, and the Morse IDs
+of FM repeaters. It finds the tone's pitch (300–1500 Hz) and follows the
+sending speed (5–60 WPM) by itself. A pause of 3 s starts a new line.
+
+- *Tone pitch* fixes the pitch instead of searching for it (0 = search).
+- *Starting speed* is where the speed tracking starts. A message made only of
+  dots or only of dashes (`EEE`, `TTT`, `555`, `000`) has no timing to compare
+  with, so it's read at this speed. Set it near the expected speed for those.
+- *Decode while there is no signal above the squelch* is for weak CW on an SSB
+  channel whose squelch is set above it. Normally only audio with a signal above
+  the squelch level is decoded, because the noise after an FM carrier drops
+  would otherwise look like dots and dashes.
+
+It was tested with machine-sent Morse. Hand-sent Morse with uneven timing may
+decode less well, and a signal buried in noise turns into random letters.
+
+#### DMR
+
+Decodes DMR (Tier II), the digital mode of many amateur and business
+repeaters. Use an FM channel (12.5 kHz) on the repeater's output, or on a
+simplex frequency, and attach *DMR*.
+
+- **Calls** are listed as they happen: time slot, colour code, group or
+  private call, talkgroup (or destination ID), the caller's radio ID and the
+  duration.
+- **Alerts** on talkgroups or radio IDs: e.g. `91, 3100, 3101000-3101999`.
+- **The digital buzz is silenced** while a DMR signal is received (*Silence the
+  digital noise*, on by default), so it doesn't drown out your other channels.
+- Text messages, GPS data and trunked systems (Capacity Plus, Tier III) aren't
+  decoded.
+
+**Voice.** DMR voice is coded with AMBE+2, a proprietary codec, so this program
+can't play it on its own. If you have a decoder program that reads 48 kHz
+16-bit mono FM discriminator audio on its standard input and writes 16-bit
+audio to its standard output, enter its command line under *Voice decoder
+command*, with its output sample rate and number of channels. The program is
+run directly (not through a shell, so no pipes or redirection). One copy runs
+for each DMR channel, up to 4. It starts when DMR is first heard on the channel
+and stops when the channel hasn't been received for a minute. Its audio plays
+through the channel's volume, pan and output device. Builds of DSD that can
+use standard input and output may work: for example, dsd-neo documents `-i -`
+and `-o -` for that ([dsd-neo options](https://github.com/arancormonk/dsd-neo/blob/main/docs/cli.md)).
+This hasn't been tested here. Only enter programs you trust: the command is
+kept in your own settings and never comes from a profile.
+
 ### Audio routing
 
 **Master volume** (toolbar slider, Ctrl+Up / Ctrl+Down) scales every channel.
@@ -518,6 +612,9 @@ full level. **Solo** on any channel mutes every channel that isn't soloed.
 | Transmission recordings | `~/SDRScanner/recordings/` (configurable), `YYYYmmdd_HHMMSS_<channel>_<MHz>.wav` |
 | IQ recordings | Same folder, SigMF `cu8` (`.sigmf-data` + `.sigmf-meta`), about 4.8 MB/s at 2.4 MS/s |
 | Activity log | *File → Export activity log (CSV)* |
+| Plugin settings | `plugins.json` next to `last_profile.json` (which plugins are on, and their settings) |
+| Your plugins | The `plugins` folder next to `last_profile.json` (*Plugins → Open plugin folder*) |
+| Decoder results | A decoder tab's *Export CSV…*; POCSAG can also save every message (see [POCSAG](#pocsag-pagers)) |
 
 Supported IQ playback formats: SigMF (`cu8`, `ci8`, `ci16_le`, `cf32_le`); WAV IQ
 from SDR#/SDR++/HDSDR (centre frequency read from the `..._146520000Hz_...`
@@ -546,6 +643,117 @@ Alt+drag move a borderless window · Ctrl+= zoom to channels · Ctrl+0 full band
 They're also listed under *Help → Keyboard shortcuts*.
 
 ---
+
+## Writing plugins
+
+A plugin is a Python file in your plugin folder. *Plugins → Open plugin
+folder* opens it:
+
+- Windows: `%APPDATA%\SDRScanner\plugins\`
+- Linux: `~/.config/SDRScanner/plugins/`
+- macOS: `~/Library/Application Support/SDRScanner/plugins/`
+
+Plugin files are loaded when the program starts. A new plugin is off until you
+turn it on under *Plugins → Plugins…*. Then attach it to channels like a
+built-in decoder. If a file can't be loaded, *Plugins…* and *Messages* say why.
+
+> **Plugins are programs.** A plugin runs inside the scanner with your rights:
+> it can read and change your files and use the network. Only install plugins
+> you trust. The scanner only loads plugins from your plugin folder, and a
+> profile can't add one.
+
+This example lists each transmission with its strongest signal level and
+alerts when one is louder than a level you choose:
+
+```python
+from datetime import datetime
+
+from sdrscanner.plugins import Plugin, Setting
+
+
+class LevelLog(Plugin):
+    id = "level_log"                  # unique: lower case letters, digits and _
+    name = "Level log"                # shown in menus, channel settings and its tab
+    description = "Lists each transmission with its strongest signal level."
+    version = "1.0"
+    columns = (("time", "Time"), ("channel", "Channel"), ("seconds", "Seconds"), ("peak", "Peak (dBFS)"))
+    settings = (Setting("alert_db", "Alert above (dBFS)", "float", 0.0, "0 = no alerts",
+                        minimum=-120.0, maximum=0.0),)
+
+    def start(self):
+        self.on_air = {}              # channel id -> [start time, strongest level]
+
+    def process(self, block):         # each block of each attached channel, on the plugin's own thread
+        call = self.on_air.get(block.channel_id)
+        if block.squelch_open:
+            if call is None:
+                call = self.on_air[block.channel_id] = [block.time, block.rssi_db]
+            call[1] = max(call[1], block.rssi_db)
+        elif call is not None:
+            del self.on_air[block.channel_id]
+            start, peak = call
+            limit = self.host.setting("alert_db")
+            loud = limit < 0 and peak > limit
+            self.host.publish({"time": datetime.fromtimestamp(start).strftime("%H:%M:%S"),
+                               "channel": block.channel_name, "seconds": round(block.time - start, 1),
+                               "peak": round(peak, 1), "alert": loud})
+            if loud:
+                self.host.alert(f"{block.channel_name}: {peak:.0f} dBFS")
+
+    def channel_removed(self, channel_id):
+        self.on_air.pop(channel_id, None)
+```
+
+What a plugin class can set:
+
+| Attribute | Meaning |
+|---|---|
+| `id`, `name` | Required. The id is stored in channels and settings; the name is shown to the user |
+| `description`, `version`, `author` | Shown under *Plugins…* |
+| `input` | `"audio"` (default): the channel's demodulated audio, 48 kHz, before the squelch gate. `"discriminator"`: the FM demodulator's raw output (1.0 = the channel's nominal deviation, no de-emphasis or filtering), for data signals on FM channels |
+| `modes` | The channel modes it works on. Default `("FM", "AM", "USB", "LSB")` |
+| `columns` | `(key, title)` pairs: the plugin gets a tab with a table of the records it publishes |
+| `settings` | `Setting(key, label, kind, default, help, choices=…, minimum=…, maximum=…)`, where kind is `"text"`, `"bool"`, `"int"`, `"float"` or `"choice"` (`choices=(("value", "Label"), …)`). The settings form under *Plugins…* is built from these |
+| `replaces_audio` | `True` if the plugin can play audio for its channels instead of their own (see `host.play`) |
+
+Methods it can override. All but the last two run on the plugin's own thread:
+
+| Method | Called |
+|---|---|
+| `start()` / `stop()` | When the plugin starts (turned on, or the program starts) and when it stops |
+| `process(block)` | For each block of each attached channel: about 18 blocks a second per channel at 2.4 MS/s (fewer at lower sample rates). Return quickly: a plugin that falls behind skips blocks |
+| `channel_removed(channel_id)` | When a channel stops being received (detached, deleted, disabled, or another list or scan set) |
+| `settings_changed()` | After the user changes the plugin's settings |
+| `create_panel(parent)` | GUI thread. Optional: your own Qt widget for the tab instead of the table. It needs an `add_records(records)` method |
+| `wants_audio_for(channel_id)` | Any thread. With `replaces_audio`: whether the plugin plays this channel's audio right now |
+
+`block` has `channel_id`, `channel_name`, `frequency` (Hz), `mode`, `rate`
+(48000), `samples` (a float32 NumPy array), `time` (Unix time of the first
+sample), `rssi_db` (dBFS), `squelch_open`, `carrier` (a signal above the
+squelch level, without the hang time and tone squelch), and `start` (the
+position of the first sample in the channel's stream: a jump means samples were
+skipped).
+
+`self.host` gives the plugin:
+
+| | |
+|---|---|
+| `setting(key)` | The current value of one of its settings |
+| `publish(record)` | Adds a row (a dict) to its tab. A record with a `"_key"` replaces the earlier row with the same key, for something that is still going on. `"alert": True` highlights the row |
+| `alert(text)` | An alert: notification, beep and *Messages*, as set for channel alerts |
+| `message(text)` | A line in *Messages* |
+| `play(channel_id, samples, rate)` | Audio played instead of the channel's own (with `replaces_audio`) |
+| `data_dir()` | A folder for the plugin's files: `<recordings folder>/<plugin id>` |
+
+An exception in a plugin is reported in *Messages* and doesn't stop the
+scanner. After 50 failures in a row, the plugin is turned off. Settings are
+checked against their kind and limits before the plugin sees them. The
+built-in decoders in `sdrscanner/plugins/builtin/` are complete examples.
+
+Running from source, a plugin can use any installed package. The Windows
+build includes NumPy, SciPy (signal processing), PySide6 and the commonly used
+parts of the Python standard library (including `json`, `csv`, `sqlite3`,
+`socket`, `urllib.request` and `smtplib`).
 
 ## How it works
 
@@ -662,8 +870,15 @@ people, so they are treated as untrusted input:
   Existing files are never overwritten.
 - **DLLs.** A user-supplied `librtlsdr` is only loaded from the application's
   own folder, never the current directory.
-- **No code execution.** The program never runs shell commands and never
-  evaluates or unpickles data.
+- **No code execution from data.** The program never runs shell commands and
+  never evaluates or unpickles data. The one program it can start is the DMR
+  voice decoder you enter yourself, run without a shell.
+- **Plugins** are code, and run with your rights. They are only loaded from your
+  own plugin folder, and new ones start turned off. Plugin settings (including
+  the DMR decoder command) live in your user settings, never in profiles. A
+  profile can only list which decoders a channel uses. Plugin settings are
+  checked against each setting's type and limits, and plugin records are shown
+  as plain text.
 - **CI.** The release workflow uses only GitHub's own actions and the `gh` CLI.
   The release tag is validated and passed through environment variables, never
   inlined into scripts.
@@ -699,10 +914,20 @@ The suite has 220 tests:
   transmission hold (merging and splitting), DCS end to end, IQ record and
   playback, and restarts.
 - **Security regressions**.
+- **Plugins**: loading users' plugin files (and reporting broken ones), the
+  README example, settings validation, profiles that try to configure plugins,
+  error isolation, slow plugins, audio from plugins, and lost-sample detection.
+- **Decoders**: POCSAG at every speed and polarity, with bit errors, CSV output
+  and alerts; Morse at 5–60 WPM, in noise, and messages of only dots or dashes;
+  DMR error-correcting codes against published values, repeater and direct
+  mode, noise, clock error, call tracking, alerts and a voice decoder program.
+  An end-to-end run decodes a pager, a DMR repeater and a repeater's Morse ID
+  through the whole receiver, and checks that the DMR buzz is silenced.
 - **Headless GUI tests**: window modes, the streamlined view and Alt+drag, view
   options, picker, selection, drag reordering (including within a list), bulk
   edit, channel lists, alerts, learning tones, last heard, playing recordings
-  from the log, and HTML escaping.
+  from the log, HTML escaping, and the Plugins menu, dialog, settings forms and
+  decoder tabs.
 
 On a headless Linux box, run with `QT_QPA_PLATFORM=offscreen`.
 
@@ -733,7 +958,7 @@ does the same on every push and pull request. It runs the test suite on
 Windows, builds the exe, runs its self-test, and uploads the zip as an
 artifact.
 
-To publish a GitHub release with the zip, either push a tag such as `v0.3.1`,
+To publish a GitHub release with the zip, either push a tag such as `v0.4.0`,
 or run the workflow manually on `main` (*Actions → Windows build → Run
 workflow*) with *release_tag* set. A manual run creates the tag for you. In both
 cases the tag must match the app version. When you bump the version, update
@@ -741,9 +966,11 @@ cases the tag must match the app version. When you bump the version, update
 (a test checks they agree).
 
 `--self-test` checks the FM, AM and SSB DSP chain, PortAudio, librtlsdr loading,
-scanning (with a simulated radio), and the GUI with an IQ playback run. No dongle or sound card is needed. It exits
-non-zero on failure, and because the exe has no console window, it writes its
-report to the file you name.
+scanning (with a simulated radio), the decoders (a pager message, a Morse word
+and a DMR call, plus a plugin loaded from a file), and the GUI with an IQ
+playback run. No dongle or sound card is needed. It exits non-zero on failure,
+and because the exe has no console window, it writes its report to the file
+you name.
 
 Package layout:
 
@@ -760,7 +987,9 @@ sdrscanner/
   engine.py      reader/DSP threads, retuning, mixing, GUI snapshots
   native.py      librtlsdr DLL discovery (user-supplied DLL overrides the bundled one)
   selftest.py    --self-test installation check
-  gui/           PySide6 + pyqtgraph interface (main window, spectrum, picker, themes, view settings)
+  plugins/       plugin API (api.py), loading and running plugins (manager.py)
+    builtin/     the POCSAG, Morse (CW) and DMR decoders
+  gui/           PySide6 + pyqtgraph interface (main window, spectrum, picker, themes, view settings, plugins)
   tools/gen_iq.py  synthetic multi-channel FM/AM test-signal generator
 packaging/       PyInstaller spec, launcher, icon, Windows build script
 ```

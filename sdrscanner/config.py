@@ -115,6 +115,27 @@ def clean_color(value: Any) -> str:
     return s.lower() if _COLOR_RE.match(s) else ""
 
 
+MAX_CHANNEL_DECODERS = 8
+_PLUGIN_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+
+
+def clean_decoders(value: Any) -> list[str]:
+    """Plugin ids attached to a channel: a list, or text separated by | ; , or spaces."""
+    if isinstance(value, str):
+        items: Any = re.split(r"[|;,\s]+", value)
+    elif isinstance(value, (list, tuple)):
+        items = value
+    else:
+        return []
+    out: list[str] = []
+    for v in items:
+        if isinstance(v, str):
+            v = v.strip().lower()
+            if _PLUGIN_ID_RE.match(v) and v not in out:
+                out.append(v)
+    return out[:MAX_CHANNEL_DECODERS]
+
+
 def parse_float(value: Any) -> float:
     """float() that rejects NaN/inf and booleans."""
     if isinstance(value, bool):
@@ -213,6 +234,7 @@ class ChannelConfig:
     alert: bool = False                   # pop-up / sound when this channel becomes active
     fine_tune_hz: float = 0.0             # receive this much above the frequency (SSB clarifier)
     color: str = ""
+    decoders: list[str] = field(default_factory=list)   # plugins decoding this channel (plugin ids)
     id: str = field(default_factory=_new_id)
 
     @classmethod
@@ -270,6 +292,7 @@ class ChannelConfig:
         ch.fine_tune_hz = fx.num(d.get("fine_tune_hz", 0.0), 0.0, -MAX_FINE_TUNE, MAX_FINE_TUNE, "fine tune")
         ch.audio_device = clean_text(d.get("audio_device", ""), 256)
         ch.color = clean_color(d.get("color", ""))
+        ch.decoders = clean_decoders(d.get("decoders"))
         cid = str(d.get("id", "") or "")
         ch.id = cid if _ID_RE.match(cid) else _new_id()
         return ch
