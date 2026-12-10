@@ -1,0 +1,516 @@
+"""Finds, runs and isolates plugins.
+
+Built-in plugins live in sdrscanner.plugins.builtin; user plugins are .py
+files in the user plugin folder (user_config_dir()/plugins). Each enabled
+plugin gets its own worker thread with a bounded queue, so a slow or broken
+plugin can't hold up reception: blocks are dropped when it falls behind, and
+its exceptions are reported (and, if it keeps failing, it is turned off).
+
+Plugin settings and on/off state are kept per user (plugins.json next to the
+view settings), never in shared profiles: a profile can attach decoders to
+channels, but it can't change what a plugin is configured to do.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import queue
+import sys
+import threading
+import traceback
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import numpy as np
+
+from ..config import user_config_dir
+from .api import (
+    AUDIO_RATE, ID_RE, INPUT_DISCRIMINATOR, ChannelBlock, Plugin, PluginHost, valid_plugin_class,
+)
+
+QUEUE_BLOCKS = 64              # ~3.5 s per plugin before blocks are dropped
+MAX_RECORDS = 2000             # kept for the GUI between polls
+MAX_ERRORS = 50                # consecutive failures before a plugin is turned off
+MAX_STORE_BYTES = 512 * 1024
+MAX_AUDIO_S = 2.0              # plugin audio buffered per channel
+PRIME_S = 0.12                 # plugin audio buffered before it starts playing (absorbs timing jitter)
+USER_PLUGIN_PREFIX = "sdrscanner_user_plugin_"
+
+
+def user_plugin_dir() -> Path:
+    return user_config_dir() / "plugins"
+
+
+class PluginStore:
+    """Per-user on/off state and settings of every plugin (plugins.json)."""
+
+    def __init__(self, path: Optional[Path] = None, persist: bool = True):
+        self.path = path or (user_config_dir() / "plugins.json")
+        self.persist = persist
+        self.data: dict[str, dict] = {}
+        if persist:
+            self._load()
+
+    def _load(self) -> None:
+        try:
+            if self.path.stat().st_size > MAX_STORE_BYTES:
+                return
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        plugins = raw.get("plugins") if isinstance(raw, dict) else None
+        if not isinstance(plugins, dict):
+            return
+        for pid, entry in list(plugins.items())[:200]:
+            if isinstance(pid, str) and ID_RE.match(pid) and isinstance(entry, dict):
+                settings = entry.get("settings")
+                self.data[pid] = {
+                    "enabled": entry.get("enabled") if isinstance(entry.get("enabled"), bool) else None,
+                    "settings": {k: v for k, v in (settings.items() if isinstance(settings, dict) else [])
+                                 if isinstance(k, str) and isinstance(v, (str, int, float, bool))},
+                }
+
+    def save(self) -> None:
+        if not self.persist:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"plugins": self.data}, indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def enabled(self, pid: str, default: bool) -> bool:
+        v = self.data.get(pid, {}).get("enabled")
+        return default if v is None else bool(v)
+
+    def set_enabled(self, pid: str, on: bool) -> None:
+        self.data.setdefault(pid, {"enabled": None, "settings": {}})["enabled"] = bool(on)
+        self.save()
+
+    def settings(self, pid: str) -> dict:
+        return dict(self.data.get(pid, {}).get("settings", {}))
+
+    def set_settings(self, pid: str, values: dict) -> None:
+        self.data.setdefault(pid, {"enabled": None, "settings": {}})["settings"] = dict(values)
+        self.save()
+
+
+@dataclass
+class LoadedPlugin:
+    cls: type
+    source: str                          # "built-in" or the file it came from
+    enabled: bool = False
+    instance: Optional[Plugin] = None
+    host: Optional["_Host"] = None
+    thread: Optional[threading.Thread] = None
+    queue: Optional[queue.Queue] = None
+    error: str = ""                      # why it was turned off / didn't load
+    dropped: int = 0
+
+    @property
+    def id(self) -> str:
+        return self.cls.id
+
+    @property
+    def name(self) -> str:
+        return self.cls.name
+
+    @property
+    def builtin(self) -> bool:
+        return self.source == "built-in"
+
+
+@dataclass
+class LoadProblem:
+    source: str
+    error: str
+
+
+class _Host(PluginHost):
+    def __init__(self, manager: "PluginManager", lp: LoadedPlugin):
+        self._m = manager
+        self._lp = lp
+        self._values = manager._clean_settings(lp.cls, manager.store.settings(lp.cls.id))
+
+    def setting(self, key: str) -> Any:
+        if key in self._values:
+            return self._values[key]
+        for s in self._lp.cls.settings:
+            if s.key == key:
+                return s.default
+        raise KeyError(key)
+
+    def publish(self, record: dict) -> None:
+        if isinstance(record, dict):
+            self._m._records.setdefault(self._lp.id, deque(maxlen=MAX_RECORDS)).append(dict(record))
+
+    def alert(self, text: str) -> None:
+        self._m._alerts.append((self._lp.name, str(text)[:500]))
+
+    def message(self, text: str) -> None:
+        self._m._message(f"{self._lp.name}: {str(text)[:2000]}")
+
+    def play(self, channel_id: str, samples: np.ndarray, rate: int) -> None:
+        self._m._play(channel_id, samples, rate)
+
+    def data_dir(self) -> Path:
+        d = self._m.recordings_dir() / self._lp.id
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+
+class PluginManager:
+    def __init__(self, store: Optional[PluginStore] = None, user_dir: Optional[Path] = None,
+                 recordings_dir: Callable[[], Path] = lambda: Path.home() / "SDRScanner" / "recordings",
+                 builtins: Optional[list[type]] = None):
+        self.store = store or PluginStore(persist=False)
+        self.user_dir = user_dir
+        self.recordings_dir = recordings_dir
+        self._builtins = builtins
+        self.loaded: dict[str, LoadedPlugin] = {}
+        self.problems: list[LoadProblem] = []
+        self._records: dict[str, deque] = {}
+        self._alerts: deque[tuple[str, str]] = deque(maxlen=200)
+        self._messages: deque[str] = deque(maxlen=500)
+        self._audio: dict[str, deque] = {}
+        self._audio_owner: dict[str, str] = {}      # channel id -> plugin id playing for it
+        self._attached: dict[str, set[str]] = {}    # plugin id -> channel ids it has been fed
+        self._pos: dict[str, int] = {}              # channel id -> stream position after its last block
+        self._primed: set[str] = set()              # channels whose plugin audio is playing (not buffering)
+        self._errors: dict[str, int] = {}
+
+    # ------------------------------------------------------------------ discovery
+    def discover(self) -> None:
+        """Load the built-in plugins and the user's plugin files (once, at start-up)."""
+        classes: list[tuple[type, str]] = []
+        if self._builtins is None:
+            from .builtin import BUILTIN_PLUGINS
+            builtins = BUILTIN_PLUGINS
+        else:
+            builtins = self._builtins
+        classes += [(c, "built-in") for c in builtins]
+        if self.user_dir is not None and self.user_dir.is_dir():
+            for path in sorted(self.user_dir.glob("*.py"))[:100]:
+                classes += self._load_file(path)
+        for cls, source in classes:
+            problem = valid_plugin_class(cls)
+            if problem:
+                self.problems.append(LoadProblem(source, f"{getattr(cls, '__name__', cls)}: {problem}"))
+                continue
+            if cls.id in self.loaded:
+                self.problems.append(LoadProblem(source, f"plugin id '{cls.id}' is already used; not loaded"))
+                continue
+            lp = LoadedPlugin(cls, source)
+            self.loaded[cls.id] = lp
+            if self.store.enabled(cls.id, default=lp.builtin):
+                self._start(lp)
+
+    def _load_file(self, path: Path) -> list[tuple[type, str]]:
+        name = USER_PLUGIN_PREFIX + "".join(ch if ch.isalnum() else "_" for ch in path.stem)
+        try:
+            spec = importlib.util.spec_from_file_location(name, path)
+            if spec is None or spec.loader is None:
+                raise ImportError("cannot load this file")
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+        except Exception as e:             # a user's file can raise anything
+            sys.modules.pop(name, None)
+            self.problems.append(LoadProblem(str(path), f"failed to load: {type(e).__name__}: {e}"))
+            return []
+        found = [obj for obj in vars(module).values()
+                 if isinstance(obj, type) and issubclass(obj, Plugin) and obj is not Plugin
+                 and obj.__module__ == module.__name__]
+        if not found:
+            self.problems.append(LoadProblem(str(path), "no Plugin subclass found"))
+        return [(cls, str(path)) for cls in found]
+
+    def plugins(self) -> list[LoadedPlugin]:
+        return list(self.loaded.values())
+
+    def get(self, pid: str) -> Optional[LoadedPlugin]:
+        return self.loaded.get(pid)
+
+    def enabled_plugins(self) -> list[LoadedPlugin]:
+        return [lp for lp in self.loaded.values() if lp.enabled]
+
+    def name_of(self, pid: str) -> str:
+        lp = self.loaded.get(pid)
+        return lp.name if lp else pid
+
+    # ------------------------------------------------------------------ on / off
+    def set_enabled(self, pid: str, on: bool) -> None:
+        lp = self.loaded.get(pid)
+        if lp is None:
+            return
+        self.store.set_enabled(pid, on)
+        if on and not lp.enabled:
+            lp.error = ""
+            self._errors.pop(pid, None)
+            self._start(lp)
+        elif not on and lp.enabled:
+            self._stop(lp)
+
+    def _start(self, lp: LoadedPlugin) -> None:
+        try:
+            host = _Host(self, lp)
+            inst = lp.cls(host)
+        except Exception as e:
+            lp.error = f"failed to start: {type(e).__name__}: {e}"
+            self._message(f"Plugin {lp.name} {lp.error}")
+            return
+        lp.host, lp.instance = host, inst
+        lp.queue = queue.Queue(maxsize=QUEUE_BLOCKS)
+        lp.enabled = True
+        lp.thread = threading.Thread(target=self._worker, args=(lp,), name=f"plugin-{lp.id}", daemon=True)
+        lp.thread.start()
+
+    def _stop(self, lp: LoadedPlugin, wait: float = 3.0) -> None:
+        lp.enabled = False
+        q, t = lp.queue, lp.thread
+        if q is not None:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(None)
+                except (queue.Empty, queue.Full):
+                    pass
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=wait)
+        lp.thread = lp.queue = None
+        for cid, owner in list(self._audio_owner.items()):
+            if owner == lp.id:
+                self._audio_owner.pop(cid, None)
+                self._audio.pop(cid, None)
+        self._attached.pop(lp.id, None)
+
+    def shutdown(self) -> None:
+        for lp in self.loaded.values():
+            if lp.enabled:
+                self._stop(lp)
+                lp.enabled = True          # still "on" for the next start (the store says so too)
+
+    def restart(self) -> None:
+        """Start the workers of plugins that are on (after shutdown())."""
+        for lp in self.loaded.values():
+            if lp.enabled and lp.thread is None:
+                lp.enabled = False
+                self._start(lp)
+
+    # ------------------------------------------------------------------ settings
+    @staticmethod
+    def _clean_settings(cls: type, values: dict) -> dict:
+        out = {}
+        for s in cls.settings:
+            if s.key in values:
+                try:
+                    out[s.key] = s.clean(values[s.key])
+                    continue
+                except (TypeError, ValueError):
+                    pass
+            out[s.key] = s.default
+        return out
+
+    def settings_of(self, pid: str) -> dict:
+        lp = self.loaded[pid]
+        return self._clean_settings(lp.cls, self.store.settings(pid))
+
+    def set_settings(self, pid: str, values: dict) -> None:
+        lp = self.loaded[pid]
+        clean = self._clean_settings(lp.cls, values)
+        self.store.set_settings(pid, clean)
+        if lp.host is not None:
+            lp.host._values = clean
+        if lp.enabled and lp.queue is not None:
+            self._put(lp, "settings")              # settings_changed() runs on the plugin's thread
+
+    # ------------------------------------------------------------------ data in
+    def attached(self, cfg) -> list[LoadedPlugin]:
+        """Enabled plugins attached to a channel that can work on its mode."""
+        out = []
+        for pid in getattr(cfg, "decoders", ()) or ():
+            lp = self.loaded.get(pid)
+            if lp is not None and lp.enabled and cfg.mode in lp.cls.modes:
+                out.append(lp)
+        return out
+
+    def needs(self, cfg) -> tuple[bool, bool]:
+        """(discriminator, audio): what the channel's attached plugins want."""
+        disc = audio = False
+        for lp in self.attached(cfg):
+            if lp.cls.input == INPUT_DISCRIMINATOR:
+                disc = True
+            else:
+                audio = True
+        return disc, audio
+
+    def feed(self, cfg, disc: Optional[np.ndarray], audio: Optional[np.ndarray], t0: float,
+             rssi_db: float, squelch_open: bool, continuous: bool = True,
+             carrier: Optional[bool] = None) -> None:
+        """Hand one block of a channel to its plugins (DSP thread; never blocks).
+
+        `continuous`: the block follows the channel's previous one without a gap.
+        """
+        n = len(disc) if disc is not None else len(audio) if audio is not None else 0
+        pos = self._pos.get(cfg.id)
+        start = 0 if pos is None else pos + (0 if continuous else AUDIO_RATE)
+        self._pos[cfg.id] = start + n
+        for lp in self.attached(cfg):
+            samples = disc if lp.cls.input == INPUT_DISCRIMINATOR else audio
+            if samples is None:
+                continue
+            block = ChannelBlock(cfg.id, cfg.name, float(cfg.frequency), cfg.mode, AUDIO_RATE, samples,
+                                 t0, float(rssi_db), bool(squelch_open), start,
+                                 bool(squelch_open if carrier is None else carrier))
+            self._attached.setdefault(lp.id, set()).add(cfg.id)
+            self._put(lp, block)
+
+    def channels_now(self, channel_ids: set[str]) -> None:
+        """The channels being received now: plugins forget the others (channel_removed)."""
+        for lp in self.enabled_plugins():
+            gone = self._attached.get(lp.id, set()) - channel_ids
+            for cid in gone:
+                self._attached[lp.id].discard(cid)
+                self._put(lp, ("removed", cid))
+
+    def _put(self, lp: LoadedPlugin, item) -> None:
+        q = lp.queue
+        if q is None:
+            return
+        try:
+            q.put_nowait(item)
+        except queue.Full:
+            lp.dropped += 1
+            try:
+                q.get_nowait()                     # drop the oldest block, keep the newest
+                q.put_nowait(item)
+            except (queue.Empty, queue.Full):
+                pass
+
+    def _worker(self, lp: LoadedPlugin) -> None:
+        inst, q = lp.instance, lp.queue
+        if not self._call(lp, inst.start):
+            return
+        while lp.enabled:
+            try:
+                item = q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            if item == "settings":
+                self._call(lp, inst.settings_changed)
+            elif isinstance(item, tuple) and item[0] == "removed":
+                self._call(lp, inst.channel_removed, item[1])
+            elif not self._call(lp, inst.process, item):
+                break
+        self._call(lp, inst.stop, quiet=True)
+
+    def _call(self, lp: LoadedPlugin, fn, *args, quiet: bool = False) -> bool:
+        """Run plugin code; report failures. False when the plugin has been turned off."""
+        try:
+            fn(*args)
+            self._errors[lp.id] = 0
+            return True
+        except Exception as e:
+            if quiet:
+                return False
+            n = self._errors.get(lp.id, 0) + 1
+            self._errors[lp.id] = n
+            if n == 1:
+                tb = traceback.format_exc().rstrip().splitlines()[-4:]
+                self._message(f"Plugin {lp.name} error: {type(e).__name__}: {e}\n  " + "\n  ".join(tb))
+            if n >= MAX_ERRORS:
+                lp.error = f"turned off after {n} errors in a row: {type(e).__name__}: {e}"
+                self._message(f"Plugin {lp.name} {lp.error}")
+                lp.enabled = False
+                return False
+            return True
+
+    # ------------------------------------------------------------------ data out
+    def _message(self, text: str) -> None:
+        self._messages.append(f"[{datetime.now():%H:%M:%S}] {text}")
+
+    def take_records(self, pid: str) -> list[dict]:
+        d = self._records.get(pid)
+        out = []
+        while d:
+            out.append(d.popleft())
+        return out
+
+    def take_alerts(self) -> list[tuple[str, str]]:
+        out = []
+        while self._alerts:
+            out.append(self._alerts.popleft())
+        return out
+
+    def take_messages(self) -> list[str]:
+        out = []
+        while self._messages:
+            out.append(self._messages.popleft())
+        return out
+
+    # ------------------------------------------------------------------ audio from plugins
+    def _play(self, channel_id: str, samples: np.ndarray, rate: int) -> None:
+        x = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if rate != AUDIO_RATE and len(x):
+            n = int(round(len(x) * AUDIO_RATE / rate))
+            x = np.interp(np.arange(n) * (rate / AUDIO_RATE), np.arange(len(x)), x).astype(np.float32)
+        buf = self._audio.setdefault(channel_id, deque())
+        buf.append(x)
+        total = sum(len(a) for a in buf)
+        while total > MAX_AUDIO_S * AUDIO_RATE and len(buf) > 1:
+            total -= len(buf.popleft())
+
+    def replaces_audio(self, cfg) -> bool:
+        """True when a plugin supplies this channel's audio right now (DSP thread)."""
+        for lp in self.attached(cfg):
+            if lp.cls.replaces_audio and lp.instance is not None:
+                try:
+                    if lp.instance.wants_audio_for(cfg.id):
+                        self._audio_owner[cfg.id] = lp.id
+                        return True
+                except Exception:
+                    break
+        if cfg.id in self._audio or cfg.id in self._primed:
+            self._audio.pop(cfg.id, None)          # audio that arrived too late to be played
+            self._primed.discard(cfg.id)
+        return False
+
+    def take_audio(self, channel_id: str, n: int) -> Optional[np.ndarray]:
+        """n samples of plugin audio for a channel (zero-padded), or None while there is none.
+
+        Playback starts once PRIME_S is buffered and pauses (buffering again) when the buffer runs dry,
+        so audio that arrives in bursts still plays smoothly.
+        """
+        buf = self._audio.get(channel_id)
+        if not buf:
+            self._primed.discard(channel_id)
+            return None
+        if channel_id not in self._primed:
+            if sum(len(a) for a in buf) < PRIME_S * AUDIO_RATE:
+                return None
+            self._primed.add(channel_id)
+        out = np.zeros(n, dtype=np.float32)
+        got = 0
+        while got < n and buf:
+            a = buf[0]
+            k = min(n - got, len(a))
+            out[got:got + k] = a[:k]
+            got += k
+            if k == len(a):
+                buf.popleft()
+            else:
+                buf[0] = a[k:]
+        if got < n:
+            self._primed.discard(channel_id)
+        return out

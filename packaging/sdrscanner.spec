@@ -31,6 +31,14 @@ hiddenimports = [
     "pyrtlsdrlib", "pyrtlsdrlib.lib", "pyrtlsdrlib.lib.custom_build", "pyrtlsdrlib.platform",
     "scipy.signal", "scipy.fft", "scipy.io.wavfile",
     "sdrscanner.tools.gen_iq", "sdrscanner.tools.sim_source",     # used by --self-test
+    # Built-in decoder plugins (loaded when the program starts).
+    "sdrscanner.plugins.builtin", "sdrscanner.plugins.builtin.pocsag", "sdrscanner.plugins.builtin.cw",
+    "sdrscanner.plugins.builtin.dmr", "sdrscanner.plugins.builtin.dmr_codec",
+    # Standard library modules the program itself doesn't use but users' plugins (.py files in the
+    # plugin folder) may want: saving, databases, network alerts, e-mail.
+    "json", "csv", "sqlite3", "wave", "statistics", "zipfile", "xml.etree.ElementTree", "logging",
+    "socket", "ssl", "urllib.request", "urllib.parse", "http.client", "smtplib", "email.message",
+    "email.mime.text",
 ]
 
 excludes = [

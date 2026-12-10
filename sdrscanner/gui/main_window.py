@@ -27,12 +27,14 @@ from ..config import (
 )
 from ..engine import LISTEN_ID, Engine
 from ..planner import plan_center, plan_scan
+from ..plugins.manager import PluginManager, PluginStore, user_plugin_dir
 from . import theme
 from .bulk import BulkEditDialog
 from .channels import ChannelDialog, ChannelList, ChannelStrip, fine_tune_box
 from .lists import ListsDialog
 from .display import DisplayDialog
 from .picker import ChannelPickerDialog, describe_import
+from .plugins import PluginsDialog, RecordTable
 from .settings import SettingsDialog
 from .spectrum import SpectrumView
 from .timeline import ActivityTimeline
@@ -42,6 +44,7 @@ from .widgets import plain_label
 LOG_COLUMNS = ["Start", "Channel", "Frequency (MHz)", "Mode", "Duration (s)", "Peak (dBFS)", "Tone",
                "Recording"]
 ALERT_REPEAT_S = 15.0           # at most one alert per channel in this time
+PLUGIN_BEEP_S = 1.0             # at most one beep for plugin alerts in this time
 SCAN_STATE_TEXT = {"scanning": "scanning", "active": "active", "dwell": "dwell – waiting for a reply",
                    "hold": "hold", "priority": "priority check", "listening": "paused while listening"}
 LISTEN_STEP_HZ = {MODE_FM: 1_250.0, MODE_AM: 1_000.0, MODE_USB: 100.0, MODE_LSB: 100.0}
@@ -84,14 +87,21 @@ def tooltip_text(text: str) -> str:
 
 class MainWindow(QMainWindow):
     def __init__(self, config: AppConfig, profile_path: Path | None = None,
-                 view: ViewSettings | None = None, persist_view: bool = True):
+                 view: ViewSettings | None = None, persist_view: bool = True,
+                 plugins: PluginManager | None = None):
         super().__init__()
         self.config = config
         self.profile_path = profile_path
         self.view = view if view is not None else ViewSettings.load()
         self._persist_view = persist_view
         self._autosave = True          # save the session as last_profile.json on close
+        # Plugins: the user's plugin folder and settings only for a real session (not tests / self-test).
+        self.plugins = plugins if plugins is not None else self._make_plugins(persist_view)
+        self._plugin_tabs: dict[str, QWidget] = {}
+        self._plugin_beep = 0.0
+        ChannelStrip.decoder_name = staticmethod(self.plugins.name_of)
         self.engine = Engine(config)
+        self.engine.plugins = self.plugins
         self.engine.spectrum_fft = self.view.fft_size
         self.events: list[ActivityEvent] = []
         self._last_band = None
@@ -112,6 +122,9 @@ class MainWindow(QMainWindow):
 
         self._build_actions()
         self._build_ui()
+        self._sync_plugin_tabs()
+        for problem in self.plugins.problems:
+            self.messages.appendPlainText(f"Plugin not loaded: {problem.source}: {problem.error}")
         self._build_window_controls()
         self.rebuild_channels()
         self._apply_view(initial=True)
@@ -360,6 +373,10 @@ class MainWindow(QMainWindow):
         m.addAction(self.act_on_top)
         m.addSeparator()
         m.addAction(A("Display settings…", self.open_display_settings))
+
+        m = mb.addMenu("Plu&gins")
+        m.addAction(A("&Plugins…", self.open_plugins))
+        m.addAction(A("Open plugin &folder", self.open_plugin_folder))
 
         m = mb.addMenu("&Help")
         m.addAction(A("Keyboard shortcuts", self.show_shortcuts))
@@ -759,7 +776,7 @@ class MainWindow(QMainWindow):
         active = self.config.group(self.config.active_group)
         if active is not None:
             active.ids.append(ch.id)              # new channels join the list being monitored
-        dlg = ChannelDialog(ch, self, "Add channel", self.config.groups)
+        dlg = ChannelDialog(ch, self, "Add channel", self.config.groups, self._decoder_choices())
         if dlg.exec():
             dlg.apply()
             self.config.channels.append(ch)
@@ -862,7 +879,7 @@ class MainWindow(QMainWindow):
         ch = self.config.channel(ch_id)
         if ch is None:
             return
-        dlg = ChannelDialog(ch, self, f"Edit {ch.name}", self.config.groups)
+        dlg = ChannelDialog(ch, self, f"Edit {ch.name}", self.config.groups, self._decoder_choices())
         if dlg.exec():
             dlg.apply()
             if ch_id in self.channel_list.strips and ch in self.config.visible_channels():
@@ -1086,6 +1103,18 @@ class MainWindow(QMainWindow):
             label = f"DCS {st.dcs}" if st.dcs else f"CTCSS {st.tone:.1f}"
             menu.addAction(f"Use detected {label} as tone squelch", lambda: self.learn_tone(cid))
         menu.addAction("Set squelch from noise floor", lambda: self.auto_squelch(ids))
+        choices = self._decoder_choices()
+        if choices:
+            sub = menu.addMenu("Decoders")
+            chans = [c for c in (self.config.channel(i) for i in ids) if c is not None]
+            for pid, name, on, modes in choices:
+                label = name + ("" if on else " (plugin off)")
+                if not all(c.mode in modes for c in chans):
+                    label += f" ({'/'.join(modes)} only)"
+                a = sub.addAction(menu_text(label))
+                a.setCheckable(True)
+                a.setChecked(all(pid in c.decoders for c in chans))
+                a.toggled.connect(lambda checked, pid=pid: self.set_decoder(ids, pid, checked))
         menu.addSeparator()
         menu.addAction(self.act_duplicate)
         menu.addAction(self.act_delete_sel)
@@ -1482,6 +1511,7 @@ class MainWindow(QMainWindow):
             self._prev_open[cid] = st.open
         for ev in snap.events:
             self._add_event(ev)
+        self._poll_plugins()
         if self._listen_cfg is not None:
             st = snap.channels.get(LISTEN_ID)
             text = ("outside this tuning" if st is not None and st.state == "out_of_band" else
@@ -1526,6 +1556,102 @@ class MainWindow(QMainWindow):
                 mutes.pop(cid, None)
         for cid, strip in self.channel_list.strips.items():
             strip.set_temp_mute(mutes.get(cid))
+
+    # ---------------------------------------------------------------- plugins
+    def _make_plugins(self, persist: bool) -> PluginManager:
+        recordings = lambda: Path(self.config.effective_recordings_dir())      # noqa: E731
+        if persist:
+            pm = PluginManager(PluginStore(), user_dir=user_plugin_dir(), recordings_dir=recordings)
+        else:
+            pm = PluginManager(PluginStore(persist=False), recordings_dir=recordings)
+        pm.discover()
+        return pm
+
+    def _decoder_choices(self) -> list[tuple[str, str, bool, tuple]]:
+        """(plugin id, name, on, channel modes) of every loaded plugin, for channel settings."""
+        return [(lp.id, lp.name, lp.enabled, tuple(lp.cls.modes)) for lp in self.plugins.plugins()]
+
+    def set_decoder(self, ids: list[str], pid: str, on: bool) -> None:
+        """Attach a plugin to channels, or detach it."""
+        for cid in ids:
+            ch = self.config.channel(cid)
+            if ch is None:
+                continue
+            if on and pid not in ch.decoders:
+                ch.decoders.append(pid)
+            elif not on and pid in ch.decoders:
+                ch.decoders.remove(pid)
+        self.channel_list.refresh_all()
+        self.engine.channels_changed()
+
+    def open_plugins(self) -> None:
+        dlg = PluginsDialog(self.plugins, self.open_plugin_folder, self)
+        dlg.pluginsChanged.connect(self._plugins_changed)
+        dlg.exec()
+
+    def _plugins_changed(self) -> None:
+        self._sync_plugin_tabs()
+        self.channel_list.refresh_all()
+        self.engine.channels_changed()
+
+    def open_plugin_folder(self) -> None:
+        folder = self.plugins.user_dir or user_plugin_dir()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            self._notify("Plugins", f"Cannot create the plugin folder:\n{e}", QMessageBox.Warning)
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _sync_plugin_tabs(self) -> None:
+        """One tab per plugin that is on and shows something (its table or its own panel)."""
+        for lp in self.plugins.plugins():
+            have = lp.id in self._plugin_tabs
+            if lp.enabled and not have:
+                panel = None
+                try:
+                    panel = lp.instance.create_panel(self) if lp.instance is not None else None
+                except Exception as e:
+                    self.messages.appendPlainText(f"Plugin {lp.name}: its panel failed: {e}")
+                if panel is None and lp.cls.columns:
+                    panel = RecordTable(lp.cls.columns)
+                if panel is not None:
+                    self._plugin_tabs[lp.id] = panel
+                    self.tabs.addTab(panel, lp.name)
+            elif not lp.enabled and have:
+                panel = self._plugin_tabs.pop(lp.id)
+                self.tabs.removeTab(self.tabs.indexOf(panel))
+                panel.deleteLater()
+
+    def _poll_plugins(self) -> None:
+        pm = self.plugins
+        for m in pm.take_messages():
+            self.messages.appendPlainText(m)
+        for name, text in pm.take_alerts():
+            self._plugin_alert(name, text)
+        for pid, panel in self._plugin_tabs.items():
+            records = pm.take_records(pid)
+            if records:
+                try:
+                    panel.add_records(records)
+                except Exception as e:
+                    self.messages.appendPlainText(f"Plugin {pm.name_of(pid)}: its panel failed: {e}")
+
+    def _plugin_alert(self, name: str, text: str) -> None:
+        line = f"{name}: {text}"
+        self.messages.appendPlainText(f"[{datetime.now():%H:%M:%S}] Alert: {line}")
+        shown = False
+        if self.config.alert_popup:
+            tray = self._ensure_tray()
+            if tray is not None:
+                tray.showMessage(f"SDR Scanner – {name}", text, QSystemTrayIcon.Information, 8000)
+                shown = True
+        if not shown:
+            self.statusBar().showMessage(f"⚑ {line}", 10000)
+        now = time.monotonic()
+        if self.config.alert_sound and now - self._plugin_beep >= PLUGIN_BEEP_S:
+            self._plugin_beep = now
+            QApplication.beep()
 
     # ---------------------------------------------------------------- alerts and "last heard"
     def _on_channel_opened(self, cid: str) -> None:
@@ -1646,6 +1772,7 @@ class MainWindow(QMainWindow):
         self.engine.stop()
         self.config = cfg
         self.engine = Engine(cfg)
+        self.engine.plugins = self.plugins
         self.engine.spectrum_fft = self.view.fft_size
         self.timeline_minutes.setValue(cfg.timeline_minutes)
         self._last_band = None
@@ -1696,6 +1823,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, ev) -> None:
         self.engine.stop()
+        self.plugins.shutdown()
         if self._autosave:
             try:
                 save_profile(self.config, last_profile_path())

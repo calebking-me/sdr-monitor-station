@@ -1,0 +1,204 @@
+"""GUI tests for plugins: the Plugins menu and dialog, decoder tabs, settings forms and channel decoders."""
+
+import csv
+import textwrap
+
+import pytest
+
+pytest.importorskip("PySide6.QtWidgets", reason="Qt libraries not available")
+
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from sdrscanner.config import AppConfig, ChannelConfig  # noqa: E402
+from sdrscanner.plugins.builtin import PocsagPlugin  # noqa: E402
+from sdrscanner.plugins.manager import PluginManager, PluginStore  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def window(app):
+    from sdrscanner.gui.main_window import MainWindow
+    from sdrscanner.gui.view import ViewSettings
+    made = []
+
+    def make(cfg=None, **kw):
+        w = MainWindow(cfg or AppConfig(), view=ViewSettings(), persist_view=False, **kw)
+        w._autosave = False
+        made.append(w)
+        return w
+    yield make
+    for w in made:
+        w.engine.stop()
+        w.close()
+
+
+def tab_names(win):
+    return [win.tabs.tabText(i) for i in range(win.tabs.count())]
+
+
+def menu_texts(win, title):
+    for a in win.menuBar().actions():
+        if a.text().replace("&", "") == title:
+            return [x.text().replace("&", "") for x in a.menu().actions() if x.text()]
+    return None
+
+
+def test_menu_and_a_tab_per_builtin_decoder(window):
+    win = window()
+    assert menu_texts(win, "Plugins") == ["Plugins…", "Open plugin folder"]
+    names = tab_names(win)
+    for name in ("POCSAG", "Morse (CW)", "DMR"):
+        assert name in names
+    assert names.index("POCSAG") > names.index("Messages")          # after the program's own tabs
+    assert {lp.id for lp in win.plugins.enabled_plugins()} == {"pocsag", "cw", "dmr"}
+
+
+def test_plugins_dialog_turns_a_plugin_off_and_on(window):
+    from sdrscanner.gui.plugins import PluginsDialog
+    win = window()
+    dlg = PluginsDialog(win.plugins, win.open_plugin_folder, win)
+    dlg.pluginsChanged.connect(win._plugins_changed)
+    rows = {dlg.table.item(r, 1).text(): r for r in range(dlg.table.rowCount())}
+    assert set(rows) == {"POCSAG", "Morse (CW)", "DMR"}
+    assert dlg.table.item(rows["POCSAG"], 3).text() == "built-in"
+    assert dlg.table.item(rows["POCSAG"], 4).text() == "on"
+    assert not dlg.problems.isVisibleTo(dlg)
+
+    dlg.table.item(rows["POCSAG"], 0).setCheckState(Qt.Unchecked)
+    assert not win.plugins.get("pocsag").enabled
+    assert "POCSAG" not in tab_names(win)
+    assert dlg.table.item(rows["POCSAG"], 4).text() == "off"
+    dlg.table.selectRow(rows["POCSAG"])
+    assert "pager messages" in dlg.about.text() and dlg.settings_btn.isEnabled()
+
+    dlg.table.item(rows["POCSAG"], 0).setCheckState(Qt.Checked)
+    assert win.plugins.get("pocsag").enabled
+    assert tab_names(win).count("POCSAG") == 1
+    dlg.close()
+
+
+def test_channel_dialog_and_menu_attach_decoders(window):
+    from sdrscanner.gui.channels import ChannelDialog
+    ch = ChannelConfig(name="Pager", frequency=152.84e6, decoders=["someone_elses"])
+    win = window(AppConfig(channels=[ch]))
+    cid = win.config.channels[0].id
+    dlg = ChannelDialog(win.config.channels[0], win, "Edit", win.config.groups, win._decoder_choices())
+    items = {dlg.decoders.item(i).data(Qt.UserRole): dlg.decoders.item(i) for i in range(dlg.decoders.count())}
+    assert set(items) == {"pocsag", "cw", "dmr"}
+    assert "FM channels" in items["pocsag"].text() and "FM channels" not in items["cw"].text()
+    items["pocsag"].setCheckState(Qt.Checked)
+    dlg.apply()
+    # A plugin that isn't installed here stays attached (the profile may come from another PC).
+    assert win.config.channels[0].decoders == ["someone_elses", "pocsag"]
+
+    win.set_decoder([cid], "cw", True)
+    assert win.config.channels[0].decoders == ["someone_elses", "pocsag", "cw"]
+    strip = win.channel_list.strips[cid]
+    win.channel_list.refresh_all()
+    assert "⌁ someone_elses, POCSAG, Morse (CW)" in strip.name.text()     # an unknown plugin shows its id
+    win.set_decoder([cid], "pocsag", False)
+    win.set_decoder([cid], "someone_elses", False)
+    assert win.config.channels[0].decoders == ["cw"]
+
+
+def test_record_table_updates_filters_and_exports(app, tmp_path):
+    from sdrscanner.gui.plugins import RecordTable
+    t = RecordTable((("time", "Time"), ("to", "To"), ("message", "Message"), ("duration", "Duration")))
+    t.add_records([{"time": "12:00:00", "to": 100, "message": "first", "duration": 0.5, "_key": "call1"},
+                   {"time": "12:00:01", "to": 200, "message": "=HYPERLINK(\"x\")", "alert": True}])
+    t.add_records([{"time": "12:00:00", "to": 100, "message": "first", "duration": 2.25, "_key": "call1"}])
+    assert [r["to"] for r in t.rows()] == [200, 100]                 # newest first; the call was updated in place
+    assert t.table.rowCount() == 2 and t.table.item(1, 3).text() == "2.25"
+    assert t.table.item(0, 0).font().bold() and not t.table.item(1, 0).font().bold()
+    t.filter.setText("first")
+    assert t.table.isRowHidden(0) and not t.table.isRowHidden(1)
+    assert t.count.text() == "1 of 2"
+    t.filter.setText("")
+    assert t.count.text() == "2"
+
+    path = tmp_path / "out.csv"
+    assert t.export_csv(str(path)) == 2
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        rows = list(csv.reader(f))
+    assert rows[0] == ["Time", "To", "Message", "Duration"]
+    assert rows[1] == ["12:00:00", "100", "first", "2.25"]           # oldest first in the file
+    assert rows[2][2].startswith("'=")                               # no formulas for spreadsheets
+    t.clear()
+    assert t.rows() == [] and t.table.rowCount() == 0
+
+
+def test_plugin_settings_form(app):
+    from sdrscanner.gui.plugins import PluginSettingsDialog
+    dlg = PluginSettingsDialog("POCSAG settings", PocsagPlugin.settings,
+                               {"alert_capcodes": "1234567", "csv": True, "format": "numeric"})
+    v = dlg.values()
+    assert v["alert_capcodes"] == "1234567" and v["csv"] is True and v["format"] == "numeric"
+    dlg.widgets["alert_keywords"].setText("fire, smoke")
+    dlg.widgets["csv"].setChecked(False)
+    v = dlg.values()
+    assert v["alert_keywords"] == "fire, smoke" and v["csv"] is False
+    dlg.restore_defaults()
+    assert dlg.values() == {s.key: s.default for s in PocsagPlugin.settings}
+
+
+def test_decoder_records_and_alerts_reach_the_window(window):
+    win = window()
+    win.config.alert_popup = False
+    win.config.alert_sound = False
+    host = win.plugins.get("pocsag").host
+    host.publish({"time": "12:00:00", "channel": "Pager", "capcode": 1234567, "message": "STRUCTURE FIRE",
+                  "alert": True})
+    host.alert("Capcode 1234567 on Pager: STRUCTURE FIRE")
+    host.message("CSV file cannot be written")
+    win._poll_plugins()
+    table = win._plugin_tabs["pocsag"]
+    assert [r["capcode"] for r in table.rows()] == [1234567]
+    text = win.messages.toPlainText()
+    assert "Alert: POCSAG: Capcode 1234567 on Pager: STRUCTURE FIRE" in text
+    assert "POCSAG: CSV file cannot be written" in text
+    assert "STRUCTURE FIRE" in win.statusBar().currentMessage()
+
+
+def test_user_plugin_with_its_own_panel(window, tmp_path):
+    (tmp_path / "hello.py").write_text(textwrap.dedent('''
+        from PySide6.QtWidgets import QLabel
+        from sdrscanner.plugins import Plugin
+
+        class Panel(QLabel):
+            def add_records(self, records):
+                self.setText(" ".join(r["word"] for r in records))
+
+        class Hello(Plugin):
+            id = "hello"
+            name = "Hello"
+            def create_panel(self, parent=None):
+                return Panel("waiting", parent)
+
+        class Broken(Plugin):
+            id = "broken"
+            name = "Broken"
+            columns = (("word", "Word"),)
+            def create_panel(self, parent=None):
+                raise RuntimeError("no panel today")
+    '''))
+    pm = PluginManager(PluginStore(persist=False), user_dir=tmp_path, recordings_dir=lambda: tmp_path)
+    pm.discover()
+    assert not pm.problems
+    assert not pm.get("hello").enabled                               # a user plugin starts off
+    pm.set_enabled("hello", True)
+    pm.set_enabled("broken", True)
+    win = window(plugins=pm)
+    assert "Hello" in tab_names(win) and "Broken" in tab_names(win)
+    assert "no panel today" in win.messages.toPlainText()           # ... and it got a plain table instead
+    pm.get("hello").host.publish({"word": "hi"})
+    pm.get("broken").host.publish({"word": "there"})
+    win._poll_plugins()
+    assert win._plugin_tabs["hello"].text() == "hi"
+    assert win._plugin_tabs["broken"].rows() == [{"word": "there"}]
+    from sdrscanner.gui.channels import ChannelStrip
+    assert ChannelStrip.decoder_name("hello") == "Hello"

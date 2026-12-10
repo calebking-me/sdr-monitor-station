@@ -23,7 +23,7 @@ from ..audio import list_output_devices
 from ..config import (
     AM_BANDWIDTHS, CTCSS_TONES, DEFAULT_BANDWIDTH, FM_BANDWIDTHS, MAX_BANDWIDTH, MAX_FINE_TUNE, MAX_FREQ,
     MIN_BANDWIDTH, MIN_FREQ, MODE_AM, MODE_FM, MODE_LSB, MODE_USB, SSB_BANDWIDTHS, SSB_HANG_TIME, SSB_MODES,
-    ChannelConfig, ChannelGroup, clean_color, clean_text,
+    ChannelConfig, ChannelGroup, clean_color, clean_decoders, clean_text,
 )
 from ..engine import ChannelStatus
 from . import theme
@@ -75,6 +75,8 @@ AUTO_MARGIN_DB = 8.0     # Auto squelch: this far above the noise floor
 
 class ChannelStrip(QFrame):
     """One row in the channel list with live controls (full or compact layout)."""
+
+    decoder_name = staticmethod(lambda pid: pid.upper())     # plugin id -> name (set by the main window)
 
     changed = Signal()                      # live setting changed (no DSP rebuild needed)
     structureChanged = Signal()             # enable toggled (DSP rebuild)
@@ -231,6 +233,9 @@ class ChannelStrip(QFrame):
             badges += f" <span style='color:{t['warn']}' title='priority'>★</span>"
         if c.alert:
             badges += f" <span style='color:{t['warn']}'>⚑</span>"
+        decoders = ", ".join(self.decoder_name(d) for d in c.decoders)
+        if decoders:
+            badges += f" <span style='color:{t['good']}'>⌁ {html.escape(decoders)}</span>"
         summary = html.escape(channel_summary(c))
         sep = " " if self.compact else "<br>"
         self.name.setText(f"<b>{name}</b>{badges}{sep}<span style='color:{t['muted']}'>{summary}</span>")
@@ -239,6 +244,8 @@ class ChannelStrip(QFrame):
             tips.append("Priority channel: other channels are turned down while it is active")
         if c.alert:
             tips.append("Alert when this channel becomes active")
+        if decoders:
+            tips.append("Decoders: " + html.escape(decoders))
         self.name.setToolTip("<qt>" + "<br>".join(tips) + "</qt>")
         for lbl in (self.tone, self.pan_lbl, self.heard):
             lbl.setStyleSheet(f"color:{t['muted']}")
@@ -444,12 +451,14 @@ class ChannelDialog(QDialog):
     """Add / edit every setting of a channel."""
 
     def __init__(self, cfg: ChannelConfig, parent=None, title="Channel",
-                 groups: Optional[list[ChannelGroup]] = None):
+                 groups: Optional[list[ChannelGroup]] = None,
+                 decoders: Optional[list[tuple[str, str, bool, tuple]]] = None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.cfg = cfg
         self._color = clean_color(cfg.color)
         self._groups = groups or []
+        self._decoders = decoders or []        # (plugin id, name, on, modes) of the loaded plugins
 
         self.name = QLineEdit(cfg.name)
         self.name.setMaxLength(64)
@@ -519,6 +528,19 @@ class ChannelDialog(QDialog):
             item.setCheckState(Qt.Checked if cfg.id in g.ids else Qt.Unchecked)
             self.lists.addItem(item)
 
+        self.decoders = QListWidget()
+        self.decoders.setMaximumHeight(90)
+        self.decoders.setToolTip("Plugins that decode this channel (POCSAG pagers, Morse, DMR, ...). "
+                                 "Their results appear in their own tabs.")
+        for pid, dname, on, modes in self._decoders:
+            item = QListWidgetItem(dname + ("" if on else " (plugin off: turn it on under Plugins)")
+                                   + ("" if tuple(modes) == ("FM", "AM", "USB", "LSB") else
+                                      f" – {'/'.join(modes)} channels"))
+            item.setData(Qt.UserRole, pid)
+            item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            item.setCheckState(Qt.Checked if pid in cfg.decoders else Qt.Unchecked)
+            self.decoders.addItem(item)
+
         form = QFormLayout()
         form.addRow("Name", self.name)
         form.addRow("Frequency", self.freq)
@@ -544,6 +566,8 @@ class ChannelDialog(QDialog):
         form.addRow("Colour", self.color_btn)
         if self._groups:
             form.addRow("Channel lists", self.lists)
+        if self._decoders:
+            form.addRow("Decoders", self.decoders)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -622,6 +646,12 @@ class ChannelDialog(QDialog):
         c.record = self.record.isChecked()
         c.hold_time = self.hold.value()
         c.color = clean_color(self._color)
+        if self._decoders:
+            known = {d[0] for d in self._decoders}
+            chosen = [self.decoders.item(i).data(Qt.UserRole) for i in range(self.decoders.count())
+                      if self.decoders.item(i).checkState() == Qt.Checked]
+            # Plugins that aren't installed here stay attached (the profile may come from another PC).
+            c.decoders = clean_decoders([d for d in c.decoders if d not in known] + chosen)
         if self._groups:
             chosen = self.selected_groups()
             for g in self._groups:

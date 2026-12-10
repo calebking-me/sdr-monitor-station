@@ -243,6 +243,9 @@ class BankFrame:
     pending: list[bool] = field(default_factory=list)
     # 1 = the channel's tone/code is present, -1 = a different one was decoded, 0 = unknown / none set.
     tone_state: list[int] = field(default_factory=list)
+    # (C, hop) FM discriminator output (1.0 = the channel's nominal deviation), before de-emphasis and
+    # audio filtering: what data decoders (plugins) work on. Meaningless for AM / SSB rows.
+    disc: Optional[np.ndarray] = None
 
 
 class ChannelBank:
@@ -495,7 +498,7 @@ class ChannelBank:
 
         g = gains[:, None] + (targets - gains)[:, None] * self.ramp01[None, :]
         audio *= g
-        return BankFrame(audio, rssi, noise, opened, carrier, tones, codes, raw, pending, tone_states)
+        return BankFrame(audio, rssi, noise, opened, carrier, tones, codes, raw, pending, tone_states, d)
 
     def _am_detect(self, y: np.ndarray) -> np.ndarray:
         """Envelope detector with carrier-tracking AGC: output = modulation index."""

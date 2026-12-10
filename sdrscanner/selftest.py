@@ -1,7 +1,7 @@
 """`sdrscanner --self-test`: verify an installation (or a frozen .exe) works.
 
-Checks the DSP chain, audio library, librtlsdr loading, the Qt GUI and an
-end-to-end IQ playback run. No dongle or sound card is required; a missing
+Checks the DSP chain, audio library, librtlsdr loading, scanning, the
+built-in decoder plugins, the Qt GUI and an end-to-end IQ playback run. No dongle or sound card is required; a missing
 dongle is reported, not treated as a failure.
 """
 
@@ -114,6 +114,93 @@ def _scanning() -> str:
     return f"2 scan sets, {len(src.retunes)} retune(s), stopped on the active channel"
 
 
+def _wait_for_plugins(pm, most: int, timeout: float = 30.0) -> None:
+    """Wait until no plugin has more than `most` blocks waiting (its queue drops blocks when full)."""
+    deadline = time.time() + timeout
+    while any(lp.queue is not None and lp.queue.qsize() > most for lp in pm.enabled_plugins()):
+        if time.time() > deadline:
+            raise RuntimeError("the plugins did not keep up")
+        time.sleep(0.002)
+
+
+# A plugin file as a user would write one (loaded from a folder, using numpy and the standard library).
+_USER_PLUGIN = '''
+import json
+
+import numpy as np
+
+from sdrscanner.plugins import Plugin
+
+
+class SelfTestPlugin(Plugin):
+    id = "selftest_file"
+    name = "Self-test"
+    columns = (("peak", "Peak"),)
+
+    def process(self, block):
+        self.host.publish({"peak": json.dumps(round(float(np.max(np.abs(block.samples))), 2))})
+'''
+
+
+def _plugins() -> str:
+    """The plugin manager: a pager message, a Morse word and a DMR call through the built-in decoders,
+    and a plugin loaded from a file like a user's."""
+    import numpy as np
+    from .config import MODE_USB, ChannelConfig
+    from .plugins.builtin import cw, dmr, dmr_codec, pocsag
+    from .plugins.manager import PluginManager, PluginStore
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "plugins"
+        folder.mkdir()
+        (folder / "selftest_file.py").write_text(_USER_PLUGIN, encoding="utf-8")
+        pm = PluginManager(PluginStore(persist=False), user_dir=folder, recordings_dir=lambda: Path(tmp))
+        pm.discover()
+        try:
+            on = sorted(lp.id for lp in pm.enabled_plugins())
+            if pm.problems or on != ["cw", "dmr", "pocsag"] or pm.get("selftest_file") is None:
+                raise RuntimeError(f"plugins on: {on}; loaded: {sorted(pm.loaded)}; problems: {pm.problems}")
+            pm.set_enabled("selftest_file", True)              # a user's plugin starts off
+            page = pocsag.fsk(pocsag.encode([(1234567, "SELF TEST", "alpha")]), 1200) * 1.8
+            call = dmr_codec.voice_call_bursts(cc=1, dst=5678, src=1234, group=False, superframes=1)
+            signals = [  # (channel, signal, is it the FM discriminator (else audio))
+                (ChannelConfig(name="Pager", frequency=152.84e6, decoders=["pocsag"]),
+                 np.concatenate((np.zeros(4800), page, np.zeros(9600))), True),
+                (ChannelConfig(name="Morse", frequency=7.03e6, mode=MODE_USB, decoders=["cw", "selftest_file"]),
+                 np.concatenate((cw.morse_audio("TEST", 20), np.zeros(3 * 48_000))), False),
+                (ChannelConfig(name="Rpt", frequency=441.0e6, decoders=["dmr"]),
+                 dmr.discriminator(dmr_codec.repeater_symbols(call, [], cc=1)), True),
+            ]
+            t0 = time.time()
+            for cfg, x, is_disc in signals:
+                x = x.astype(np.float32)
+                for i in range(0, len(x), 2640):
+                    b = x[i:i + 2640]
+                    pm.feed(cfg, b if is_disc else None, None if is_disc else b, t0 + i / 48_000, -40.0, True)
+                    _wait_for_plugins(pm, 32)
+            _wait_for_plugins(pm, 0)
+        finally:
+            pm.shutdown()                  # the plugins finish their last block and stop
+        problems = pm.take_messages()
+        if problems:
+            raise RuntimeError("; ".join(problems))
+
+        def final(pid: str) -> list[dict]:
+            rows: dict = {}
+            for i, r in enumerate(pm.take_records(pid)):
+                rows[r.get("_key", i)] = r                  # a row updated in place: keep its last version
+            return list(rows.values())
+        pages = [(r["capcode"], r["message"]) for r in final("pocsag")]
+        words = [r["text"] for r in final("cw")]
+        calls = [(r["to"], r["from"]) for r in final("dmr")]
+        peak = max((float(r["peak"]) for r in final("selftest_file")), default=0.0)
+    if pages != [("1234567", "SELF TEST")] or words != ["TEST"] or calls != [(5678, 1234)]:
+        raise RuntimeError(f"unexpected decodes: POCSAG {pages}, Morse {words}, DMR {calls}")
+    if abs(peak - 0.5) > 0.01:
+        raise RuntimeError(f"the plugin loaded from a file saw a peak of {peak} (expected 0.5)")
+    return "POCSAG page, Morse word and DMR call decoded; a plugin file loaded and ran"
+
+
 def _gui_and_playback() -> str:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("PYQTGRAPH_QT_LIB", "PySide6")
@@ -158,6 +245,7 @@ def run(report_path: str | None = None) -> int:
         ("Audio (PortAudio)", _audio, True),
         ("librtlsdr", _librtlsdr, True),
         ("Scanning", _scanning, True),
+        ("Decoder plugins", _plugins, True),
         ("GUI + IQ playback", _gui_and_playback, True),
     ]
     for name, fn, required in checks:
