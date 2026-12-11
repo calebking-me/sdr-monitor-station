@@ -207,3 +207,50 @@ def test_view_settings_survive_garbage(tmp_path):
     v.theme, v.compact_strips = "light", True
     v.save(p)
     assert ViewSettings.load(p).theme == "light" and ViewSettings.load(p).compact_strips
+
+
+def test_spectrum_and_waterfall_align(window):
+    win = window()
+    sp = win.spectrum
+    lo_hz, hi_hz = 459e6, 461e6
+    sp.set_band(lo_hz, hi_hz, 460e6)
+    n = 2048
+    sp.add_rows([np.random.uniform(-90, -60, n).astype(np.float32) for _ in range(3)])
+    # The spectrum curve sits on the waterfall-image bin centres, not the bin edges.
+    xs, _ = sp.spec_curve.getData()
+    lo, hi = lo_hz / 1e6, hi_hz / 1e6
+    expected = lo + (np.arange(n) + 0.5) * (hi - lo) / n
+    assert np.allclose(xs, expected)
+    # The two plots share the same X range immediately (before any zoom).
+    sx = sp.spec_plot.getViewBox().viewRange()[0]
+    wx = sp.wf_plot.getViewBox().viewRange()[0]
+    assert sx == pytest.approx(wx)
+    assert sx[0] == pytest.approx(lo) and sx[1] == pytest.approx(hi)
+
+
+def test_display_dialog_update_toggle(window):
+    from sdrscanner.gui.display import DisplayDialog
+    win = window()
+    win.view.check_updates = False
+    dlg = DisplayDialog(win.view, 2_400_000.0)
+    assert not dlg.updates.isChecked()
+    dlg.updates.setChecked(True)
+    dlg.apply()
+    assert win.view.check_updates is True
+
+
+def test_update_result_routing(window, monkeypatch):
+    from sdrscanner import update
+    win = window()
+    shown = []
+    monkeypatch.setattr(win, "_show_update", lambda info: shown.append(info))
+    notices = []
+    monkeypatch.setattr(win, "_notify", lambda *a, **k: notices.append(a))
+    info = update.ReleaseInfo(version="9.9.9", name="n", url="https://x")
+    win._on_update_result({"info": info, "manual": False, "fetched": True})
+    assert shown == [info]                                   # a newer release opens the update dialog
+    win._on_update_result({"info": None, "manual": True, "fetched": True})
+    assert notices and "latest" in notices[-1][1].lower()    # manual check, up to date
+    notices.clear()
+    win._on_update_result({"info": None, "manual": False, "fetched": True})
+    assert notices == []                                     # automatic check stays silent when up to date

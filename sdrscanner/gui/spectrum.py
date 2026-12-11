@@ -257,10 +257,13 @@ class SpectrumView(QWidget):
             self._avg = self._peak = None
         for plot in (self.spec_plot, self.wf_plot):
             plot.getViewBox().setLimits(xMin=lo, xMax=hi, minXRange=MIN_SPAN_MHZ)
+        # Set both X ranges explicitly: the X-link alone sometimes leaves the waterfall at its
+        # default range until the first zoom re-fires it, which looked like a misalignment.
+        self.wf_plot.setXRange(*view, padding=0)
         self.spec_plot.setXRange(*view, padding=0)
         self.wf_img.setImage(self._wf, autoLevels=False, levels=self._current_levels())
         self.wf_img.setRect(QRectF(lo, 0, hi - lo, WATERFALL_ROWS))
-        x = np.linspace(lo, hi, len(self._avg), endpoint=False) if self._avg is not None else []
+        x = self._freq_axis(len(self._avg)) if self._avg is not None else []
         self.spec_curve.setData(x, self._avg if self._avg is not None else [])
         if self._peak_on:
             self.peak_curve.setData(x if self._peak is not None else [], self._peak if self._peak is not None else [])
@@ -284,6 +287,14 @@ class SpectrumView(QWidget):
         if not self._auto_levels or self._levels is None:
             return self._manual_levels if not self._auto_levels else (-120.0, -40.0)
         return tuple(self._levels)
+
+    def _freq_axis(self, n: int) -> np.ndarray:
+        """Bin-centre frequencies (MHz) for an n-point spectrum, so the curve sits exactly over the
+        waterfall columns: the image maps its n columns across [lo, hi], centring bin j at
+        lo + (j + 0.5)·(hi - lo)/n. Plotting at bin left edges left the two half a bin apart."""
+        if n <= 0:
+            return np.empty(0)
+        return self._lo + (np.arange(n) + 0.5) * (self._hi - self._lo) / n
 
     def add_rows(self, rows: list[np.ndarray]) -> None:
         if not rows:
@@ -314,7 +325,7 @@ class SpectrumView(QWidget):
             self._avg = last.copy()
         else:
             self._avg = a * self._avg + (1 - a) * last
-        x = np.linspace(self._lo, self._hi, len(self._avg), endpoint=False)
+        x = self._freq_axis(len(self._avg))
         self.spec_curve.setData(x, self._avg)
         if self._peak_on:
             self._peak = self._avg.copy() if self._peak is None else np.maximum(self._peak - 0.15, self._avg)

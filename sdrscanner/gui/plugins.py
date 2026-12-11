@@ -428,9 +428,10 @@ class PluginsDialog(QDialog):
         folder.clicked.connect(open_folder)
         self.problems = QPlainTextEdit(readOnly=True)
         self.problems.setMaximumHeight(90)
-        note = QLabel("Plugin files (.py) in the plugin folder are loaded when the program starts. Plugins run "
-                      "with the same rights as this program: only add plugins you trust. Attach a plugin to a "
-                      "channel in the channel's settings or its right-click menu (Decoders).")
+        note = QLabel("Plugin files (.py) or plugin folders in the plugin folder are loaded when the program "
+                      "starts; a plugin folder can be its own repository you clone in. Plugins run with the "
+                      "same rights as this program: only add plugins you trust. Attach a plugin to a channel "
+                      "in the channel's settings or its right-click menu (Decoders).")
         note.setWordWrap(True)
         note.setStyleSheet(f"color:{theme.tokens()['muted']}")
         close = QDialogButtonBox(QDialogButtonBox.Close)

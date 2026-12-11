@@ -30,6 +30,11 @@ DATA_TYPE_NAMES = {0: "PI header", 1: "voice header", 2: "terminator", 3: "CSBK"
                    5: "MBC continuation", 6: "data header", 7: "rate 1/2 data", 8: "rate 3/4 data",
                    9: "idle", 10: "rate 1 data"}
 FLCO_GROUP, FLCO_PRIVATE = 0, 3
+# Talker alias (the operator's name/callsign, sent as text in the voice superframe's embedded LC)
+# and GPS, ETSI TS 102 361-2. A header plus up to three continuation blocks.
+FLCO_TA_HEADER, FLCO_TA_B1, FLCO_TA_B2, FLCO_TA_B3, FLCO_GPS = 4, 5, 6, 7, 8
+TA_FLCOS = (FLCO_TA_HEADER, FLCO_TA_B1, FLCO_TA_B2, FLCO_TA_B3)
+TA_FORMATS = {0: "7-bit", 1: "8-bit", 2: "UTF-8", 3: "UTF-16BE"}
 HEADER_MASK = bytes((0x96, 0x96, 0x96))
 TERMINATOR_MASK = bytes((0x99, 0x99, 0x99))
 
@@ -311,10 +316,63 @@ def make_lc(dst: int, src: int, group: bool = True, fid: int = 0, options: int =
 
 def parse_lc(lc: bytes) -> Optional[dict]:
     flco = lc[0] & 0x3F
-    if flco not in (FLCO_GROUP, FLCO_PRIVATE):
+    if flco in (FLCO_GROUP, FLCO_PRIVATE):
+        return {"group": flco == FLCO_GROUP, "fid": lc[1], "options": lc[2],
+                "dst": int.from_bytes(lc[3:6], "big"), "src": int.from_bytes(lc[6:9], "big")}
+    if flco in TA_FLCOS:
+        return {"ta": flco, "raw": bytes(lc[:9])}      # a talker-alias fragment; assembled by the caller
+    if flco == FLCO_GPS:
+        return {"gps": True, "raw": bytes(lc[:9])}
+    return None
+
+
+# ---------------------------------------------------------------------------- talker alias
+
+def talker_alias_lcs(text: str, fmt: int = 1) -> list[bytes]:
+    """The embedded-LC fragments (header + up to 3 blocks) that carry a talker alias string."""
+    if fmt == 3:
+        data = text.encode("utf-16-be")
+    elif fmt == 2:
+        data = text.encode("utf-8")
+    else:
+        data = text.encode("latin-1", "replace")
+    length = len(text)
+    header = bytes((FLCO_TA_HEADER, ((fmt & 3) << 6) | (length & 0x3F))) + data[:7].ljust(7, b"\x00")
+    out = [header]
+    rest = data[7:]
+    for i, flco in enumerate((FLCO_TA_B1, FLCO_TA_B2, FLCO_TA_B3)):
+        chunk = rest[i * 8:(i + 1) * 8]
+        if not chunk:
+            break
+        out.append(bytes((flco,)) + chunk.ljust(8, b"\x00"))
+    return out
+
+
+def assemble_talker_alias(fragments: dict) -> Optional[dict]:
+    """Decode the alias text from collected fragments ({flco: 9-byte LC}); needs at least the header."""
+    header = fragments.get(FLCO_TA_HEADER)
+    if header is None:
         return None
-    return {"group": flco == FLCO_GROUP, "fid": lc[1], "options": lc[2],
-            "dst": int.from_bytes(lc[3:6], "big"), "src": int.from_bytes(lc[6:9], "big")}
+    fmt = (header[1] >> 6) & 3
+    length = header[1] & 0x3F
+    data = bytearray(header[2:9])
+    for flco in (FLCO_TA_B1, FLCO_TA_B2, FLCO_TA_B3):
+        if flco in fragments:
+            data += fragments[flco][1:9]
+    try:
+        if fmt == 3:
+            text = bytes(data[:length * 2]).decode("utf-16-be", "replace")
+        elif fmt == 2:
+            text = bytes(data).decode("utf-8", "replace")[:length]
+        elif fmt == 1:
+            text = bytes(data[:length]).decode("latin-1", "replace")
+        else:                                           # 7-bit packed: unpack MSB-first
+            bits = [b for byte in data for b in bits_of(byte, 8)]
+            text = "".join(chr(value_of(bits[i:i + 7])) for i in range(0, len(bits) - 6, 7))[:length]
+    except (UnicodeDecodeError, ValueError):
+        return None
+    text = "".join(ch for ch in text if ch.isprintable()).strip()
+    return {"text": text, "format": TA_FORMATS.get(fmt, "?"), "length": length} if text else None
 
 
 # ---------------------------------------------------------------------------- embedded LC
@@ -410,15 +468,23 @@ def voice_burst(voice216: Sequence[int], middle48: Sequence[int]) -> list[int]:
 
 
 def voice_call_bursts(cc: int, dst: int, src: int, group: bool = True, superframes: int = 2,
-                      bs: bool = True, seed: int = 0) -> list[list[int]]:
-    """The bursts of one voice call on one slot: headers, superframes A-F, terminator."""
+                      bs: bool = True, seed: int = 0, talker_alias: str = "",
+                      ta_format: int = 1, options: int = 0) -> list[list[int]]:
+    """The bursts of one voice call on one slot: headers, superframes A-F, terminator.
+
+    bs=False gives a mobile-station (direct-mode / simplex) call. A talker_alias is sent in the
+    embedded link control of the superframes after the standard LC (as a radio would). `options`
+    sets the LC options byte (bit 0x40 = encrypted, 0x80 = emergency).
+    """
     rng = np.random.default_rng(seed)
-    lc = make_lc(dst, src, group)
+    lc = make_lc(dst, src, group, options=options)
     data_sync = "bs_data" if bs else "ms_data"
     voice_sync = "bs_voice" if bs else "ms_voice"
     out = [data_burst(cc, DT_VOICE_LC_HEADER, full_lc_encode(lc, HEADER_MASK), data_sync) for _ in range(2)]
-    frags = embedded_lc_encode(lc)
-    for _ in range(superframes):
+    embedded = [lc] + (talker_alias_lcs(talker_alias, ta_format) if talker_alias else [])
+    superframes = max(superframes, len(embedded))
+    for si in range(superframes):
+        frags = embedded_lc_encode(embedded[si % len(embedded)])
         for f in range(6):
             voice = rng.integers(0, 2, 216).tolist()
             if f == 0:
@@ -435,6 +501,15 @@ def voice_call_bursts(cc: int, dst: int, src: int, group: bool = True, superfram
 
 def idle_burst(cc: int, bs: bool = True) -> list[int]:
     return data_burst(cc, DT_IDLE, [1, 0] * 48, "bs_data" if bs else "ms_data")
+
+
+def direct_symbols(bursts: list[list[int]]) -> list[int]:
+    """A mobile station's simplex (direct-mode) output: one slot of the 2-slot TDMA frame used (bursts
+    60 ms apart), the other left empty. No CACH and MS sync patterns, as a radio sends in direct mode."""
+    syms: list[int] = []
+    for burst in bursts:
+        syms += [0] * 12 + bits_to_symbols(burst) + [0] * 144    # guard + burst + the empty slot
+    return syms
 
 
 def repeater_symbols(slot1: list[list[int]], slot2: list[list[int]], cc: int) -> list[int]:

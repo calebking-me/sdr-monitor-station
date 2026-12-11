@@ -48,6 +48,10 @@ class DisplayDialog(QDialog):
         for k, label in LABEL_MODES:
             self.labels.addItem(label, k)
         self.labels.setCurrentIndex(self.labels.findData(view.channel_labels))
+        self.updates = QCheckBox("Check GitHub for a newer version at start-up")
+        self.updates.setChecked(view.check_updates)
+        self.updates.setToolTip("Sends one plain request to GitHub's public release list; no information "
+                                "about you or this computer is sent. Nothing is downloaded automatically.")
 
         form = QFormLayout()
         form.addRow("FFT size", self.fft)
@@ -60,6 +64,7 @@ class DisplayDialog(QDialog):
         form.addRow("Level ceiling", self.lmax)
         form.addRow("", self.peak)
         form.addRow("Channel labels", self.labels)
+        form.addRow("Updates", self.updates)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -84,4 +89,5 @@ class DisplayDialog(QDialog):
         v.level_max = self.lmax.value()
         v.peak_hold = self.peak.isChecked()
         v.channel_labels = self.labels.currentData()
+        v.check_updates = self.updates.isChecked()
         v.validate()

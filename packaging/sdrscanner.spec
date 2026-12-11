@@ -31,6 +31,7 @@ hiddenimports = [
     "pyrtlsdrlib", "pyrtlsdrlib.lib", "pyrtlsdrlib.lib.custom_build", "pyrtlsdrlib.platform",
     "scipy.signal", "scipy.fft", "scipy.io.wavfile",
     "sdrscanner.tools.gen_iq", "sdrscanner.tools.sim_source",     # used by --self-test
+    "sdrscanner.update",                                          # loaded lazily by the update check
     # Built-in decoder plugins (loaded when the program starts), one package each.
     "sdrscanner.plugins.builtin",
     "sdrscanner.plugins.builtin.pocsag", "sdrscanner.plugins.builtin.pocsag.plugin",
@@ -40,6 +41,11 @@ hiddenimports = [
     "sdrscanner.plugins.builtin.cw", "sdrscanner.plugins.builtin.cw.plugin",
     "sdrscanner.plugins.builtin.dmr", "sdrscanner.plugins.builtin.dmr.plugin",
     "sdrscanner.plugins.builtin.dmr.codec",
+    "sdrscanner.plugins.builtin.atis", "sdrscanner.plugins.builtin.atis.plugin",
+    "sdrscanner.plugins.builtin.atis.code", "sdrscanner.plugins.builtin.atis.framer",
+    "sdrscanner.plugins.builtin.atis.receiver", "sdrscanner.plugins.builtin.atis.signal",
+    "sdrscanner.plugins.builtin.snr", "sdrscanner.plugins.builtin.snr.plugin",
+    "sdrscanner.plugins.builtin.snr.panel",
     # Standard library modules the program itself doesn't use but users' plugins (.py files in the
     # plugin folder) may want: saving, databases, network alerts, e-mail.
     "json", "csv", "sqlite3", "wave", "statistics", "zipfile", "xml.etree.ElementTree", "logging",
