@@ -68,7 +68,8 @@ steps between sets of channels and stops wherever something is heard.
   checker does; saved to CSV if you like, with alerts on capcodes or keywords),
   **Morse code (CW)**, **DMR** (repeater and direct-mode/simplex calls with
   talkgroup, radio ID, time slot and talker alias; encrypted calls flagged; the
-  digital buzz silenced), **ATIS** transmitter-identification bursts, and a
+  digital buzz silenced), **ACARS** aircraft data-link messages, **ATIS**
+  transmitter-identification bursts, and a
   **Signal / SNR** gauge. Each decoder lists what it finds in its own tab.
 - **Plugins.** Decoders are plugins, and you can add your own: a Python file (or
   folder — which can be its own git repo) in a plugin folder adds a feature
@@ -268,6 +269,7 @@ Ctrl+` for all channels.
 | 2 m amateur simplex (US) | 13 | FM 25 kHz | yes |
 | PMR446 (Europe) | 16 | NFM 12.5 kHz | yes |
 | Aviation (US common) | 11 | AM 8 kHz | yes; add your local tower/ATIS yourself |
+| ACARS aircraft data link | 6 | AM 10 kHz, ACARS decoder attached | spans 2.6 MHz: 129–131 MHz in two sets, turn on Scan |
 | SSB calling (6 m – 70 cm) | 4 | USB 2.7 kHz | no: hundreds of MHz apart, turn on Scan |
 | CB SSB (36–40) | 5 | LSB 2.7 kHz | yes |
 | HF marine distress/calling | 6 | USB 2.7 kHz | needs direct sampling or an upconverter; spans 14 MHz, so scan |
@@ -518,9 +520,10 @@ without adding a channel. You can also right-click → *Listen at…*.
 
 ### Decoders
 
-A decoder turns what a channel receives into text. Five come with the program:
+A decoder turns what a channel receives into text. Six come with the program:
 [POCSAG](#pocsag-pagers) (pagers), [Morse code](#morse-code-cw), [DMR](#dmr),
-[ATIS](#atis) (transmitter IDs) and a [Signal / SNR](#signal--snr) gauge.
+[ACARS](#acars) (aircraft data link), [ATIS](#atis) (transmitter IDs) and a
+[Signal / SNR](#signal--snr) gauge.
 Decoders are [plugins](#writing-plugins), so more can be added.
 
 - **Attach a decoder** in the channel's settings (*Decoders*), or right-click a
@@ -660,6 +663,39 @@ use standard input and output may work: for example, dsd-neo documents `-i -`
 and `-o -` for that ([dsd-neo options](https://github.com/arancormonk/dsd-neo/blob/main/docs/cli.md)).
 This hasn't been tested here. Only enter programs you trust: the command is
 kept in your own settings and never comes from a profile.
+
+#### ACARS
+
+Decodes **ACARS** (ARINC 618), the short text messages airliners and ground
+stations exchange on the VHF airband: positions, ETAs, gate and fuel reports,
+weather, and the ground stations' squitters. Add the *ACARS aircraft data link*
+preset (it attaches the decoder), or put an AM channel on 131.550 MHz (131.725
+in Europe) and attach *ACARS*. Use a **10 kHz** filter: aircraft transmitters
+can be a couple of kHz off frequency, and the default 8 kHz AM filter then cuts
+into the signal.
+
+- Each block is listed with its direction (*Down* from the aircraft, *Up* from
+  the ground), the aircraft registration, the flight, the label (common ones
+  named, e.g. *H1 Message to/from terminal*), the block id (`+` when more blocks
+  of the message follow), the message number and the text. Line breaks in the
+  text are shown as `⏎`.
+- Every block's CRC (the BCS) is checked; up to **two bit errors are
+  corrected**, and only when the result also has good parity everywhere, so a
+  guess is never shown as a message. Blocks that still fail are hidden, or shown
+  with the bad characters underlined if you choose (*Blocks that fail the CRC*).
+- Retransmissions of the same block collapse into one row with a count.
+- Filters: only some aircraft or flights (`N123*, BA*`), hide labels (e.g.
+  `SQ, _d`), hide blocks without text. Alerts on aircraft/flights or on words in
+  the text. Optional CSV log, one file per day.
+
+The modem is 2400 bit/s MSK, decided bit by bit against the 2400 Hz tone's
+phase, so a noise hit spoils one bit rather than the rest of the block.
+Published descriptions of ACARS disagree on how the tones map to bits; the
+decoder tries each and keeps only blocks whose CRC checks out. It was tested on
+synthetic transmissions, including through this program's own AM receiver
+(reliable from about 15 dB carrier-to-noise, with a 200 ppm clock error and a
+carrier offset), not yet on off-air recordings. VDL Mode 2 (the newer
+136 MHz digital link) is a different system and isn't decoded.
 
 #### ATIS
 
@@ -1025,7 +1061,7 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-The suite has 410 tests:
+The suite has 436 tests:
 
 - **DSP**: tone recovery at every supported sample rate, FM and AM including
   AGC, mixed multi-channel banks, seamless bank rebuilds, adjacent-channel
@@ -1058,7 +1094,11 @@ The suite has 410 tests:
   flagged but never decrypted, noise, clock error, call tracking, alerts and a
   voice decoder program; ATIS end to end (the M.493 symbol code, the AFSK modem,
   decoding through noise and mistuning, and no telegrams from noise); and the
-  Signal / SNR meter's noise-floor tracker and gauge.
+  Signal / SNR meter's noise-floor tracker and gauge; ACARS (the CRC and its
+  error locator, every described tone-to-bit mapping, noise and clock error,
+  one- and two-bit correction, no blocks from noise, a transmission through
+  the program's AM receiver, filters, alerts, repeats, CSV and long
+  transmissions without losing or doubling blocks).
   An end-to-end run decodes a pager, a DMR repeater and a repeater's Morse ID
   through the whole receiver, and checks that the DMR buzz is silenced.
 - **Headless GUI tests**: window modes, the streamlined view and Alt+drag, view

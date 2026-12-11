@@ -52,10 +52,10 @@ def test_menu_and_a_tab_per_builtin_decoder(window):
     win = window()
     assert menu_texts(win, "Plugins") == ["Plugins…", "Open plugin folder"]
     names = tab_names(win)
-    for name in ("POCSAG", "Morse (CW)", "DMR", "ATIS", "Signal / SNR"):
+    for name in ("POCSAG", "Morse (CW)", "DMR", "ACARS", "ATIS", "Signal / SNR"):
         assert name in names
     assert names.index("POCSAG") > names.index("Messages")          # after the program's own tabs
-    assert {lp.id for lp in win.plugins.enabled_plugins()} == {"pocsag", "cw", "dmr", "atis", "snr"}
+    assert {lp.id for lp in win.plugins.enabled_plugins()} == {"pocsag", "cw", "dmr", "acars", "atis", "snr"}
 
 
 def test_plugins_dialog_turns_a_plugin_off_and_on(window):
@@ -64,7 +64,7 @@ def test_plugins_dialog_turns_a_plugin_off_and_on(window):
     dlg = PluginsDialog(win.plugins, win.open_plugin_folder, win)
     dlg.pluginsChanged.connect(win._plugins_changed)
     rows = {dlg.table.item(r, 1).text(): r for r in range(dlg.table.rowCount())}
-    assert set(rows) == {"POCSAG", "Morse (CW)", "DMR", "ATIS", "Signal / SNR"}
+    assert set(rows) == {"POCSAG", "Morse (CW)", "DMR", "ACARS", "ATIS", "Signal / SNR"}
     assert dlg.table.item(rows["POCSAG"], 3).text() == "built-in"
     assert dlg.table.item(rows["POCSAG"], 4).text() == "on"
     assert not dlg.problems.isVisibleTo(dlg)
@@ -89,7 +89,7 @@ def test_channel_dialog_and_menu_attach_decoders(window):
     cid = win.config.channels[0].id
     dlg = ChannelDialog(win.config.channels[0], win, "Edit", win.config.groups, win._decoder_choices())
     items = {dlg.decoders.item(i).data(Qt.UserRole): dlg.decoders.item(i) for i in range(dlg.decoders.count())}
-    assert set(items) == {"pocsag", "cw", "dmr", "atis", "snr"}
+    assert set(items) == {"pocsag", "cw", "dmr", "acars", "atis", "snr"}
     assert "FM channels" in items["pocsag"].text() and "FM channels" not in items["cw"].text()
     items["pocsag"].setCheckState(Qt.Checked)
     dlg.apply()

@@ -71,7 +71,7 @@ def test_builtin_plugins_are_valid_and_on_by_default(manager):
     for cls in BUILTIN_PLUGINS:
         assert valid_plugin_class(cls) is None, cls
     pm = manager()
-    assert {lp.id for lp in pm.plugins()} == {"pocsag", "cw", "dmr", "atis", "snr"}
+    assert {lp.id for lp in pm.plugins()} == {"pocsag", "cw", "dmr", "acars", "atis", "snr"}
     assert all(lp.enabled and lp.builtin for lp in pm.plugins())
 
 
@@ -328,7 +328,7 @@ def test_the_readme_example_plugin_works(manager):
 # ---------------------------------------------------------------------------- packaging plugins separately
 
 BUILTIN_DIR = __import__("pathlib").Path(__file__).resolve().parents[1] / "sdrscanner" / "plugins" / "builtin"
-PACKAGES = ["pocsag", "cw", "dmr", "atis", "snr"]
+PACKAGES = ["pocsag", "cw", "dmr", "acars", "atis", "snr"]
 
 
 def test_builtin_plugins_use_only_the_public_plugin_api():
