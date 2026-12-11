@@ -61,20 +61,26 @@ steps between sets of channels and stops wherever something is heard.
   show/hide any panel; a **streamlined view** without the menu bar, toolbar and
   tabs; a **borderless window** mode, full screen, and always-on-top (for a
   dedicated monitor).
+- **Any channel bandwidth.** 12.5 and 25 kHz are presets; type any filter width
+  (e.g. 15 kHz) in the channel dialog.
 - **Decoders.** Attach a decoder to any channel: **POCSAG** pager messages
   (strong error correction, with doubtful characters underlined like a spelling
   checker does; saved to CSV if you like, with alerts on capcodes or keywords),
-  **Morse code (CW)**, and **DMR** (calls with talkgroup, radio ID and time slot,
-  alerts, and the digital buzz silenced). Each decoder lists what it finds in its
-  own tab.
+  **Morse code (CW)**, **DMR** (repeater and direct-mode/simplex calls with
+  talkgroup, radio ID, time slot and talker alias; encrypted calls flagged; the
+  digital buzz silenced), **ATIS** transmitter-identification bursts, and a
+  **Signal / SNR** gauge. Each decoder lists what it finds in its own tab.
 - **Plugins.** Decoders are plugins, and you can add your own: a Python file (or
-  folder) in the plugin folder adds a feature without changing the program.
+  folder — which can be its own git repo) in a plugin folder adds a feature
+  without changing the program.
 - **Recording:** per-transmission WAV files, and raw IQ (SigMF) for playback.
 - **Sources:** USB dongle, rtl_tcp, or IQ file playback (no hardware needed).
+- **Update check.** Optionally checks GitHub for a newer release at start-up
+  (off with one click; nothing about you or your computer is sent).
 
 Out of scope: P25, NXDN and D-STAR, trunking, broadcast FM and transmit. DMR
-calls are decoded, but DMR voice needs a separate decoder program (see
-[DMR](#dmr)).
+calls are decoded, but DMR voice audio needs a separate decoder program (see
+[DMR](#dmr)); encrypted voice is flagged, never decrypted.
 
 ---
 
@@ -512,9 +518,10 @@ without adding a channel. You can also right-click → *Listen at…*.
 
 ### Decoders
 
-A decoder turns what a channel receives into text. Three come with the program:
-[POCSAG](#pocsag-pagers) (pagers), [Morse code](#morse-code-cw) and
-[DMR](#dmr). Decoders are [plugins](#writing-plugins), so more can be added.
+A decoder turns what a channel receives into text. Five come with the program:
+[POCSAG](#pocsag-pagers) (pagers), [Morse code](#morse-code-cw), [DMR](#dmr),
+[ATIS](#atis) (transmitter IDs) and a [Signal / SNR](#signal--snr) gauge.
+Decoders are [plugins](#writing-plugins), so more can be added.
 
 - **Attach a decoder** in the channel's settings (*Decoders*), or right-click a
   channel → *Decoders*. Select several channels first to attach it to all of
@@ -624,16 +631,21 @@ lines wrap in the table (*Wrap long text in the table*).
 
 Decodes DMR (Tier II), the digital mode of many amateur and business
 repeaters. Use an FM channel (12.5 kHz) on the repeater's output, or on a
-simplex frequency, and attach *DMR*.
+simplex frequency, and attach *DMR*. Both repeater and direct-mode (simplex,
+MS-to-MS) calls are followed.
 
 - **Calls** are listed as they happen: time slot, colour code, group or
-  private call, talkgroup (or destination ID), the caller's radio ID and the
-  duration.
+  private call, talkgroup (or destination ID), the caller's radio ID, the
+  **talker alias** (the operator's name/callsign, when the radio sends it) and
+  the duration. Direct-mode calls are shown as *Direct* with no slot.
+- **Encrypted calls are flagged** (`encrypted` in the call type) but not
+  decrypted — encrypted traffic is scrambled to be private, and this program
+  does not break that.
 - **Alerts** on talkgroups or radio IDs: e.g. `91, 3100, 3101000-3101999`.
 - **The digital buzz is silenced** while a DMR signal is received (*Silence the
   digital noise*, on by default), so it doesn't drown out your other channels.
-- Text messages, GPS data and trunked systems (Capacity Plus, Tier III) aren't
-  decoded.
+- Short-data text messages, GPS positions and trunked systems (Capacity Plus,
+  Tier III) aren't decoded.
 
 **Voice.** DMR voice is coded with AMBE+2, a proprietary codec, so this program
 can't play it on its own. If you have a decoder program that reads 48 kHz
@@ -648,6 +660,30 @@ use standard input and output may work: for example, dsd-neo documents `-i -`
 and `-o -` for that ([dsd-neo options](https://github.com/arancormonk/dsd-neo/blob/main/docs/cli.md)).
 This hasn't been tested here. Only enter programs you trust: the command is
 kept in your own settings and never comes from a profile.
+
+#### ATIS
+
+Decodes **ATIS** (Automatic Transmitter Identification System, ETSI EN 300
+698-1) — the 10-digit transmitter identity a radio sends automatically when it
+is keyed, on European inland-waterway and some marine VHF channels. Put an FM
+channel on the frequency and attach *ATIS*.
+
+- The identity, the 3-digit **MID** (country prefix) and the country are listed
+  for each burst, with a quality flag; a telegram whose error check fails is
+  shown with its doubtful digits underlined (or hidden, your choice).
+- Repeats of the same identity collapse into one row with a count.
+- Optionally logs to CSV, and can be limited to chosen MIDs.
+- The data link is maritime DSC (ITU-R M.493): 1200-baud FSK with 1300/2100 Hz
+  tones. The decoder is validated on synthetic signals (clean to about 4 dB
+  SNR, and to ±200 Hz of mistuning).
+
+#### Signal / SNR
+
+A live gauge for every channel the decoder is attached to: the signal strength
+(dBFS) and the signal-to-noise ratio in dB, shown as a bar with a peak-hold
+marker. The noise floor is learned from the quiet moments between
+transmissions. Settings: how fast the noise floor adapts, the gauge's full
+scale, and the peak marker. Attach it to the channels you want to watch.
 
 ### Audio routing
 
@@ -670,7 +706,7 @@ full level. **Solo** on any channel mutes every channel that isn't soloed.
 | IQ recordings | Same folder, SigMF `cu8` (`.sigmf-data` + `.sigmf-meta`), about 4.8 MB/s at 2.4 MS/s |
 | Activity log | *File → Export activity log (CSV)* |
 | Plugin settings | `plugins.json` next to `last_profile.json` (which plugins are on, and their settings) |
-| Your plugins | The `plugins` folder next to `last_profile.json` (*Plugins → Open plugin folder*): `.py` files and plugin folders |
+| Your plugins | The `plugins` folder next to `last_profile.json` (*Plugins → Open plugin folder*), a `plugins` folder next to the program, and `SDRSCANNER_PLUGIN_PATH`: `.py` files and plugin folders |
 | Decoder results | A decoder tab's *Export CSV…*; POCSAG can also save every message (see [POCSAG](#pocsag-pagers)) |
 
 Supported IQ playback formats: SigMF (`cu8`, `ci8`, `ci16_le`, `cf32_le`); WAV IQ
@@ -703,18 +739,29 @@ They're also listed under *Help → Keyboard shortcuts*.
 
 ## Writing plugins
 
-A plugin is a Python file in your plugin folder. *Plugins → Open plugin
-folder* opens it:
+A plugin is a Python file in a plugin folder. *Plugins → Open plugin folder*
+opens the per-user one:
 
 - Windows: `%APPDATA%\SDRScanner\plugins\`
 - Linux: `~/.config/SDRScanner/plugins/`
 - macOS: `~/Library/Application Support/SDRScanner/plugins/`
 
+Plugins are also loaded from a `plugins` folder next to the program (the
+repository's own `plugins/` when running from source) and from any folders
+listed in the `SDRSCANNER_PLUGIN_PATH` environment variable
+(`os.pathsep`-separated). Because a plugin folder is just a Python package, a
+third-party plugin can be **its own git repository** cloned into a plugin
+folder:
+
+```bash
+cd plugins && git clone https://example.com/you/sdrscanner-myplugin.git myplugin
+```
+
 Plugin files are loaded when the program starts. A plugin made of several
-modules is a folder (a Python package, with `__init__.py`) in the plugin
-folder. A new plugin is off until you turn it on under *Plugins → Plugins…*.
-Then attach it to channels like a built-in decoder. If a plugin can't be loaded,
-*Plugins…* and *Messages* say why.
+modules is a folder (a Python package, with `__init__.py`). A new plugin is off
+until you turn it on under *Plugins → Plugins…*. Then attach it to channels like
+a built-in decoder. If a plugin can't be loaded, *Plugins…* and *Messages* say
+why.
 
 > **Plugins are programs.** A plugin runs inside the scanner with your rights:
 > it can read and change your files and use the network. Only install plugins
@@ -978,7 +1025,7 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-The suite has 380 tests:
+The suite has 410 tests:
 
 - **DSP**: tone recovery at every supported sample rate, FM and AM including
   AGC, mixed multi-channel banks, seamless bank rebuilds, adjacent-channel
@@ -1007,7 +1054,11 @@ The suite has 380 tests:
   words, content-based choices, every setting and the CSV file; Morse at
   5–60 WPM, in noise, and messages of only dots or dashes;
   DMR error-correcting codes against published values, repeater and direct
-  mode, noise, clock error, call tracking, alerts and a voice decoder program.
+  (simplex) mode, talker-alias text (8-bit, UTF-8 and UTF-16), encrypted calls
+  flagged but never decrypted, noise, clock error, call tracking, alerts and a
+  voice decoder program; ATIS end to end (the M.493 symbol code, the AFSK modem,
+  decoding through noise and mistuning, and no telegrams from noise); and the
+  Signal / SNR meter's noise-floor tracker and gauge.
   An end-to-end run decodes a pager, a DMR repeater and a repeater's Morse ID
   through the whole receiver, and checks that the DMR buzz is silenced.
 - **Headless GUI tests**: window modes, the streamlined view and Alt+drag, view
@@ -1049,7 +1100,7 @@ does the same on every push and pull request. It runs the test suite on
 Windows, builds the exe, runs its self-test, and uploads the zip as an
 artifact.
 
-To publish a GitHub release with the zip, either push a tag such as `v0.5.0`,
+To publish a GitHub release with the zip, either push a tag such as `v0.6.0`,
 or run the workflow manually on `main` (*Actions → Windows build → Run
 workflow*) with *release_tag* set. A manual run creates the tag for you. In both
 cases the tag must match the app version. When you bump the version, update

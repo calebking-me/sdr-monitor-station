@@ -74,6 +74,7 @@ class Burst:
     lc: Optional[dict] = None         # link control: header, terminator or completed embedded LC
     frame: int = 0                    # voice: 0 = burst A (sync) ... 5 = F
     emb: Optional[tuple[int, int, int]] = None      # voice B-F: colour code, privacy, LCSS
+    direct: bool = False              # the burst came from a direct-mode (simplex) sync
 
 
 def _slice(u: np.ndarray) -> np.ndarray:
@@ -111,6 +112,7 @@ class Receiver:
         self.misses = 0
         self.level = (1.0, 0.0)          # symbol unit and DC offset, from the last sync
         self.bs = False                  # the last sync came from a base station (repeater)
+        self.direct = False              # last sync was a mobile-station (direct-mode / simplex) one
         self._unlock_state()
 
     def _unlock_state(self) -> None:
@@ -247,6 +249,7 @@ class Receiver:
                     lc = C.parse_lc(raw) if raw is not None else None
         self.level = (a, dc)
         self.bs = name.startswith("bs_")
+        self.direct = name.startswith("ms_")
         if name.startswith("ts1_"):
             slot: Optional[int] = 1
         elif name.startswith("ts2_"):
@@ -258,7 +261,7 @@ class Receiver:
             self.frags[phase] = []
         else:
             self.voice[phase] = None
-        self.emit(Burst(int(self.base + k), phase, slot, name, cc, data_type, lc))
+        self.emit(Burst(int(self.base + k), phase, slot, name, cc, data_type, lc, direct=self.direct))
         return True
 
     def _voice_burst(self, k: int, phase: int, frame: int) -> bool:
@@ -286,7 +289,7 @@ class Receiver:
                 lc = C.parse_lc(raw) if raw is not None else None
             frags.clear()
         self.emit(Burst(int(self.base + k), phase, self._slot(cach, phase), None, emb[0], None, lc, frame,
-                        emb))
+                        emb, direct=self.direct))
         return True
 
 
@@ -304,6 +307,7 @@ class _Call:
     src: Optional[int] = None
     encrypted: bool = False
     emergency: bool = False
+    direct: bool = False
     voice: int = 0
     emb_ok: int = 0
     has_lc: bool = False
@@ -311,6 +315,10 @@ class _Call:
     shown_at: float = -1.0
     dirty: bool = True
     alerted: bool = False
+    alias: Optional[str] = None
+    alias_fmt: str = ""
+    alias_shown: bool = False
+    ta_frags: dict = field(default_factory=dict)      # talker-alias fragments collected: flco -> 9 bytes
 
     @property
     def confirmed(self) -> bool:
@@ -319,6 +327,8 @@ class _Call:
 
     def kind(self) -> str:
         text = "Group" if self.group else "Private" if self.group is not None else "Voice"
+        if self.direct:
+            text = "Direct " + text
         if self.encrypted:
             text += ", encrypted"
         if self.emergency:
@@ -448,16 +458,17 @@ class _Decoder:
 class DmrPlugin(Plugin):
     id = "dmr"
     name = "DMR"
-    description = ("Decodes DMR (Tier II) on FM channels: lists calls with talkgroup, radio ID, time slot and "
-                   "colour code, alerts on chosen talkgroups or IDs, and silences the digital noise. Voice needs a "
-                   "separate decoder program (DMR voice uses the proprietary AMBE+2 codec).")
+    description = ("Decodes DMR (Tier II) on FM channels, repeater and direct-mode (simplex): lists calls with "
+                   "talkgroup, radio ID, time slot, colour code and talker alias, flags encrypted calls, alerts on "
+                   "chosen talkgroups or IDs, and silences the digital noise. Voice audio needs a separate decoder "
+                   "program (DMR voice uses the proprietary AMBE+2 codec); encrypted voice is not decrypted.")
     version = "1.0"
     input = INPUT_DISCRIMINATOR
     modes = ("FM",)
     replaces_audio = True
     columns = (("time", "Time"), ("channel", "Channel"), ("slot", "Slot"), ("cc", "CC"), ("type", "Call"),
-               ("to", "To (talkgroup / ID)"), ("from", "From (radio ID)"), ("duration", "Seconds"),
-               ("status", "Status"))
+               ("to", "To (talkgroup / ID)"), ("from", "From (radio ID)"), ("alias", "Talker alias"),
+               ("duration", "Seconds"), ("status", "Status"))
     settings = (
         Setting("alert_ids", "Alert on talkgroups / radio IDs", "text", "",
                 "Comma-separated numbers or ranges, e.g. 91, 3100, 3101000-3101999; a call to or from one of "
@@ -560,8 +571,16 @@ class DmrPlugin(Plugin):
         call = C.voice_call_bursts(cc=1, dst=5678, src=1234, group=False, superframes=1)
         calls = [(r["to"], r["from"]) for r in run(discriminator(C.repeater_symbols(call, [], cc=1)))]
         if calls != [(5678, 1234)]:
-            raise RuntimeError(f"decoded {calls}")
-        return "call decoded"
+            raise RuntimeError(f"repeater call decoded {calls}")
+        # Direct mode (simplex) with a talker alias.
+        dm = C.voice_call_bursts(cc=1, dst=9, src=2401234, group=True, bs=False, talker_alias="PD0ABC Jan")
+        rows = run(discriminator(C.direct_symbols(dm), lead=2000))
+        hit = [r for r in rows if r.get("from") == 2401234]
+        if not hit:
+            raise RuntimeError(f"direct-mode call not decoded: {[(r.get('to'), r.get('from')) for r in rows]}")
+        if hit[-1].get("alias") != "PD0ABC Jan":
+            raise RuntimeError(f"talker alias wrong: {hit[-1].get('alias')!r}")
+        return f"repeater call, direct-mode call + talker alias {hit[-1].get('alias')!r} decoded"
 
     def _burst(self, cid: str, b: Burst) -> None:
         ch = self._chans[cid]
@@ -574,20 +593,24 @@ class DmrPlugin(Plugin):
                 call = self._new_call(ch, key, b.slot, t)
             call.voice += 1
             call.last = t
+            call.direct = call.direct or b.direct
             if b.emb is not None:
                 call.emb_ok += 1
                 call.encrypted = call.encrypted or bool(b.emb[1])
                 if call.cc is None:
                     call.cc = b.emb[0]
             if b.lc is not None:
-                self._apply_lc(ch, key, call, b.lc, t)
-        elif b.data_type == C.DT_VOICE_LC_HEADER and b.lc is not None:
+                if "ta" in b.lc:
+                    self._talker_alias(ch, call, b.lc)
+                elif "gps" not in b.lc:
+                    self._apply_lc(ch, key, call, b.lc, t)
+        elif b.data_type == C.DT_VOICE_LC_HEADER and b.lc is not None and "group" in b.lc:
             if call is None:
                 call = self._new_call(ch, key, b.slot, t)
             call = self._apply_lc(ch, key, call, b.lc, t)
-            call.cc, call.last = b.cc, t
+            call.cc, call.last, call.direct = b.cc, t, call.direct or b.direct
         elif b.data_type == C.DT_TERMINATOR and call is not None:
-            if b.lc is not None:
+            if b.lc is not None and "group" in b.lc:
                 call = self._apply_lc(ch, key, call, b.lc, t)
             call.last = t
             self._end(ch, call)
@@ -609,6 +632,13 @@ class DmrPlugin(Plugin):
         call.emergency = call.emergency or bool(lc["options"] & 0x80)
         call.has_lc = call.dirty = True
         return call
+
+    def _talker_alias(self, ch: _Chan, call: _Call, lc: dict) -> None:
+        """Collect a talker-alias fragment and, once decodable, set the call's alias text."""
+        call.ta_frags[lc["ta"]] = lc["raw"]
+        info = C.assemble_talker_alias(call.ta_frags)
+        if info and info["text"] and info["text"] != call.alias:
+            call.alias, call.alias_fmt, call.dirty = info["text"], info["format"], True
 
     def _end(self, ch: _Chan, call: _Call) -> None:
         if not call.ended:
@@ -632,11 +662,16 @@ class DmrPlugin(Plugin):
         alert = self._alert_match(call)
         self.host.publish({
             "_key": f"{self._keys}:{ch.cid}:{call.n}", "time": datetime.fromtimestamp(call.start).strftime("%H:%M:%S"),
-            "channel": ch.name, "frequency": round(ch.freq / 1e6, 5), "slot": str(call.slot or ""),
+            "channel": ch.name, "frequency": round(ch.freq / 1e6, 5),
+            "slot": "—" if call.direct else str(call.slot or ""),
             "cc": "" if call.cc is None else call.cc, "type": call.kind(),
             "to": "" if call.dst is None else call.dst, "from": "" if call.src is None else call.src,
-            "duration": round(max(0.0, call.last - call.start), 1),
+            "alias": call.alias or "", "duration": round(max(0.0, call.last - call.start), 1),
             "status": "ended" if call.ended else "on air", "alert": alert})
+        if call.alias and not call.alias_shown:
+            call.alias_shown = True
+            self.host.message(f"DMR talker alias on {ch.name}: {call.alias}"
+                              + (f" (ID {call.src})" if call.src is not None else ""))
         if alert and not call.alerted:
             call.alerted = True
             where = f"{ch.name}" + (f", slot {call.slot}" if call.slot else "")

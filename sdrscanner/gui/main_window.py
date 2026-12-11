@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import html
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QEvent, QPoint, Qt, QTimer, QUrl
+from PySide6.QtCore import QByteArray, QEvent, QPoint, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout, QHeaderView,
@@ -28,7 +29,7 @@ from ..config import (
 from ..engine import LISTEN_ID, Engine
 from ..planner import plan_center, plan_scan
 from ..plugins.api import WORD_WRAP
-from ..plugins.manager import PluginManager, PluginStore, user_plugin_dir
+from ..plugins.manager import PluginManager, PluginStore, plugin_search_dirs, user_plugin_dir
 from . import theme
 from .bulk import BulkEditDialog
 from .channels import ChannelDialog, ChannelList, ChannelStrip, fine_tune_box
@@ -87,6 +88,8 @@ def tooltip_text(text: str) -> str:
 
 
 class MainWindow(QMainWindow):
+    _updateResult = Signal(object)       # update-check result, marshalled to the GUI thread
+
     def __init__(self, config: AppConfig, profile_path: Path | None = None,
                  view: ViewSettings | None = None, persist_view: bool = True,
                  plugins: PluginManager | None = None):
@@ -140,6 +143,10 @@ class MainWindow(QMainWindow):
         self.timeline_timer = QTimer(self)
         self.timeline_timer.timeout.connect(self._slow_tick)
         self.timeline_timer.start(500)
+
+        self._updateResult.connect(self._on_update_result)
+        if self._persist_view and self.view.check_updates:
+            QTimer.singleShot(2500, lambda: self._run_update_check(manual=False))
 
     # ================================================================ building
     def _action(self, text, slot=None, shortcut=None, checkable=False, tip=None) -> QAction:
@@ -381,6 +388,7 @@ class MainWindow(QMainWindow):
 
         m = mb.addMenu("&Help")
         m.addAction(A("Keyboard shortcuts", self.show_shortcuts))
+        m.addAction(A("Check for updates…", self.check_updates_now))
         m.addAction(A("About", self.show_about))
 
     def _build_ui(self) -> None:
@@ -758,6 +766,66 @@ class MainWindow(QMainWindow):
         if details:
             box.setDetailedText(details)
         box.exec()
+
+    # ---------------------------------------------------------------- updates
+    def check_updates_now(self) -> None:
+        """Help -> Check for updates: always report the result, even when up to date."""
+        self._run_update_check(manual=True)
+
+    def _run_update_check(self, manual: bool) -> None:
+        """Query GitHub for a newer release on a background thread (never blocks the GUI)."""
+        from .. import update as _update
+
+        def worker() -> None:
+            res: dict = {"manual": manual, "fetched": False, "info": None}
+            try:
+                info = _update.fetch_latest()
+                res["fetched"] = info is not None
+                if info is not None and _update.is_newer(info.version, __version__):
+                    if manual or not (self.view.update_skip and
+                                      _update.parse_version(self.view.update_skip) >=
+                                      _update.parse_version(info.version)):
+                        res["info"] = info
+            except Exception:
+                pass
+            try:
+                self._updateResult.emit(res)
+            except RuntimeError:
+                pass                     # the window is gone
+        threading.Thread(target=worker, name="update-check", daemon=True).start()
+
+    def _on_update_result(self, res: dict) -> None:
+        info = res.get("info")
+        if info is not None:
+            self._show_update(info)
+        elif res.get("manual"):
+            if res.get("fetched"):
+                self._notify("Check for updates", f"You are running the latest version ({__version__}).")
+            else:
+                self._notify("Check for updates",
+                             "Could not reach GitHub to check for updates.\n\n"
+                             "Check your internet connection and try again.", QMessageBox.Warning)
+
+    def _show_update(self, info) -> None:
+        notes = info.notes.strip()
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle("Update available")
+        box.setTextFormat(Qt.PlainText)
+        box.setText(f"SDR Scanner {info.version} is available.\nYou are running {__version__}.")
+        if notes:
+            box.setDetailedText(notes)
+        download = box.addButton("Open download page", QMessageBox.AcceptRole)
+        skip = box.addButton("Skip this version", QMessageBox.DestructiveRole)
+        box.addButton("Later", QMessageBox.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is download:
+            QDesktopServices.openUrl(QUrl(info.url))
+        elif clicked is skip:
+            self.view.update_skip = info.version
+            if self._persist_view:
+                self.view.save()
 
     def add_channel(self, freq: float | None = None, like: ChannelConfig | None = None) -> bool:
         """Add a channel (dialog). `like` pre-fills mode, bandwidth and fine tune."""
@@ -1562,8 +1630,8 @@ class MainWindow(QMainWindow):
     def _make_plugins(self, persist: bool) -> PluginManager:
         recordings = lambda: Path(self.config.effective_recordings_dir())      # noqa: E731
         if persist:
-            pm = PluginManager(PluginStore(), user_dir=user_plugin_dir(), recordings_dir=recordings,
-                               entry_points=True)
+            pm = PluginManager(PluginStore(), user_dir=user_plugin_dir(), user_dirs=plugin_search_dirs(),
+                               recordings_dir=recordings, entry_points=True)
         else:
             pm = PluginManager(PluginStore(persist=False), recordings_dir=recordings)
         pm.discover()

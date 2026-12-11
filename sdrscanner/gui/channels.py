@@ -7,6 +7,7 @@ drop reordering; the main window acts on the selection (bulk edit, move, delete)
 from __future__ import annotations
 
 import html
+import re
 from datetime import datetime
 from typing import Optional
 
@@ -473,6 +474,11 @@ class ChannelDialog(QDialog):
         self.mode.setCurrentIndex(max(0, self.mode.findData(cfg.mode)))
         self.fine = fine_tune_box(cfg.fine_tune_hz)
         self.bw = QComboBox()
+        self.bw.setEditable(True)
+        self.bw.setInsertPolicy(QComboBox.NoInsert)
+        self.bw.lineEdit().setPlaceholderText("e.g. 15 kHz")
+        self.bw.setToolTip(f"Pick a preset or type any filter width in kHz "
+                           f"({MIN_BANDWIDTH / 1e3:g}–{MAX_BANDWIDTH / 1e3:g}).")
         self._fill_bandwidths(cfg.mode, cfg.bandwidth)
         self.enabled = QCheckBox("Enabled")
         self.enabled.setChecked(cfg.enabled)
@@ -590,8 +596,21 @@ class ChannelDialog(QDialog):
         if MIN_BANDWIDTH <= current <= MAX_BANDWIDTH and current not in choices:
             self.bw.addItem(f"{current / 1e3:g} kHz (custom)", float(current))
         i = self.bw.findData(float(current))
-        self.bw.setCurrentIndex(i if i >= 0 else self.bw.findData(DEFAULT_BANDWIDTH[mode]))
+        if i >= 0:
+            self.bw.setCurrentIndex(i)
+        else:                                       # custom width typed before, or loaded from a file
+            self.bw.setEditText(f"{current / 1e3:g} kHz")
         self.bw.blockSignals(False)
+
+    def _current_bandwidth(self) -> float:
+        """The chosen filter width in Hz: a preset's value, or any number the user typed (as kHz)."""
+        data = self.bw.currentData()
+        if data is not None and self.bw.currentText() == self.bw.itemText(self.bw.currentIndex()):
+            return float(data)                      # an unedited preset is selected
+        m = re.search(r"[-+]?\d*\.?\d+", self.bw.currentText())
+        if m:
+            return min(MAX_BANDWIDTH, max(MIN_BANDWIDTH, float(m.group()) * 1e3))
+        return float(data) if data is not None else DEFAULT_BANDWIDTH[self.mode.currentData()]
 
     def _on_mode(self) -> None:
         mode = self.mode.currentData()
@@ -627,7 +646,7 @@ class ChannelDialog(QDialog):
         c.name = clean_text(self.name.text()) or "Channel"
         c.frequency = float(round(self.freq.value() * 1e6))
         c.mode = self.mode.currentData()
-        c.bandwidth = float(self.bw.currentData())
+        c.bandwidth = self._current_bandwidth()
         c.fine_tune_hz = float(self.fine.value())
         c.enabled = self.enabled.isChecked()
         c.squelch_db = self.squelch.value()

@@ -41,6 +41,8 @@ class ViewSettings:
     level_min: float = -100.0
     level_max: float = -40.0
     peak_hold: bool = False
+    check_updates: bool = True          # check GitHub for a newer release at start-up
+    update_skip: str = ""               # a release version the user chose to skip
     geometry: str = ""                  # base64 QMainWindow.saveGeometry()
     splitter: str = ""                  # base64 QSplitter.saveState()
     tab: int = 0
@@ -70,8 +72,11 @@ class ViewSettings:
         if self.level_max <= self.level_min + 5:
             self.level_max = self.level_min + 5
         for f in ("always_on_top", "show_spectrum", "show_waterfall", "show_panel", "show_toolbar",
-                  "show_statusbar", "compact_strips", "streamlined", "auto_levels", "peak_hold"):
+                  "show_statusbar", "compact_strips", "streamlined", "auto_levels", "peak_hold",
+                  "check_updates"):
             setattr(self, f, bool(getattr(self, f)))
+        self.update_skip = self.update_skip if isinstance(self.update_skip, str) and \
+            len(self.update_skip) < 64 else ""
         if not (self.show_spectrum or self.show_waterfall or self.show_panel):
             self.show_panel = True
         self.geometry = self.geometry if isinstance(self.geometry, str) and len(self.geometry) < 4096 else ""

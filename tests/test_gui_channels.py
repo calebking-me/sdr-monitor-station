@@ -272,6 +272,32 @@ def test_channel_dialog_dcs_and_lists(window):
     assert "DCS 023" in ch.tone_text()
 
 
+def test_channel_bandwidth_accepts_a_typed_value(window):
+    from sdrscanner.gui.channels import ChannelDialog
+    ch = ChannelConfig(name="X", frequency=446e6, bandwidth=12_500.0)
+    dlg = ChannelDialog(ch, window(), "Edit")
+    # A preset chosen from the list is taken as-is.
+    dlg.bw.setCurrentIndex(dlg.bw.findData(25_000.0))
+    assert dlg._current_bandwidth() == 25_000.0
+    # A value typed into the editable combo is read as kHz and clamped to the allowed range.
+    dlg.bw.setEditText("15 kHz")
+    assert dlg._current_bandwidth() == 15_000.0
+    dlg.bw.setEditText("8")
+    assert dlg._current_bandwidth() == 8_000.0
+    dlg.bw.setEditText("500")                       # above the maximum -> clamped
+    assert dlg._current_bandwidth() == 30_000.0
+    dlg.bw.setEditText("20")
+    dlg.apply()
+    assert ch.bandwidth == 20_000.0
+
+
+def test_channel_dialog_keeps_a_custom_loaded_bandwidth(window):
+    from sdrscanner.gui.channels import ChannelDialog
+    ch = ChannelConfig(name="X", frequency=446e6, bandwidth=16_000.0)   # not a preset
+    dlg = ChannelDialog(ch, window(), "Edit")
+    assert dlg._current_bandwidth() == 16_000.0
+
+
 def test_delete_and_duplicate_selection_keep_lists_consistent(window, monkeypatch):
     cfg = five()
     ids = [c.id for c in cfg.channels]

@@ -141,6 +141,31 @@ def test_calls_are_listed_updated_and_alerted():
     assert len(host.records) > len(rows)                      # updated while on the air
 
 
+def test_direct_mode_call_with_talker_alias():
+    host = FakeHost(DmrPlugin)
+    p = DmrPlugin(host)
+    dm = C.voice_call_bursts(cc=1, dst=9, src=2401234, group=True, bs=False, talker_alias="PD0ABC Jan")
+    feed(p, discriminator(C.direct_symbols(dm), lead=4000, noise=0.15), name="DMO")
+    p.stop()
+    hit = [r for r in host.final() if r.get("from") == 2401234]
+    assert hit, host.final()
+    assert hit[-1]["alias"] == "PD0ABC Jan"
+    assert hit[-1]["type"].startswith("Direct") and hit[-1]["slot"] == "—"
+    assert any("talker alias" in m.lower() for m in host.messages)
+
+
+def test_encrypted_voice_is_flagged_not_decrypted():
+    host = FakeHost(DmrPlugin)
+    p = DmrPlugin(host)
+    enc = C.voice_call_bursts(cc=1, dst=1234, src=5678, group=False, superframes=2, options=0x40)
+    feed(p, discriminator(C.repeater_symbols(enc, [], cc=1), lead=3000), name="Rpt")
+    p.stop()
+    rows = host.final()
+    assert rows and any("encrypted" in r["type"] for r in rows)
+    # The plugin never exposes decrypted content: there is no decoder for the scrambled voice.
+    assert all("key" not in r for r in rows)
+
+
 def test_the_start_is_kept_when_the_squelch_opens_late():
     host = FakeHost(DmrPlugin)
     feed(DmrPlugin(host), discriminator(repeater(), lead=2000), squelch=lambda i: i >= 2640)

@@ -71,8 +71,31 @@ def test_builtin_plugins_are_valid_and_on_by_default(manager):
     for cls in BUILTIN_PLUGINS:
         assert valid_plugin_class(cls) is None, cls
     pm = manager()
-    assert {lp.id for lp in pm.plugins()} == {"pocsag", "cw", "dmr"}
+    assert {lp.id for lp in pm.plugins()} == {"pocsag", "cw", "dmr", "atis", "snr"}
     assert all(lp.enabled and lp.builtin for lp in pm.plugins())
+
+
+def test_plugins_load_from_several_folders(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    (a / "one.py").write_text(USER_PLUGIN, encoding="utf-8")
+    (b / "two.py").write_text(USER_PLUGIN.replace("level_meter", "level2").replace("LevelMeter", "Level2"),
+                              encoding="utf-8")
+    pm = PluginManager(PluginStore(persist=False), user_dirs=[a, b], builtins=[],
+                       recordings_dir=lambda: tmp_path / "rec")
+    pm.discover()
+    assert {lp.id for lp in pm.plugins()} == {"level_meter", "level2"}
+    assert pm.user_dir == a                       # the first folder is the writable one
+    pm.shutdown()
+
+
+def test_plugin_search_dirs_includes_the_env_path(tmp_path, monkeypatch):
+    from sdrscanner.plugins.manager import plugin_search_dirs
+    monkeypatch.setenv("SDRSCANNER_PLUGIN_PATH", f"{tmp_path / 'x'}{__import__('os').pathsep}{tmp_path / 'y'}")
+    dirs = plugin_search_dirs()
+    assert (tmp_path / "x") in dirs and (tmp_path / "y") in dirs
+    assert len(dirs) == len(set(dirs))            # de-duplicated
 
 
 def test_user_plugin_is_loaded_fed_and_configured(manager, tmp_path):
@@ -305,7 +328,7 @@ def test_the_readme_example_plugin_works(manager):
 # ---------------------------------------------------------------------------- packaging plugins separately
 
 BUILTIN_DIR = __import__("pathlib").Path(__file__).resolve().parents[1] / "sdrscanner" / "plugins" / "builtin"
-PACKAGES = ["pocsag", "cw", "dmr"]
+PACKAGES = ["pocsag", "cw", "dmr", "atis", "snr"]
 
 
 def test_builtin_plugins_use_only_the_public_plugin_api():

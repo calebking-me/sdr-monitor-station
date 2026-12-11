@@ -1,12 +1,16 @@
 """Finds, runs and isolates plugins.
 
 Built-in plugins live in sdrscanner.plugins.builtin. User plugins are .py files,
-or folders (Python packages) for plugins made of several modules, in the user
-plugin folder (user_config_dir()/plugins); plugins installed as Python packages
-are found through the "sdrscanner.plugins" entry point group. Each enabled
-plugin gets its own worker thread with a bounded queue, so a slow or broken
-plugin can't hold up reception: blocks are dropped when it falls behind, and
-its exceptions are reported (and, if it keeps failing, it is turned off).
+or folders (Python packages) for plugins made of several modules, found in any
+of the plugin folders (see plugin_search_dirs): the per-user folder
+(user_config_dir()/plugins), a "plugins" folder next to the program, and any
+folders listed in the SDRSCANNER_PLUGIN_PATH environment variable. Because a
+plugin folder is just a Python package, a third-party plugin can be its own git
+repository cloned (or symlinked) into a plugin folder. Plugins installed as
+Python packages are found through the "sdrscanner.plugins" entry point group.
+Each enabled plugin gets its own worker thread with a bounded queue, so a slow
+or broken plugin can't hold up reception: blocks are dropped when it falls
+behind, and its exceptions are reported (and, if it keeps failing, turned off).
 
 Plugin settings and on/off state are kept per user (plugins.json next to the
 view settings), never in shared profiles: a profile can attach decoders to
@@ -48,7 +52,51 @@ MAX_USER_PLUGINS = 100
 
 
 def user_plugin_dir() -> Path:
+    """The per-user plugin folder (the writable one 'Open plugin folder' opens)."""
     return user_config_dir() / "plugins"
+
+
+def app_plugin_dir() -> Optional[Path]:
+    """A "plugins" folder next to the program, if it exists.
+
+    For a source checkout this is the repository's own plugins/ folder; for a
+    frozen build it sits next to the executable. It lets a user keep plugins
+    (each its own repo) beside the app instead of in the hidden config folder.
+    """
+    if getattr(sys, "frozen", False):
+        base = Path(sys.executable).resolve().parent
+    else:
+        base = Path(sys.argv[0]).resolve().parent if sys.argv and sys.argv[0] else Path.cwd()
+    d = base / "plugins"
+    return d if d.is_dir() else None
+
+
+def plugin_search_dirs() -> list[Path]:
+    """Every folder plugins are loaded from, most specific last, de-duplicated.
+
+    The per-user folder, a "plugins" folder next to the program, and each folder
+    in SDRSCANNER_PLUGIN_PATH (os.pathsep-separated). The per-user folder is
+    always included so 'Open plugin folder' has somewhere to put files.
+    """
+    dirs: list[Path] = [user_plugin_dir()]
+    app = app_plugin_dir()
+    if app is not None:
+        dirs.append(app)
+    for part in os.environ.get("SDRSCANNER_PLUGIN_PATH", "").split(os.pathsep):
+        part = part.strip()
+        if part:
+            dirs.append(Path(part).expanduser())
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for d in dirs:
+        try:
+            key = d.resolve()
+        except OSError:
+            key = d
+        if key not in seen:
+            seen.add(key)
+            out.append(d)
+    return out
 
 
 class PluginStore:
@@ -174,9 +222,14 @@ class _Host(PluginHost):
 class PluginManager:
     def __init__(self, store: Optional[PluginStore] = None, user_dir: Optional[Path] = None,
                  recordings_dir: Callable[[], Path] = lambda: Path.home() / "SDRScanner" / "recordings",
-                 builtins: Optional[list[type]] = None, entry_points: bool = False):
+                 builtins: Optional[list[type]] = None, entry_points: bool = False,
+                 user_dirs: Optional[list[Path]] = None):
         self.store = store or PluginStore(persist=False)
-        self.user_dir = user_dir
+        # user_dir: the primary (writable) folder, opened by "Open plugin folder". user_dirs: every
+        # folder searched for plugins. Either may be given; user_dir defaults to the first search dir.
+        self.user_dirs = [Path(d) for d in (user_dirs if user_dirs is not None
+                                            else [user_dir] if user_dir is not None else [])]
+        self.user_dir = user_dir or (self.user_dirs[0] if self.user_dirs else None)
         self.entry_points = entry_points            # also load installed plugin packages
         self.recordings_dir = recordings_dir
         self._builtins = builtins
@@ -202,17 +255,26 @@ class PluginManager:
         else:
             builtins = self._builtins
         classes += [(c, "built-in") for c in builtins]
-        if self.user_dir is not None and self.user_dir.is_dir():
+        found: list[Path] = []
+        seen_dirs: set[Path] = set()
+        for folder in self.user_dirs:
             try:
-                entries = sorted(self.user_dir.iterdir())
+                key = folder.resolve()
+            except OSError:
+                key = folder
+            if key in seen_dirs or not folder.is_dir():
+                continue
+            seen_dirs.add(key)
+            try:
+                entries = sorted(folder.iterdir())
             except OSError as e:
-                entries = []
-                self.problems.append(LoadProblem(str(self.user_dir), f"cannot read the plugin folder: {e}"))
-            found = [e for e in entries
-                     if (e.suffix == ".py" and e.is_file())
-                     or (e.is_dir() and not e.name.startswith((".", "_")) and (e / "__init__.py").is_file())]
-            for path in found[:MAX_USER_PLUGINS]:
-                classes += self._load_source(path)
+                self.problems.append(LoadProblem(str(folder), f"cannot read the plugin folder: {e}"))
+                continue
+            found += [e for e in entries
+                      if (e.suffix == ".py" and e.is_file())
+                      or (e.is_dir() and not e.name.startswith((".", "_")) and (e / "__init__.py").is_file())]
+        for path in found[:MAX_USER_PLUGINS]:
+            classes += self._load_source(path)
         if self.entry_points:
             classes += self._load_entry_points()
         for cls, source in classes:
