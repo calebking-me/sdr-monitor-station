@@ -57,3 +57,10 @@ def test_split_presets_cover_the_biggest_group():
     murs = PRESETS_BY_KEY["murs"].make_channels()
     plan = plan_center(murs, 2.4e6)
     assert 0 < len(plan.in_band) < 5
+
+
+def test_acars_preset_attaches_the_decoder():
+    chans = PRESETS_BY_KEY["acars"].make_channels()
+    assert {c.frequency for c in chans} >= {131_550_000, 131_725_000}
+    assert all(c.mode == MODE_AM and c.bandwidth == 10_000 and c.decoders == ["acars"] for c in chans)
+    assert all(c.decoders == [] for c in PRESETS_BY_KEY["air"].make_channels())

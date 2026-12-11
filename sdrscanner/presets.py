@@ -19,12 +19,14 @@ class Preset:
     region: str
     description: str
     channels: tuple[tuple[str, float, str, float], ...]   # (name, MHz, mode, bandwidth Hz)
+    decoders: tuple[str, ...] = ()                         # decoder plugins attached to each channel
 
     def make_channels(self, squelch_db: float = -50.0) -> list[ChannelConfig]:
         return [ChannelConfig(name=n, frequency=round(mhz * 1e6), mode=mode, bandwidth=bw,
                               squelch_db=squelch_db, ctcss_hz=None,
                               deemphasis_us=750.0 if mode == MODE_FM else 0.0,
-                              hang_time=SSB_HANG_TIME if mode in SSB_MODES else 0.5)
+                              hang_time=SSB_HANG_TIME if mode in SSB_MODES else 0.5,
+                              decoders=list(self.decoders))
                 for n, mhz, mode, bw in self.channels]
 
 
@@ -100,6 +102,17 @@ PRESETS: tuple[Preset, ...] = (
             ("UNICOM 123.000", 123.000, MODE_AM, 8_000.0),
             ("UNICOM 123.050", 123.050, MODE_AM, 8_000.0),
             ("UNICOM 123.075", 123.075, MODE_AM, 8_000.0))),
+    Preset("acars", "ACARS aircraft data link", "US/Europe",
+           "Common ACARS frequencies (AM, 10 kHz filter for aircraft frequency offsets), with the ACARS "
+           "decoder attached. 131.550 is the main worldwide channel and 131.725 the main European one. "
+           "They span more than one tuning, so turn on Scan (F6) to cover them all.",
+           (("ACARS 131.550", 131.550, MODE_AM, 10_000.0),
+            ("ACARS 131.725 (Europe)", 131.725, MODE_AM, 10_000.0),
+            ("ACARS 131.125", 131.125, MODE_AM, 10_000.0),
+            ("ACARS 130.450", 130.450, MODE_AM, 10_000.0),
+            ("ACARS 130.025", 130.025, MODE_AM, 10_000.0),
+            ("ACARS 129.125", 129.125, MODE_AM, 10_000.0)),
+           decoders=("acars",)),
     Preset("ssbcall", "SSB calling frequencies (6 m - 70 cm)", "US",
            "Amateur SSB calling frequencies, upper sideband. They are hundreds of MHz apart, so turn "
            "on Scan (F6) to monitor them together.",
