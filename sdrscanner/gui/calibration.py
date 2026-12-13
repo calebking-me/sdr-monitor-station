@@ -38,10 +38,10 @@ class CalibrationDialog(QDialog):
         self.apply_btn = QPushButton("Apply correction")
         self.apply_btn.setEnabled(False)
         self.apply_btn.clicked.connect(self.apply_correction)
-        self.result = QLabel("Tune so the reference is inside the received band (for example add or "
+        self.result_label = QLabel("Tune so the reference is inside the received band (for example add or "
                              "listen to a channel near it), then press Measure. A station with a steady "
                              "carrier is needed: a weather broadcast, a beacon or an AM station.")
-        self.result.setWordWrap(True)
+        self.result_label.setWordWrap(True)
         self.current = QLabel(f"Current correction: {config.radio.ppm} ppm")
         form = QFormLayout()
         form.addRow("Reference", self.preset)
@@ -56,7 +56,7 @@ class CalibrationDialog(QDialog):
         lay.addLayout(form)
         lay.addLayout(row)
         lay.addWidget(self.current)
-        lay.addWidget(self.result)
+        lay.addWidget(self.result_label)
         lay.addWidget(close)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll)
@@ -69,11 +69,11 @@ class CalibrationDialog(QDialog):
 
     def measure(self) -> None:
         if not self.engine.running:
-            self.result.setText("Start receiving first (F5).")
+            self.result_label.setText("Start receiving first (F5).")
             return
         self.apply_btn.setEnabled(False)
         self.measure_btn.setEnabled(False)
-        self.result.setText("Measuring…")
+        self.result_label.setText("Measuring…")
         self.engine.measure_reference(self.freq.value() * 1e6, 2.0)
         self._timer.start(100)
 
@@ -83,15 +83,15 @@ class CalibrationDialog(QDialog):
             if not self.engine.running:
                 self._timer.stop()
                 self.measure_btn.setEnabled(True)
-                self.result.setText("Receiving stopped before the measurement finished.")
+                self.result_label.setText("Receiving stopped before the measurement finished.")
             return
         self._timer.stop()
         self.measure_btn.setEnabled(True)
         if "error" in r:
-            self.result.setText(r["error"])
+            self.result_label.setText(r["error"])
             return
         self._suggested = r["suggested_ppm"]
-        self.result.setText(
+        self.result_label.setText(
             f"The carrier appeared {r['offset_hz']:+.1f} Hz from {r['freq'] / 1e6:.4f} MHz "
             f"({r['ppm']:+.2f} ppm; {r['snr_db']:.0f} dB above the noise). "
             + ("Already within 0.5 ppm: no change needed." if abs(r["ppm"]) < 0.5 else
@@ -105,7 +105,7 @@ class CalibrationDialog(QDialog):
         self.engine.radio_changed()
         self.current.setText(f"Current correction: {self.config.radio.ppm} ppm")
         self.apply_btn.setEnabled(False)
-        self.result.setText("Applied. Measure again to check: the error should now be close to 0 ppm.")
+        self.result_label.setText("Applied. Measure again to check: the error should now be close to 0 ppm.")
 
     def closeEvent(self, ev) -> None:
         self._timer.stop()

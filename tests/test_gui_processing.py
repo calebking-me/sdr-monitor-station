@@ -69,13 +69,13 @@ def test_calibration_dialog_applies_the_suggestion(app):
     assert abs(d.freq.value() - 162.55) < 1e-6
     d.measure()
     d._poll()
-    assert d.apply_btn.isEnabled() and "30 ppm" in d.result.text()
+    assert d.apply_btn.isEnabled() and "30 ppm" in d.result_label.text()
     d.apply_correction()
     assert cfg.radio.ppm == 30 and eng.changed == 1
     eng._result = {"error": "No steady carrier found"}
     d.measure()
     d._poll()
-    assert "No steady carrier" in d.result.text() and not d.apply_btn.isEnabled()
+    assert "No steady carrier" in d.result_label.text() and not d.apply_btn.isEnabled()
 
 
 def test_spur_dialog_learns_and_saves(app):

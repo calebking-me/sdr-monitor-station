@@ -67,7 +67,9 @@ if (-not $SkipSelfTest) {
     Write-Host "Launch test"
     $appdata = Join-Path $root "dist\launch-test-appdata"
     if (Test-Path $appdata) { Remove-Item $appdata -Recurse -Force }
-    New-Item -ItemType Directory -Path $appdata | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $appdata "SDRScanner") | Out-Null
+    # Start on the Statistics tab (a saved setting): every panel must survive being drawn at start-up.
+    Set-Content -Path (Join-Path $appdata "SDRScanner\view.json") -Value '{"tab": 6}' -Encoding ascii
     $oldAppData = $env:APPDATA
     $env:APPDATA = $appdata
     $p = Start-Process -FilePath $exe -PassThru

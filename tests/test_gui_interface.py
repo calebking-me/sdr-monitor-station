@@ -140,3 +140,33 @@ def test_hub_dialog_builds(app):
     pm = PluginManager(PluginStore(persist=False))
     d = HubDialog(pm)
     assert d.url.text() == ""
+
+
+def test_every_tab_paints(window, app, tmp_path, capfd):
+    """Each panel tab is drawn with real data, as at start-up when it was the last tab open.
+
+    (A widget attribute called `metric` once hid QWidget.metric(), which Qt calls while painting:
+    an error on Linux and a crash on Windows, only when the Statistics tab was showing.)"""
+    import time
+    w = window(AppConfig(channels=[ChannelConfig(name="Fire", frequency=154.1e6)]))
+    w.services.open_log(tmp_path)
+    w.engine.bus.publish("activity", {"channel_id": "c", "name": "Fire", "start": time.time() - 5,
+                                      "end": time.time(), "duration": 5.0, "peak_db": -30})
+    w.services.datalog.flush()
+    w.resize(1100, 800)
+    w.show()
+    errors = []
+    import sys
+    old = sys.unraisablehook
+    sys.unraisablehook = lambda u: errors.append(u)
+    try:
+        for i in range(w.tabs.count()):
+            w.tabs.setCurrentIndex(i)
+            for _ in range(3):
+                app.processEvents()
+            assert not w.grab().isNull()
+            assert not w.tabs.currentWidget().grab().isNull()
+    finally:
+        sys.unraisablehook = old
+    assert not errors, errors
+    assert "Error calling Python override" not in capfd.readouterr().err
