@@ -11,6 +11,11 @@ from typing import Callable, Iterable, Optional, Sequence
 
 import numpy as np
 
+# Offline lookups (aircraft address / ship MMSI / call sign -> country), part of the plugin API.
+from ..lookups import callsign_country, icao_country, mmsi_info
+
+__all__ = ["callsign_country", "icao_country", "mmsi_info"]     # and everything defined below
+
 # --------------------------------------------------------------------------- bits and CRCs
 
 

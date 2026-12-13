@@ -2,7 +2,7 @@
 
 VHF DSC (channel 70, 156.525 MHz) is 1200 baud FSK 1300/2100 Hz on FM; HF DSC
 (2187.5, 4207.5, 6312, 8414.5, 12577, 16804.5 kHz) is 100 baud FSK 1615/1785 Hz
-on USB. Both use the ITU-R M.493 character code shared with ATIS. Distress calls
+on USB. Both use the ITU-R M.493 character code (as ATIS does). Distress calls
 raise an alert and their position goes on the map. Uses only the public plugin API.
 """
 

@@ -332,7 +332,7 @@ PACKAGES = sorted(p.name for p in BUILTIN_DIR.iterdir() if (p / "__init__.py").i
 
 
 def test_builtin_plugins_use_only_the_public_plugin_api():
-    """Each built-in plugin is a package that imports nothing of the program but sdrscanner.plugins(.api),
+    """Each built-in plugin is a package that imports nothing of the program but sdrscanner.plugins(.api / .toolkit),
     so it can be moved out and distributed on its own."""
     import ast
     import sys as _sys
@@ -351,7 +351,8 @@ def test_builtin_plugins_use_only_the_public_plugin_api():
                 for full in names:
                     top = full.split(".")[0]
                     if top == "sdrscanner":
-                        assert full in ("sdrscanner.plugins", "sdrscanner.plugins.api"), f"{path.name}: {full}"
+                        assert full in ("sdrscanner.plugins", "sdrscanner.plugins.api", "sdrscanner.plugins.toolkit"), \
+                            f"{path.name}: {full}"
                     else:
                         assert top in _sys.stdlib_module_names or top in allowed_third_party, f"{path.name}: {full}"
 

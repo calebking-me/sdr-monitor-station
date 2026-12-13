@@ -137,7 +137,7 @@ class AdsbPlugin(Plugin):
         for k_src, k_dst in (("speed_kt", "speed"), ("track", "track"), ("vrate_fpm", "vrate")):
             if k_src in msg:
                 setattr(ac, k_dst, msg[k_src])
-        from sdrscanner.lookups import icao_country
+        from sdrscanner.plugins.toolkit import icao_country
         self.host.publish({"_key": icao, "icao": icao, "callsign": ac.callsign, "country": icao_country(icao) or "",
                            "alt": "" if ac.alt is None else ac.alt, "speed": "" if ac.speed is None else ac.speed,
                            "track": "" if ac.track is None else ac.track,

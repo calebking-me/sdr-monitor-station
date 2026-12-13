@@ -1,6 +1,6 @@
 """DSC calls (ITU-R M.493): phasing, time diversity, the common call formats; and an encoder.
 
-The 10-bit character code is shared with ATIS (sdrscanner.plugins.builtin.atis.code).
+The 10-bit character code is the same as ATIS uses (m493.py).
 """
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ from typing import Optional
 
 import numpy as np
 
-from ..atis.code import decode_bits, ecc, symbol_bits
+from .m493 import decode_bits, ecc, symbol_bits
 
 DX_PHASING = 125
 RX_PHASING = tuple(range(111, 103, -1))           # 111 ... 104
