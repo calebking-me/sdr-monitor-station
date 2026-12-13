@@ -25,6 +25,7 @@ import os
 import queue
 import sys
 import threading
+import time
 import traceback
 from collections import deque
 from dataclasses import dataclass
@@ -37,7 +38,7 @@ import numpy as np
 from ..config import user_config_dir
 from ..dsp import nominal_deviation
 from .api import (
-    AUDIO_RATE, ID_RE, INPUT_DISCRIMINATOR, ChannelBlock, Plugin, PluginHost, valid_plugin_class,
+    AUDIO_RATE, ID_RE, INPUT_DISCRIMINATOR, INPUT_IQ, ChannelBlock, Plugin, PluginHost, valid_plugin_class,
 )
 
 QUEUE_BLOCKS = 64              # ~3.5 s per plugin before blocks are dropped
@@ -49,6 +50,8 @@ PRIME_S = 0.12                 # plugin audio buffered before it starts playing 
 USER_PLUGIN_PREFIX = "sdrscanner_user_plugin_"
 ENTRY_POINT_GROUP = "sdrscanner.plugins"   # installed packages: [project.entry-points."sdrscanner.plugins"]
 MAX_USER_PLUGINS = 100
+MAX_POSITIONS = 5000           # positions kept for the map (oldest dropped)
+MAX_FOLLOWS = 16               # temporary "follow" channels plugins may hold at once
 
 
 def user_plugin_dir() -> Path:
@@ -202,10 +205,26 @@ class _Host(PluginHost):
 
     def publish(self, record: dict) -> None:
         if isinstance(record, dict):
-            self._m._records.setdefault(self._lp.id, deque(maxlen=MAX_RECORDS)).append(dict(record))
+            rec = dict(record)
+            self._m._records.setdefault(self._lp.id, deque(maxlen=MAX_RECORDS)).append(rec)
+            self._m._bus_publish("decode", {"plugin": self._lp.id, "plugin_name": self._lp.name,
+                                            "record": _plain(rec)})
 
     def alert(self, text: str) -> None:
-        self._m._alerts.append((self._lp.name, str(text)[:500]))
+        text = str(text)[:500]
+        self._m._alerts.append((self._lp.name, text))
+        self._m._bus_publish("alert", {"source": self._lp.name, "text": text})
+
+    def position(self, report: dict) -> None:
+        self._m._position(self._lp, report)
+
+    def follow(self, frequency: float, mode: str = "FM", bandwidth: float = 12_500.0, label: str = "",
+               record: bool = False, audio_device: str = "", hold: float = 2.0, decoders=()) -> str:
+        return self._m._follow(self._lp, frequency, mode, bandwidth, label, record, audio_device, hold,
+                               decoders)
+
+    def end_follow(self, follow_id: str) -> None:
+        self._m._end_follow(str(follow_id))
 
     def message(self, text: str) -> None:
         self._m._message(f"{self._lp.name}: {str(text)[:2000]}")
@@ -244,6 +263,111 @@ class PluginManager:
         self._pos: dict[str, int] = {}              # channel id -> stream position after its last block
         self._primed: set[str] = set()              # channels whose plugin audio is playing (not buffering)
         self._errors: dict[str, int] = {}
+        self.bus = None                             # events.EventBus, set by attach_bus
+        self._bus_sub = None
+        self._forwarder: Optional[threading.Thread] = None
+        self.positions: dict[str, dict] = {}        # "plugin:id" -> latest position report (map)
+        self._positions_lock = threading.Lock()
+        self.position_seq = 0                       # bumps whenever a position arrives
+        self._follow_req: deque = deque(maxlen=64)  # ("start", dict) / ("end", id), taken by the engine
+        self._follow_n = 0
+        self._follows: dict[str, str] = {}          # follow id -> plugin id
+
+    # ------------------------------------------------------------------ events
+    def attach_bus(self, bus) -> None:
+        """Publish decodes/alerts/positions on `bus`, and deliver its events to plugins with `events`."""
+        self.bus = bus
+        if bus is None or self._forwarder is not None:
+            return
+        self._bus_sub = bus.subscribe(None, maxlen=4000)
+        self._forwarder = threading.Thread(target=self._forward_loop, name="plugin-events", daemon=True)
+        self._forwarder.start()
+
+    def _bus_publish(self, topic: str, payload: dict) -> None:
+        bus = self.bus
+        if bus is not None:
+            bus.publish(topic, payload)
+
+    def _forward_loop(self) -> None:
+        sub = self._bus_sub
+        while sub is not None and not sub.closed:
+            ev = sub.get(timeout=0.5)
+            if ev is None:
+                continue
+            topic, payload = ev
+            for lp in self.enabled_plugins():
+                wants = getattr(lp.cls, "events", ()) or ()
+                if topic in wants and not (topic == "decode" and payload.get("plugin") == lp.id):
+                    self._put(lp, ("event", topic, payload))
+
+    def _position(self, lp: LoadedPlugin, report) -> None:
+        if not isinstance(report, dict):
+            return
+        try:
+            lat, lon = float(report["lat"]), float(report["lon"])
+        except (KeyError, TypeError, ValueError):
+            return
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180) or (lat == 0 and lon == 0):
+            return
+        rid = str(report.get("id", ""))[:64]
+        if not rid:
+            return
+        rec = {k: v for k, v in report.items() if isinstance(k, str) and isinstance(v, (str, int, float, bool))}
+        rec.update(lat=lat, lon=lon, id=rid, plugin=lp.id, source=lp.name, time=time.time())
+        for k in ("label", "kind", "info"):
+            if k in rec:
+                rec[k] = str(rec[k])[:200]
+        key = f"{lp.id}:{rid}"
+        with self._positions_lock:
+            prev = self.positions.get(key)
+            track = list(prev.get("track", [])) if prev else []
+            track.append((lat, lon, rec["time"]))
+            rec["track"] = track[-200:]
+            self.positions[key] = rec
+            if len(self.positions) > MAX_POSITIONS:
+                oldest = min(self.positions, key=lambda k: self.positions[k]["time"])
+                self.positions.pop(oldest, None)
+            self.position_seq += 1
+        self._bus_publish("position", {k: v for k, v in rec.items() if k != "track"})
+
+    def positions_snapshot(self) -> list[dict]:
+        with self._positions_lock:
+            return [dict(v) for v in self.positions.values()]
+
+    # ------------------------------------------------------------------ follow (trunking)
+    def _follow(self, lp, frequency, mode, bandwidth, label, record, audio_device, hold, decoders) -> str:
+        try:
+            freq = float(frequency)
+            bw = float(bandwidth)
+        except (TypeError, ValueError):
+            return ""
+        if not (100e3 <= freq <= 6e9) or mode not in ("FM", "AM", "USB", "LSB") or not 1_500 <= bw <= 30_000:
+            return ""
+        if len(self._follows) >= MAX_FOLLOWS:
+            return ""
+        self._follow_n += 1
+        fid = f"{lp.id}-{self._follow_n}"
+        self._follows[fid] = lp.id
+        self._follow_req.append(("start", {
+            "id": fid, "plugin": lp.id, "frequency": freq, "mode": mode, "bandwidth": bw,
+            "label": str(label)[:64] or f"{lp.name} {freq / 1e6:.4f}", "record": bool(record),
+            "audio_device": str(audio_device)[:256], "hold": min(max(float(hold), 0.0), 60.0),
+            "decoders": [d for d in (decoders or ()) if isinstance(d, str)][:4]}))
+        return fid
+
+    def _end_follow(self, fid: str) -> None:
+        if self._follows.pop(fid, None) is not None:
+            self._follow_req.append(("end", fid))
+
+    def follow_ended(self, fid: str) -> None:
+        """The engine ended a follow channel by itself (its hold time ran out)."""
+        self._follows.pop(fid, None)
+
+    def take_follow_requests(self) -> list:
+        out = []
+        while self._follow_req:
+            out.append(self._follow_req.popleft())
+        return out
 
     # ------------------------------------------------------------------ discovery
     def discover(self) -> None:
@@ -416,6 +540,12 @@ class PluginManager:
         return done.wait(timeout)
 
     def shutdown(self) -> None:
+        if self._bus_sub is not None:
+            self._bus_sub.close()
+            self._bus_sub = None
+        if self._forwarder is not None:
+            self._forwarder.join(timeout=2)
+            self._forwarder = None
         for lp in self.loaded.values():
             if lp.enabled:
                 self._stop(lp)
@@ -471,9 +601,35 @@ class PluginManager:
         for lp in self.attached(cfg):
             if lp.cls.input == INPUT_DISCRIMINATOR:
                 disc = True
-            else:
+            elif lp.cls.input != INPUT_IQ:
                 audio = True
         return disc, audio
+
+    def iq_rates(self, cfg) -> list[float]:
+        """IQ sample rates the channel's attached IQ plugins want (0 = the whole capture)."""
+        return sorted({float(lp.cls.iq_rate) for lp in self.attached(cfg) if lp.cls.input == INPUT_IQ})
+
+    def feed_iq(self, cfg, iq: dict, t0: float, rssi_db: float, squelch_open: bool,
+                continuous: bool = True, carrier: Optional[bool] = None) -> None:
+        """Hand IQ to the channel's IQ plugins. `iq`: wanted rate -> (samples, actual rate, centre Hz).
+        Each plugin's ChannelBlock.start counts samples at its own rate."""
+        for lp in self.attached(cfg):
+            if lp.cls.input != INPUT_IQ:
+                continue
+            got = iq.get(float(lp.cls.iq_rate))
+            if got is None:
+                continue
+            samples, rate, center = got
+            key = f"{cfg.id}|iq|{lp.id}"
+            pos = self._pos.get(key)
+            start = 0 if pos is None else pos + (0 if continuous else int(rate))
+            self._pos[key] = start + len(samples)
+            block = ChannelBlock(cfg.id, cfg.name, float(cfg.frequency), cfg.mode, int(round(rate)), samples,
+                                 t0, float(rssi_db), bool(squelch_open), start,
+                                 bool(squelch_open if carrier is None else carrier),
+                                 nominal_deviation(float(getattr(cfg, "bandwidth", 12_500.0))), float(center))
+            self._attached.setdefault(lp.id, set()).add(cfg.id)
+            self._put(lp, block)
 
     def feed(self, cfg, disc: Optional[np.ndarray], audio: Optional[np.ndarray], t0: float,
              rssi_db: float, squelch_open: bool, continuous: bool = True,
@@ -537,6 +693,8 @@ class PluginManager:
                 self._call(lp, inst.settings_changed)
             elif isinstance(item, tuple) and item[0] == "removed":
                 self._call(lp, inst.channel_removed, item[1])
+            elif isinstance(item, tuple) and item[0] == "event":
+                self._call(lp, inst.on_event, item[1], item[2])
             elif not self._call(lp, inst.process, item):
                 break
         self._call(lp, inst.stop, quiet=True)
@@ -565,6 +723,7 @@ class PluginManager:
     # ------------------------------------------------------------------ data out
     def _message(self, text: str) -> None:
         self._messages.append(f"[{datetime.now():%H:%M:%S}] {text}")
+        self._bus_publish("message", {"text": text})
 
     def take_records(self, pid: str) -> list[dict]:
         d = self._records.get(pid)
@@ -640,3 +799,16 @@ class PluginManager:
         if got < n:
             self._primed.discard(channel_id)
         return out
+
+
+def _plain(value, depth: int = 0):
+    """A JSON-friendly copy of a record (for the event bus, logs and the web API)."""
+    if depth > 4:
+        return str(value)
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    if isinstance(value, dict):
+        return {str(k): _plain(v, depth + 1) for k, v in list(value.items())[:100]}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v, depth + 1) for v in list(value)[:200]]
+    return str(value)

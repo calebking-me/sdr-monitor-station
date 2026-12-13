@@ -37,6 +37,8 @@ MAX_SCAN_BUSY = 600.0
 MAX_SCAN_SETTLE_MS = 1000.0
 DEFAULT_PRIORITY_INTERVAL = 2.0   # s between priority checks while scanning (0 = off)
 MAX_PRIORITY_INTERVAL = 60.0
+MAX_PRE_ROLL = 5.0               # s of pre-/post-roll a recording may keep
+MAX_NOTCHES = 4
 
 SOURCE_RTLSDR = "rtlsdr"
 SOURCE_RTLTCP = "rtl_tcp"
@@ -134,6 +136,22 @@ def clean_decoders(value: Any) -> list[str]:
             if _PLUGIN_ID_RE.match(v) and v not in out:
                 out.append(v)
     return out[:MAX_CHANNEL_DECODERS]
+
+
+def clean_notches(value: Any, fx: Optional["_Fixer"] = None) -> list[list[float]]:
+    """Manual notches: up to MAX_NOTCHES [frequency Hz, width Hz, depth dB], each clamped."""
+    out: list[list[float]] = []
+    if not isinstance(value, (list, tuple)):
+        return out
+    for item in value[:MAX_NOTCHES]:
+        try:
+            f, w, dpt = (parse_float(v) for v in item)
+        except (TypeError, ValueError):
+            if fx is not None:
+                fx.warn(f"invalid notch {item!r} skipped")
+            continue
+        out.append([min(max(f, 50.0), 23_900.0), min(max(w, 5.0), 2_000.0), min(max(dpt, 3.0), 60.0)])
+    return out
 
 
 def parse_float(value: Any) -> float:
@@ -235,6 +253,23 @@ class ChannelConfig:
     fine_tune_hz: float = 0.0             # receive this much above the frequency (SSB clarifier)
     color: str = ""
     decoders: list[str] = field(default_factory=list)   # plugins decoding this channel (plugin ids)
+    # Signal processing (see chain.py); all off by default.
+    nr: float = 0.0                       # audio noise reduction strength 0..1
+    if_nr: float = 0.0                    # pre-detector (IF) noise reduction strength 0..1
+    auto_notch: bool = False              # remove steady tones / heterodynes automatically
+    notches: list[list[float]] = field(default_factory=list)   # up to 4 [Hz, width Hz, depth dB]
+    eq_low_db: float = 0.0                # 300 Hz shelf
+    eq_mid_db: float = 0.0                # 1 kHz peak
+    eq_high_db: float = 0.0               # 2.5 kHz shelf
+    level: bool = False                   # loudness levelling
+    vad: bool = False                     # open only on speech (voice-activity squelch)
+    # Scanning.
+    lockout: bool = False                 # skipped by scanning and search, still listed
+    scan_every: int = 1                   # check this channel's set only every Nth pass (1 = always)
+    dwell_s: float = -1.0                 # dwell after a transmission; -1 = the scan setting
+    # Recording.
+    pre_roll: float = 0.0                 # s of audio from before the squelch opened
+    post_roll: float = 0.0                # s kept after it closed
     id: str = field(default_factory=_new_id)
 
     @classmethod
@@ -293,6 +328,19 @@ class ChannelConfig:
         ch.audio_device = clean_text(d.get("audio_device", ""), 256)
         ch.color = clean_color(d.get("color", ""))
         ch.decoders = clean_decoders(d.get("decoders"))
+        ch.nr = fx.num(d.get("nr", 0.0), 0.0, 0.0, 1.0, "noise reduction")
+        ch.if_nr = fx.num(d.get("if_nr", 0.0), 0.0, 0.0, 1.0, "IF noise reduction")
+        ch.auto_notch = fx.boolean(d.get("auto_notch", False), False, "automatic notch")
+        ch.notches = clean_notches(d.get("notches"), fx)
+        for key, label in (("eq_low_db", "EQ low"), ("eq_mid_db", "EQ mid"), ("eq_high_db", "EQ high")):
+            setattr(ch, key, fx.num(d.get(key, 0.0), 0.0, -12.0, 12.0, label))
+        ch.level = fx.boolean(d.get("level", False), False, "levelling")
+        ch.vad = fx.boolean(d.get("vad", False), False, "voice squelch")
+        ch.lockout = fx.boolean(d.get("lockout", False), False, "lockout")
+        ch.scan_every = fx.integer(d.get("scan_every", 1), 1, 1, 20, "scan every")
+        ch.dwell_s = fx.num(d.get("dwell_s", -1.0), -1.0, -1.0, MAX_SCAN_DWELL, "dwell")
+        ch.pre_roll = fx.num(d.get("pre_roll", 0.0), 0.0, 0.0, MAX_PRE_ROLL, "pre-roll")
+        ch.post_roll = fx.num(d.get("post_roll", 0.0), 0.0, 0.0, MAX_PRE_ROLL, "post-roll")
         cid = str(d.get("id", "") or "")
         ch.id = cid if _ID_RE.match(cid) else _new_id()
         return ch
@@ -433,6 +481,7 @@ class AppConfig:
     master_volume: float = 1.0            # 0..1, applied to every channel
     master_mute: bool = False
     tone_prebuffer: bool = True           # play the start of tone-squelched transmissions (adds delay)
+    noise_blanker: float = 0.0            # impulse blanker threshold (x median level); 0 = off
     # Problems found while loading (not saved).
     load_warnings: list[str] = field(default_factory=list, repr=False, compare=False)
 
@@ -452,6 +501,7 @@ class AppConfig:
             "master_volume": self.master_volume,
             "master_mute": self.master_mute,
             "tone_prebuffer": self.tone_prebuffer,
+            "noise_blanker": self.noise_blanker,
         }
 
     @classmethod
@@ -491,6 +541,7 @@ class AppConfig:
             master_volume=fx.num(d.get("master_volume", 1.0), 1.0, 0.0, 1.0, "master volume"),
             master_mute=fx.boolean(d.get("master_mute", False), False, "master mute"),
             tone_prebuffer=fx.boolean(d.get("tone_prebuffer", True), True, "tone pre-buffer"),
+            noise_blanker=fx.num(d.get("noise_blanker", 0.0), 0.0, 0.0, 50.0, "noise blanker"),
         )
         cfg.groups = _load_groups(d.get("groups", []), {c.id for c in channels}, warnings)
         active = clean_text(d.get("active_group", ""), MAX_GROUP_NAME)

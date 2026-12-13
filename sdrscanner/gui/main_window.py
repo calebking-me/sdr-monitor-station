@@ -106,6 +106,7 @@ class MainWindow(QMainWindow):
         ChannelStrip.decoder_name = staticmethod(self.plugins.name_of)
         self.engine = Engine(config)
         self.engine.plugins = self.plugins
+        self.plugins.attach_bus(self.engine.bus)
         self.engine.spectrum_fft = self.view.fft_size
         self.events: list[ActivityEvent] = []
         self._last_band = None

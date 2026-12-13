@@ -31,9 +31,11 @@ from typing import Callable, Optional
 import numpy as np
 
 from .activity import ActivityEvent, IqRecorder, WavRecorder
+from .chain import NoiseBlanker
 from .audio import AudioManager, pan_gains
 from .config import AppConfig, ChannelConfig
-from .dsp import AUDIO_RATE, ChannelBank, Channelizer, spectrum_db
+from .dsp import AUDIO_RATE, ChannelBank, Channelizer, IqTap, spectrum_db
+from .events import EventBus
 from .planner import Plan, ScanPlan, ScanSet, classify, plan_center, plan_scan
 from .scan import TONE_WAIT_CTCSS, TONE_WAIT_DCS, ScanController
 from .sources import CHUNK_SAMPLES, EndOfStream, IQSource, SourceError, make_source
@@ -177,6 +179,12 @@ class Engine:
         # Plugins (a PluginManager, set by the application): fed from the DSP thread.
         self.plugins = None
         self._plug_end: dict[str, tuple[int, int]] = {}   # channel id -> (channelizer id, stream pos fed to)
+        self._iq_taps: dict[tuple[str, float], IqTap] = {}  # (channel id, wanted rate) -> tap
+        self._iq_end: dict[str, int] = {}                  # channel id -> stream position IQ was fed to
+        # Everything that happens, for loggers, the web API, metrics and service plugins.
+        self.bus = EventBus()
+        self._nb = NoiseBlanker()
+        self._status_t = 0.0
 
     # ----------------------------------------------------------------- control
     @property
@@ -272,6 +280,7 @@ class Engine:
     def _message(self, text: str) -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
         self._messages.append(f"[{stamp}] {text}")
+        self.bus.publish("message", {"text": text})
 
     def poll(self) -> Snapshot:
         """Collect everything new since the last poll (GUI thread). Consumes events/rows/messages."""
@@ -522,9 +531,14 @@ class Engine:
             with self._lock:
                 self._spectrum.append((chunk.center, row))
 
-            any_open, tone_wait = self._process_frames(chz, bank, chunk.samples, chunk.pos)
+            x = chunk.samples
+            if self.config.noise_blanker > 0:
+                x = self._nb.process(x, self.config.noise_blanker)
+            iq_ids = self._feed_iq(chunk, x, bank)
+            any_open, tone_wait = self._process_frames(chz, bank, x, chunk.pos, iq_ids)
             if self._scan_on:
                 self._scan_after_chunk(chz, chunk, any_open, tone_wait)
+            self._publish_status()
 
             dt = time.perf_counter() - t0
             load = dt / (len(chunk.samples) / chunk.fs)
@@ -768,7 +782,7 @@ class Engine:
         self._look, self._suspended, self._resume_idx = None, set(), None
 
     def _process_frames(self, chz: Channelizer, bank: ChannelBank, x: np.ndarray,
-                        pos: int = -1) -> tuple[bool, float]:
+                        pos: int = -1, iq_ids: frozenset = frozenset()) -> tuple[bool, float]:
         rows = bank.rows
         cfgs = [r.cfg for r in rows]
         C = len(cfgs)
@@ -828,7 +842,7 @@ class Engine:
                     # start of the transmission is not lost if the tone turns out to be right.
                     pre_since.setdefault(cid, now - frame_dur)
                     if prebuffer:
-                        pre.setdefault(cid, deque(maxlen=max_pre)).append(f.raw[i].copy())
+                        pre.setdefault(cid, deque(maxlen=max_pre)).append(f.pre[i].copy())
                 early = None
                 began = None
                 if is_open:
@@ -838,7 +852,7 @@ class Engine:
                         # Play the buffered start, then everything else as many frames later.
                         if out is f.audio:
                             out = f.audio.copy()
-                        out[i] = f.raw[i]          # no fade-in between the buffered start and the rest
+                        out[i] = f.pre[i]          # no fade-in between the buffered start and the rest
                         delay[cid] = deque(early)
                 elif not f.pending[i]:
                     pre.pop(cid, None)
@@ -861,6 +875,8 @@ class Engine:
                         open_events[cid] = ev
                         with self._history_lock:
                             self.history.append((cid, ev.start, None))
+                        self.bus.publish("open", {"channel_id": cid, "name": cfg.name,
+                                                  "frequency": cfg.frequency, "mode": cfg.mode, "time": ev.start})
                         if head is not None:
                             self._record(ev, head, cfg)
                     elif ev.holding:
@@ -925,7 +941,7 @@ class Engine:
                     self.audio.write(key, mix)
 
         if pm is not None:
-            self._feed_plugins(pm, chz, feeds, parts, last, pos, len(x))
+            self._feed_plugins(pm, chz, feeds, parts, last, pos, len(x), iq_ids)
         if last is not None:
             with self._lock:
                 for i, cfg in enumerate(cfgs):
@@ -938,9 +954,10 @@ class Engine:
                     st.state = "active" if last.open[i] else "idle"
         return any_open, self._tone_wait(cfgs, last)
 
-    def _feed_plugins(self, pm, chz: Channelizer, feeds: list, parts: dict, last, pos: int, n_in: int) -> None:
+    def _feed_plugins(self, pm, chz: Channelizer, feeds: list, parts: dict, last, pos: int, n_in: int,
+                      iq_ids: frozenset = frozenset()) -> None:
         """Hand this chunk of every channel with plugins attached to them (one block per channel)."""
-        fed = {cfg.id for _i, cfg, _d, _a in feeds}
+        fed = {cfg.id for _i, cfg, _d, _a in feeds} | set(iq_ids)
         t_end = time.time()
         for i, cfg, _want_d, _want_a in feeds:
             disc_parts, audio_parts = parts[i]
@@ -959,6 +976,56 @@ class Engine:
         pm.channels_now(fed)
         for cid in [k for k in self._plug_end if k not in fed]:
             del self._plug_end[cid]
+
+    def _feed_iq(self, chunk: Chunk, x: np.ndarray, bank: Optional[ChannelBank]) -> frozenset:
+        """Give IQ plugins (plugin API 3) the IQ around their channels. Returns the ids fed."""
+        pm = self.plugins
+        if pm is None or bank is None:
+            return frozenset()
+        fed: set[str] = set()
+        live: set[tuple[str, float]] = set()
+        t0 = time.time() - len(x) / chunk.fs
+        for r in bank.rows:
+            cfg = r.cfg
+            if not cfg.decoders or cfg.id == LISTEN_ID:
+                continue
+            rates = pm.iq_rates(cfg)
+            if not rates:
+                continue
+            continuous = self._iq_end.get(cfg.id) == chunk.pos
+            iq = {}
+            for rate in rates:
+                key = (cfg.id, rate)
+                tap = self._iq_taps.get(key)
+                if tap is None or tap.fs != chunk.fs or tap.center != chunk.center or \
+                        (not tap.whole and tap.freq != cfg.frequency):
+                    tap = self._iq_taps[key] = IqTap(chunk.fs, chunk.center, cfg.frequency, rate)
+                    continuous = False
+                iq[rate] = (tap.process(x), tap.rate, tap.freq)
+                live.add(key)
+            self._iq_end[cfg.id] = chunk.pos + len(x)
+            st = self._status.get(cfg.id)
+            rssi = st.rssi_db if st is not None else -150.0
+            pm.feed_iq(cfg, iq, t0, rssi, bool(st and st.open), continuous, bool(st and st.carrier))
+            fed.add(cfg.id)
+        for key in [k for k in self._iq_taps if k not in live]:
+            del self._iq_taps[key]
+        for cid in [k for k in self._iq_end if k not in fed]:
+            del self._iq_end[cid]
+        return frozenset(fed)
+
+    def _publish_status(self) -> None:
+        """About once a second, the receiver's state on the event bus (web API, metrics)."""
+        now = time.monotonic()
+        if now - self._status_t < 1.0 or not self.bus.subscribers:
+            return
+        self._status_t = now
+        with self._lock:
+            chans = {cid: {"rssi_db": round(st.rssi_db, 1), "noise_db": round(st.noise_db, 1), "open": st.open,
+                           "state": st.state, "tone": st.tone, "dcs": st.dcs} for cid, st in self._status.items()}
+        self.bus.publish("status", {"running": self._running, "center": self._center,
+                                    "sample_rate": self._fs, "dsp_load": round(self._dsp_load, 3),
+                                    "channels": chans})
 
     def _tone_wait(self, cfgs: list, f) -> float:
         """How long the scanner should wait for tone-squelched carriers whose tone is not known yet.
@@ -1011,6 +1078,10 @@ class Engine:
         event = ActivityEvent(cid, ev.name, ev.frequency, ev.start, end, ev.peak, ev.tone, path, ev.mode, ev.dcs)
         with self._lock:
             self._events.append(event)
+        self.bus.publish("activity", {"channel_id": cid, "name": ev.name, "frequency": ev.frequency,
+                                      "mode": ev.mode, "start": ev.start, "end": end,
+                                      "duration": round(end - ev.start, 2), "peak_db": round(ev.peak, 1),
+                                      "tone": ev.tone, "dcs": ev.dcs, "recording": path, "time": end})
         with self._history_lock:
             for i in range(len(self.history) - 1, -1, -1):
                 h = self.history[i]
