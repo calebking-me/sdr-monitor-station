@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SDR Scanner
+Comment=Multi-channel scanner for RTL-SDR
+Exec=SDRScanner
+Icon=sdrscanner
+Categories=AudioVideo;Audio;HamRadio;
+Terminal=false

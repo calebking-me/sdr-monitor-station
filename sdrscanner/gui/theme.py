@@ -23,6 +23,16 @@ THEMES: dict[str, dict[str, str]] = {
         tl_bg="#fafafa", tl_alt="#f0f0f0", tl_grid="#d6d6d6", tl_text="#444444", tl_disabled="#9a9a9a",
         border="#a8a8a8", warn="#e65100", bad="#c62828", good="#2e7d32",
     ),
+    # High contrast: black, white and saturated colours only (#48).
+    "contrast": dict(
+        window="#000000", base="#000000", alt="#101010", text="#ffffff", muted="#ffffff",
+        button="#000000", highlight="#ffff00", highlight_text="#000000", disabled="#c0c0c0",
+        plot_bg="#000000", plot_fg="#ffffff", curve="#00ffff", peak="#ffff00", center_line="#ffffff",
+        meter_bg="#000000", meter_idle="#00a0ff", meter_open="#00ff00", meter_text="#ffffff",
+        meter_noise="#ffffff", meter_squelch="#ff4040", led_off="#404040", led_edge="#ffffff",
+        tl_bg="#000000", tl_alt="#101010", tl_grid="#ffffff", tl_text="#ffffff", tl_disabled="#c0c0c0",
+        border="#ffffff", warn="#ffff00", bad="#ff4040", good="#00ff00",
+    ),
 }
 
 _current = "dark"

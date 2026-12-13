@@ -45,6 +45,9 @@ def main(argv=None) -> int:
     app = QApplication(sys.argv[:1])
     app.setApplicationName("SDR Scanner")
     app.setStyle("Fusion")
+    from .gui.i18n import install as install_translations
+    from .gui.view import ViewSettings
+    install_translations(app, ViewSettings.load().language)
     from PySide6.QtGui import QIcon
     app.setWindowIcon(QIcon(str(Path(__file__).parent / "gui" / "icon.png")))
 

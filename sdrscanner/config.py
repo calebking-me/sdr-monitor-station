@@ -507,6 +507,7 @@ class AppConfig:
     talkgroups: Any = field(default_factory=lambda: _talkgroup_db())     # trunking.TalkgroupDB (#20)
     trunking: Any = field(default_factory=lambda: _trunk_settings())     # trunking.TrunkSettings (#18)
     receivers: list[RadioConfig] = field(default_factory=list)          # extra receivers (#11)
+    bookmarks: list = field(default_factory=list)                       # [[Hz, name, mode]] (#47)
     # Extra receivers: the channel ids this config's engine receives (not saved; None = all).
     receiver_filter: Optional[set] = field(default=None, repr=False, compare=False)
     # Problems found while loading (not saved).
@@ -537,6 +538,7 @@ class AppConfig:
             "talkgroups": self.talkgroups.to_list(),
             "trunking": self.trunking.to_dict(),
             "receivers": [asdict(r) for r in self.receivers],
+            "bookmarks": [list(b) for b in self.bookmarks],
         }
 
     @classmethod
@@ -585,6 +587,7 @@ class AppConfig:
         from .trunking import TalkgroupDB, TrunkSettings
         cfg.talkgroups = TalkgroupDB.from_list(d.get("talkgroups"), fx.warn)
         cfg.trunking = TrunkSettings.from_dict(d.get("trunking"))
+        cfg.bookmarks = clean_bookmarks(d.get("bookmarks"))
         recv = d.get("receivers", [])
         cfg.receivers = [RadioConfig.from_dict(r, warnings) for r in (recv if isinstance(recv, list) else [])
                          if isinstance(r, dict)][:MAX_RECEIVERS - 1]
@@ -740,6 +743,25 @@ def user_config_dir() -> Path:
 
 def last_profile_path() -> Path:
     return user_config_dir() / "last_profile.json"
+
+
+MAX_BOOKMARKS = 500
+
+
+def clean_bookmarks(raw) -> list:
+    out = []
+    for b in (raw if isinstance(raw, list) else [])[:MAX_BOOKMARKS]:
+        if not isinstance(b, (list, tuple)) or len(b) < 2:
+            continue
+        try:
+            f = float(b[0])
+        except (TypeError, ValueError):
+            continue
+        if not (MIN_FREQ <= f <= MAX_FREQ) or f != f:
+            continue
+        mode = b[2] if len(b) > 2 and b[2] in MODES else ""
+        out.append([round(f), clean_text(b[1], 40) or f"{f / 1e6:.4f}", mode])
+    return out
 
 
 MAX_RECEIVERS = 4                 # the main receiver plus up to 3 extra dongles / servers

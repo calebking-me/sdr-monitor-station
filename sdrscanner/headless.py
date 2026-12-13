@@ -92,6 +92,7 @@ def run(profile: Optional[str] = None, port: Optional[int] = None, allow_remote:
         for a in local_addresses():
             print(f"  also http://{a}:{services.api.port}/", flush=True)
     print(f"Access token: {services.api_settings.token}", flush=True)
+    _write_info(services.api.port, services.api_settings.token)
     print("Press Ctrl+C to stop.", flush=True)
 
     stop = threading.Event()
@@ -127,3 +128,17 @@ def run(profile: Optional[str] = None, port: Optional[int] = None, allow_remote:
             except OSError:
                 pass
     return 0
+
+
+def _write_info(port: int, token: str) -> None:
+    """The address and token, also in a file only this user can read (a windowed build has no console)."""
+    import os
+    from .config import user_config_dir
+    p = user_config_dir() / "headless.txt"
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"Web UI: http://127.0.0.1:{port}/\nAccess token: {token}\n")
+    except OSError:
+        pass

@@ -9,13 +9,15 @@
 import os
 import sys
 
-from PyInstaller.utils.hooks import collect_data_files, copy_metadata
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 
 ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 ONEFILE = os.environ.get("SDRSCANNER_ONEFILE") == "1"
 IS_WIN = sys.platform.startswith("win")
+IS_MAC = sys.platform == "darwin"
 
-datas = [(os.path.join(ROOT, "sdrscanner", "gui", "icon.png"), "sdrscanner/gui")]
+datas = [(os.path.join(ROOT, "sdrscanner", "gui", "icon.png"), "sdrscanner/gui"),
+         (os.path.join(ROOT, "sdrscanner", "i18n"), "sdrscanner/i18n")]
 binaries = []
 
 # librtlsdr shipped by pyrtlsdrlib (statically linked against libusb on Windows).
@@ -39,25 +41,9 @@ hiddenimports = [
     "sdrscanner.tools.gen_iq", "sdrscanner.tools.sim_source",     # used by --self-test
     "sdrscanner.update",                                          # loaded lazily by the update check
     "soundfile", "_soundfile_data",
-    # Built-in decoder plugins (loaded when the program starts), one package each.
-    "sdrscanner.plugins.builtin",
-    "sdrscanner.plugins.builtin.pocsag", "sdrscanner.plugins.builtin.pocsag.plugin",
-    "sdrscanner.plugins.builtin.pocsag.code", "sdrscanner.plugins.builtin.pocsag.framer",
-    "sdrscanner.plugins.builtin.pocsag.receiver", "sdrscanner.plugins.builtin.pocsag.signals",
-    "sdrscanner.plugins.builtin.pocsag.text",
-    "sdrscanner.plugins.builtin.cw", "sdrscanner.plugins.builtin.cw.plugin",
-    "sdrscanner.plugins.builtin.dmr", "sdrscanner.plugins.builtin.dmr.plugin",
-    "sdrscanner.plugins.builtin.dmr.codec",
-    "sdrscanner.plugins.builtin.acars", "sdrscanner.plugins.builtin.acars.plugin",
-    "sdrscanner.plugins.builtin.acars.code", "sdrscanner.plugins.builtin.acars.framer",
-    "sdrscanner.plugins.builtin.acars.modem",
-    "sdrscanner.plugins.builtin.atis", "sdrscanner.plugins.builtin.atis.plugin",
-    "sdrscanner.plugins.builtin.atis.code", "sdrscanner.plugins.builtin.atis.framer",
-    "sdrscanner.plugins.builtin.atis.receiver", "sdrscanner.plugins.builtin.atis.signal",
-    "sdrscanner.plugins.builtin.snr", "sdrscanner.plugins.builtin.snr.plugin",
-    "sdrscanner.plugins.builtin.snr.panel",
-    "sdrscanner.plugins.builtin.transcribe",
-    "sdrscanner.plugins.builtin.transcribe.plugin",
+    # Every module of the program, including the built-in decoder plugins (loaded when the program starts)
+    # and the parts imported lazily (web API, alerts, sources, trunking...).
+    *[m for m in collect_submodules("sdrscanner") if ".tests" not in m],
     # Standard library modules the program itself doesn't use but users' plugins (.py files in the
     # plugin folder) may want: saving, databases, network alerts, e-mail.
     "json", "csv", "sqlite3", "wave", "statistics", "zipfile", "xml.etree.ElementTree", "logging",
@@ -76,7 +62,7 @@ excludes = [
     "PySide6.QtWebChannel", "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtQuickWidgets",
     "PySide6.Qt3DCore", "PySide6.Qt3DRender", "PySide6.QtMultimedia", "PySide6.QtPdf",
     "PySide6.QtCharts", "PySide6.QtDataVisualization", "PySide6.QtBluetooth",
-    "PySide6.QtNetwork", "PySide6.QtSql", "PySide6.QtTest", "PySide6.QtDesigner",
+    "PySide6.QtSql", "PySide6.QtTest", "PySide6.QtDesigner",
     "PySide6.QtSvgWidgets",
 ]
 
@@ -105,3 +91,7 @@ if ONEFILE:
 else:
     exe = EXE(pyz, a.scripts, [], exclude_binaries=True, **exe_kwargs)
     coll = COLLECT(exe, a.binaries, a.datas, upx=False, name="SDRScanner")
+    if IS_MAC:
+        app = BUNDLE(coll, name="SDRScanner.app", icon=None, bundle_identifier="io.github.sdrscanner",
+                     info_plist={"NSHighResolutionCapable": True,
+                                 "NSMicrophoneUsageDescription": "Not used; required by the audio library."})

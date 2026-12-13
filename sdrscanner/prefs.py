@@ -80,6 +80,7 @@ class UserPrefs:
     lookups_online: bool = False                      # allow online lookups (see lookups.py)
     map_tiles: bool = False                           # fetch OpenStreetMap tiles for the map
     data_log: bool = True                             # activity / decode database (see datalog.py)
+    plugin_index: str = ""                            # plugin hub index address (https only)
 
     @classmethod
     def path(cls) -> Path:
@@ -102,6 +103,9 @@ class UserPrefs:
         p.lookups_online = d.get("lookups_online") is True
         p.map_tiles = d.get("map_tiles") is True
         p.data_log = d.get("data_log", True) is not False
+        idx = d.get("plugin_index", "")
+        p.plugin_index = idx[:500] if isinstance(idx, str) and idx.startswith("https://") and idx.isprintable() \
+            and " " not in idx else ""
         return p
 
     def to_dict(self) -> dict:

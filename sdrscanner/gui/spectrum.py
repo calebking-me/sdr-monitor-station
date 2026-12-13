@@ -375,6 +375,20 @@ class SpectrumView(QWidget):
             self._update_label_visibility(m)
         self._refresh_bands()
 
+    def set_bookmarks(self, bookmarks) -> None:
+        """Bookmarks ([Hz, name, mode]) drawn as dashed lines with their names (#47)."""
+        for item in getattr(self, "_bookmark_items", []):
+            self.spec_plot.removeItem(item)
+        self._bookmark_items = []
+        pen = pg.mkPen(theme.color("warn"), width=1, style=Qt.DashLine)
+        for b in list(bookmarks)[:200]:
+            line = pg.InfiniteLine(pos=b[0] / 1e6, angle=90, pen=pen)
+            label = pg.TextItem(str(b[1]), color=theme.color("warn"), anchor=(0, 1))   # plain text
+            label.setPos(b[0] / 1e6, (self._applied_range or self._current_levels())[0])
+            for it in (line, label):
+                self.spec_plot.addItem(it)
+                self._bookmark_items.append(it)
+
     def set_active(self, active: dict[str, bool]) -> None:
         changed = False
         for cid, is_open in active.items():

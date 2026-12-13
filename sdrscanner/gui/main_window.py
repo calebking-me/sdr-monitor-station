@@ -329,6 +329,9 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addAction(A("Remove all channels…", self.remove_all_channels))
 
+        self.bookmark_menu = mb.addMenu("&Bookmarks")
+        self.bookmark_menu.aboutToShow.connect(self._fill_bookmarks)
+
         m = mb.addMenu("&Radio")
         for a in (self.act_start, self.act_settings, self.act_iq, self.act_bias):
             m.addAction(a)
@@ -353,12 +356,37 @@ class MainWindow(QMainWindow):
         sub = m.addMenu("Theme")
         self.theme_group = QActionGroup(self)
         self.theme_actions = {}
-        for key, label in (("dark", "Dark"), ("light", "Light")):
+        for key, label in (("dark", "Dark"), ("light", "Light"), ("contrast", "High contrast")):
             a = A(label, checkable=True)
             a.triggered.connect(lambda _=False, k=key: self.set_theme(k))
             self.theme_group.addAction(a)
             sub.addAction(a)
             self.theme_actions[key] = a
+        sub = m.addMenu("Text size")
+        self.scale_group = QActionGroup(self)
+        self.scale_actions = {}
+        for pct in (90, 100, 115, 130, 150, 175, 200):
+            a = A(f"{pct}%", checkable=True)
+            a.triggered.connect(lambda _=False, v=pct / 100: self.set_text_scale(v))
+            self.scale_group.addAction(a)
+            sub.addAction(a)
+            self.scale_actions[pct] = a
+        sub = m.addMenu("Language")
+        from .i18n import available
+        lang_group = QActionGroup(self)
+        for code in [""] + available():
+            a = A(code or "System language", checkable=True)
+            a.setChecked(self.view.language == code)
+            a.triggered.connect(lambda _=False, c=code: self.set_language(c))
+            lang_group.addAction(a)
+            sub.addAction(a)
+        self.act_smeter = A("S-meter on channels", checkable=True,
+                            tip="Show S-units next to each channel's meter (calibrate S9 in Display settings)")
+        self.act_smeter.toggled.connect(self.set_smeter)
+        m.addAction(self.act_smeter)
+        m.addAction(A("Pop out current panel", self.pop_out_tab,
+                      tip="Move the panel tab that is showing into its own window (close it to put it back)"))
+        m.addAction(A("Save spectrum && waterfall image…", self.save_spectrum_image))
         sub = m.addMenu("Layout")
         self.layout_group = QActionGroup(self)
         self.layout_actions = {}
@@ -511,7 +539,10 @@ class MainWindow(QMainWindow):
         self.search_panel.addChannel.connect(self.add_found_channel)
         self.search_panel.listen.connect(self.listen_at)
 
+        self.spectrum.setAccessibleName("Spectrum and waterfall")
+        self.spectrum.setAccessibleDescription("Click a frequency to listen to it")
         self.tabs = QTabWidget()
+        self.tabs.setAccessibleName("Panels")
         self.tabs.addTab(scroll, "Channels")
         self.tabs.addTab(tl_box, "Activity timeline")
         self.tabs.addTab(log_box, "Activity log")
@@ -572,6 +603,19 @@ class MainWindow(QMainWindow):
     def _apply_view(self, initial: bool = False) -> None:
         v = self.view
         self.theme_actions[v.theme].setChecked(True)
+        pct = min(self.scale_actions, key=lambda k: abs(k / 100 - v.text_scale))
+        self.scale_actions[pct].setChecked(True)
+        app = QApplication.instance()
+        if not hasattr(self, "_base_point_size"):
+            self._base_point_size = app.font().pointSizeF()
+        f = app.font()
+        f.setPointSizeF(self._base_point_size * v.text_scale)
+        app.setFont(f)
+        self.act_smeter.blockSignals(True)
+        self.act_smeter.setChecked(v.smeter)
+        self.act_smeter.blockSignals(False)
+        ChannelStrip.smeter_s9 = v.smeter_s9 if v.smeter else None
+        self.spectrum.set_bookmarks(self.config.bookmarks)
         self.layout_actions[v.layout].setChecked(True)
         self.label_actions[v.channel_labels].setChecked(True)
         self.cmap_actions[v.colormap].setChecked(True)
@@ -620,10 +664,92 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Streamlined view - press Ctrl+M (or right-click the spectrum) to "
                                          "show the menus again", 8000)
 
+    # ---------------------------------------------------------------- interface & accessibility (#47, #48)
+    def set_text_scale(self, value: float) -> None:
+        self._set_view("text_scale", value)
+
+    def set_language(self, code: str) -> None:
+        self.view.language = code
+        from .i18n import install
+        install(QApplication.instance(), code)
+        self.statusBar().showMessage("The language applies fully after a restart", 6000)
+
+    def set_smeter(self, on: bool) -> None:
+        self._set_view("smeter", bool(on))
+
+    def pop_out_tab(self) -> None:
+        from PySide6.QtWidgets import QDockWidget
+        i = self.tabs.currentIndex()
+        if i <= 0:
+            self.statusBar().showMessage("Choose a panel tab other than Channels to pop out", 5000)
+            return
+        w, title = self.tabs.widget(i), self.tabs.tabText(i)
+        self.tabs.removeTab(i)
+        dock = QDockWidget(title, self)
+        dock.setObjectName(f"dock-{title}")
+        dock.setWidget(w)
+        dock.setAllowedAreas(Qt.AllDockWidgetAreas)
+        dock.setAttribute(Qt.WA_DeleteOnClose)
+
+        def back(*_):
+            if w.parent() is not self.tabs:
+                self.tabs.insertTab(min(i, self.tabs.count()), w, title)
+                w.show()
+        dock.destroyed.connect(back)
+        dock.visibilityChanged.connect(lambda vis: None if vis else dock.close())
+        self.addDockWidget(Qt.RightDockWidgetArea, dock)
+        dock.setFloating(True)
+        dock.resize(640, 420)
+        dock.show()
+
+    def save_spectrum_image(self) -> None:
+        default = str(self.config.effective_recordings_dir() / f"spectrum_{datetime.now():%Y%m%d_%H%M%S}.png")
+        path, _ = QFileDialog.getSaveFileName(self, "Save spectrum image", default, "PNG image (*.png)")
+        if path and not self.spec_box.grab().save(path, "PNG"):
+            self._notify("Save image", "Could not save the image.", QMessageBox.Warning)
+
+    def _fill_bookmarks(self) -> None:
+        m = self.bookmark_menu
+        m.clear()
+        m.addAction(self._action("Add bookmark…", self.add_bookmark))
+        m.addAction(self._action("Remove all bookmarks…", self.clear_bookmarks))
+        if self.config.bookmarks:
+            m.addSeparator()
+        for b in sorted(self.config.bookmarks, key=lambda b: b[0]):
+            a = self._action(f"{b[0] / 1e6:.4f} MHz  {b[1]}")
+            a.triggered.connect(lambda _=False, b=b: self.goto_bookmark(b))
+            m.addAction(a)
+
+    def add_bookmark(self) -> None:
+        from PySide6.QtWidgets import QInputDialog
+        from ..config import MAX_BOOKMARKS, clean_bookmarks
+        start = self._listen_cfg.frequency / 1e6 if self._listen_cfg is not None else \
+            (self.engine.center / 1e6 if self.engine.running else 146.52)
+        mhz, ok = QInputDialog.getDouble(self, "Add bookmark", "Frequency (MHz)", start, 0.1, 6000, 5)
+        if not ok:
+            return
+        name, ok = QInputDialog.getText(self, "Add bookmark", "Name")
+        if not ok:
+            return
+        mode = self._listen_cfg.mode if self._listen_cfg is not None else ""
+        self.config.bookmarks = clean_bookmarks(self.config.bookmarks + [[mhz * 1e6, name, mode]])[:MAX_BOOKMARKS]
+        self.spectrum.set_bookmarks(self.config.bookmarks)
+
+    def clear_bookmarks(self) -> None:
+        if self.config.bookmarks and self._ask("Bookmarks", f"Remove all {len(self.config.bookmarks)} bookmarks?"):
+            self.config.bookmarks = []
+            self.spectrum.set_bookmarks([])
+
+    def goto_bookmark(self, b) -> None:
+        if b[2]:
+            self._listen_cfg = ChannelConfig(name="Listen", frequency=b[0], mode=b[2])
+        self.listen_at(b[0])
+
     def set_theme(self, name: str) -> None:
         self.view.theme = name
         theme.apply(QApplication.instance(), name)
         self.spectrum.apply_theme()
+        self.spectrum.set_bookmarks(self.config.bookmarks)
         self.channel_list.refresh_all()
         self.timeline.update()
         self.update()
@@ -2172,6 +2298,7 @@ class MainWindow(QMainWindow):
         self._last_scan = None
         self._heard.clear()
         self._prev_open.clear()
+        self.spectrum.set_bookmarks(cfg.bookmarks)
         self.channel_list.set_selection([])
         self.rebuild_channels()
         self._update_plan_preview()
