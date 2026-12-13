@@ -17,10 +17,13 @@ import sys
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from . import dcs
 from .calibrate import clean_spurs
+
+if TYPE_CHECKING:
+    from .search import SearchSettings
 
 PROFILE_VERSION = 4
 MAX_PROFILE_BYTES = 5 * 1024 * 1024
@@ -488,8 +491,12 @@ class AppConfig:
     tone_prebuffer: bool = True           # play the start of tone-squelched transmissions (adds delay)
     noise_blanker: float = 0.0            # impulse blanker threshold (x median level); 0 = off
     spurs: list[list[float]] = field(default_factory=list)   # receiver spurs: [Hz, width Hz] (blanked)
+    search: "SearchSettings" = field(default_factory=lambda: _search_settings())
+    schedule: list = field(default_factory=list)            # schedule.Rule (time-of-day automation)
     # Problems found while loading (not saved).
     load_warnings: list[str] = field(default_factory=list, repr=False, compare=False)
+    # Channels locked out until the program closes (not saved).
+    session_lockouts: set[str] = field(default_factory=set, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -509,6 +516,8 @@ class AppConfig:
             "tone_prebuffer": self.tone_prebuffer,
             "noise_blanker": self.noise_blanker,
             "spurs": [list(sp) for sp in self.spurs],
+            "search": self.search.to_dict(),
+            "schedule": _rules_to_dicts(self.schedule),
         }
 
     @classmethod
@@ -551,6 +560,9 @@ class AppConfig:
             noise_blanker=fx.num(d.get("noise_blanker", 0.0), 0.0, 0.0, 50.0, "noise blanker"),
         )
         cfg.spurs = clean_spurs(d.get("spurs"), fx.warn)
+        cfg.search = _search_settings(d.get("search"), fx.warn)
+        from .schedule import clean_rules
+        cfg.schedule = clean_rules(d.get("schedule"), fx.warn)
         cfg.groups = _load_groups(d.get("groups", []), {c.id for c in channels}, warnings)
         active = clean_text(d.get("active_group", ""), MAX_GROUP_NAME)
         g = cfg.group(active) if active else None
@@ -578,9 +590,14 @@ class AppConfig:
         return list(self.channels) if ids is None else [c for c in self.channels if c.id in ids]
 
     def monitored_channels(self) -> list[ChannelConfig]:
-        """Channels that are received right now: enabled and in the active list."""
+        """Channels that are received right now: enabled, not locked out, and in the active list."""
         ids = self.active_ids()
-        return [c for c in self.channels if c.enabled and (ids is None or c.id in ids)]
+        out = self.session_lockouts
+        return [c for c in self.channels if c.enabled and not c.lockout and c.id not in out
+                and (ids is None or c.id in ids)]
+
+    def is_locked_out(self, ch: ChannelConfig) -> bool:
+        return ch.lockout or ch.id in self.session_lockouts
 
     def groups_of(self, ch_id: str) -> list[str]:
         return [g.name for g in self.groups if ch_id in g.ids]
@@ -617,6 +634,16 @@ class AppConfig:
         if self.recordings_dir:
             return Path(self.recordings_dir)
         return Path.home() / "SDRScanner" / "recordings"
+
+
+def _rules_to_dicts(rules) -> list:
+    from .schedule import rules_to_dicts
+    return rules_to_dicts(rules)
+
+
+def _search_settings(d=None, warn=None):
+    from .search import SearchSettings
+    return SearchSettings.from_dict(d, warn) if d is not None else SearchSettings()
 
 
 def unique_group_name(cfg: AppConfig, wanted: str) -> str:

@@ -15,6 +15,10 @@ States
 `max_dwell` (if > 0) moves on from a set that has been busy that long, so one
 busy channel cannot stop the scan for ever. `hold` stops scanning on the
 current set without changing the state shown.
+
+Per-set weighting (#16): `every[i]` > 1 visits set i only on every Nth pass of the
+scan (automatic moves only; stepping by hand reaches every set), and `dwells[i]`
+replaces the dwell time on that set when its channels ask for their own.
 """
 
 from __future__ import annotations
@@ -39,11 +43,22 @@ class ScanController:
         self.hold = False
         self.skip: set[int] = set()    # sets the receiver could not tune to
         self.visits = 0
+        self.passes = 0                # times the scan has wrapped round from the last set to the first
+        self.every: list[int] = [1] * self.n
+        self.dwells: list[Optional[float]] = [None] * self.n
+        self.index = index % self.n
         self.enter(index)
+
+    def set_weights(self, every: list[int], dwells: list[Optional[float]]) -> None:
+        self.every = (list(every) + [1] * self.n)[:self.n]
+        self.dwells = (list(dwells) + [None] * self.n)[:self.n]
 
     def enter(self, index: int) -> None:
         """Start listening on set `index` (called after every retune)."""
-        self.index = index % self.n
+        index %= self.n
+        if index < self.index and self.visits:
+            self.passes += 1
+        self.index = index
         self.state = LISTEN
         self.t = 0.0                   # seconds received on this set
         self.busy = 0.0                # seconds since this visit's first transmission
@@ -51,8 +66,21 @@ class ScanController:
         self._pending_since: Optional[float] = None
         self.visits += 1
 
-    def next_index(self, step: int = 1) -> int:
-        """The set `step` places on (negative = backwards), not counting skipped sets."""
+    def next_index(self, step: int = 1, weighted: bool = False) -> int:
+        """The set `step` places on (negative = backwards), not counting skipped sets.
+
+        `weighted`: an automatic move; sets checked only every Nth pass are passed over on the
+        other passes (but never all of them, which would stop the scan).
+        """
+        if weighted and step == 1 and any(e > 1 for e in self.every):
+            passes = self.passes
+            i = self.index
+            for _ in range(self.n):
+                i = (i + 1) % self.n
+                if i == 0:
+                    passes += 1
+                if i not in self.skip and passes % max(1, self.every[i]) == 0:
+                    return i
         direction = 1 if step >= 0 else -1
         i, left = self.index, abs(step) or 1
         for _ in range(self.n * (abs(step) or 1)):
@@ -96,7 +124,8 @@ class ScanController:
             return self.t >= cfg.listen_time and not deciding
         if cfg.max_dwell > 0 and self.busy >= cfg.max_dwell:
             return True
-        return self.state == DWELL and self.quiet >= cfg.dwell_time and not deciding
+        dwell = self.dwells[self.index] if self.dwells[self.index] is not None else cfg.dwell_time
+        return self.state == DWELL and self.quiet >= dwell and not deciding
 
     def describe(self) -> str:
         if self.hold:

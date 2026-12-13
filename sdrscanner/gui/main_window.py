@@ -7,6 +7,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 from PySide6.QtCore import QByteArray, QEvent, QPoint, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut
@@ -145,6 +146,9 @@ class MainWindow(QMainWindow):
         self.timeline_timer.timeout.connect(self._slow_tick)
         self.timeline_timer.start(500)
 
+        from ..schedule import ScheduleApplier, Scheduler
+        self._scheduler = Scheduler()
+        self._schedule_applier = ScheduleApplier(_ScheduleTarget(self))
         self._updateResult.connect(self._on_update_result)
         if self._persist_view and self.view.check_updates:
             QTimer.singleShot(2500, lambda: self._run_update_check(manual=False))
@@ -300,6 +304,8 @@ class MainWindow(QMainWindow):
             m.addAction(a)
         m.addAction(A("Calibrate frequency…", self.open_calibration,
                       tip="Measure and correct the dongle's frequency error against a known carrier"))
+        m.addAction(A("Schedule…", self.open_schedule,
+                      tip="Receive, scan or switch channel lists at set times of day"))
         m.addAction(A("Spurs (birdies)…", self.open_spurs,
                       tip="Frequencies the receiver itself generates: notched out and ignored by search"))
         m.addSeparator()
@@ -464,10 +470,18 @@ class MainWindow(QMainWindow):
         self.messages = QPlainTextEdit(readOnly=True)
         self.messages.setMaximumBlockCount(1000)
 
+        from .search import SearchPanel
+        self.search_panel = SearchPanel(self.config.search)
+        self.search_panel.startRequested.connect(self.start_search)
+        self.search_panel.stopRequested.connect(self.stop_search)
+        self.search_panel.addChannel.connect(self.add_found_channel)
+        self.search_panel.listen.connect(self.listen_at)
+
         self.tabs = QTabWidget()
         self.tabs.addTab(scroll, "Channels")
         self.tabs.addTab(tl_box, "Activity timeline")
         self.tabs.addTab(log_box, "Activity log")
+        self.tabs.addTab(self.search_panel, "Search")
         self.tabs.addTab(self.messages, "Messages")
 
         self.main_split = QSplitter(Qt.Vertical)
@@ -1171,6 +1185,13 @@ class MainWindow(QMainWindow):
             sub.addAction(f"{minutes} minutes", lambda m=minutes: self.mute_for(ids, m * 60))
         if any(self.engine.mute_until.get(i, 0) > time.time() for i in ids):
             menu.addAction("Unmute now", lambda: self.mute_for(ids, 0))
+        chans_sel = [c for c in (self.config.channel(i) for i in ids) if c is not None]
+        locked = bool(chans_sel) and all(self.config.is_locked_out(c) for c in chans_sel)
+        if locked:
+            menu.addAction("Remove lockout", lambda: self.set_lockout(ids, None))
+        else:
+            menu.addAction("Lock out", lambda: self.set_lockout(ids, "permanent"))
+            menu.addAction("Lock out until the program closes", lambda: self.set_lockout(ids, "session"))
         strip = self.channel_list.strips.get(cid)
         st = strip.last_status if strip is not None else None
         if ch.mode == MODE_FM and st is not None and (st.dcs or st.tone):
@@ -1196,6 +1217,21 @@ class MainWindow(QMainWindow):
             menu.addSeparator()
             menu.addAction(self.act_streamlined)
         menu.exec(pos)
+
+    def set_lockout(self, ids: list[str], kind: Optional[str]) -> None:
+        """Lock channels out of reception and scanning ('permanent' / 'session'), or clear it (None)."""
+        for cid in ids:
+            ch = self.config.channel(cid)
+            if ch is None:
+                continue
+            ch.lockout = kind == "permanent"
+            if kind == "session":
+                self.config.session_lockouts.add(cid)
+            else:
+                self.config.session_lockouts.discard(cid)
+        self.channel_list.refresh_all()
+        self.engine.channels_changed()
+        self._update_plan_preview()
 
     def mute_for(self, ids: list[str], seconds: float) -> None:
         until = time.time() + seconds
@@ -1616,6 +1652,51 @@ class MainWindow(QMainWindow):
     def _slow_tick(self) -> None:
         self._refresh_timeline()
         self._refresh_temp_mutes()
+        self._refresh_search()
+        self._schedule_tick()
+
+    # ---------------------------------------------------------------- search (#13, #14)
+    def start_search(self, settings) -> None:
+        if not self.engine.running:
+            self.engine.start()
+            self._sync_run_state()
+        if self.act_scan.isChecked():
+            self.act_scan.setChecked(False)        # searching replaces scanning
+        self.engine.start_search(settings)
+
+    def stop_search(self) -> None:
+        self.engine.stop_search()
+
+    def _refresh_search(self) -> None:
+        ctl = self.engine.search
+        self.search_panel.set_running(ctl is not None and self.engine.running)
+        if ctl is not None:
+            if self.search_panel.cleared:
+                ctl.clear()
+                self.search_panel.cleared = False
+            self.search_panel.update_hits(ctl.snapshot(), ctl.sweeps, ctl.index, len(ctl.centers))
+
+    def add_found_channel(self, hit) -> None:
+        from ..search import channel_for_hit
+        ch = channel_for_hit(hit)
+        if self.add_channel(ch.frequency, like=ch):
+            self.messages.appendPlainText(f"Added a channel at {ch.frequency / 1e6:.4f} MHz from the search. "
+                                          "Right-click it to set the squelch from the noise floor or use a "
+                                          "detected CTCSS/DCS tone.")
+
+    # ---------------------------------------------------------------- schedule (#17)
+    def open_schedule(self) -> None:
+        from .schedule import ScheduleDialog
+        dlg = ScheduleDialog(self.config.schedule, [g.name for g in self.config.groups], self)
+        if dlg.exec():
+            self.config.schedule = dlg.rules()
+            self._scheduler.reset()
+            self._schedule_tick()
+
+    def _schedule_tick(self) -> None:
+        if not self._persist_view and not getattr(self, "_schedule_in_tests", False):
+            return                                   # tests / self-test: never act on the clock
+        self._schedule_applier.apply(self._scheduler.tick(self.config.schedule))
 
     def _refresh_timeline(self) -> None:
         if self.tabs.currentIndex() == 1 and self.tabs.isVisible():
@@ -1935,3 +2016,38 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
         super().closeEvent(ev)
+
+
+class _ScheduleTarget:
+    """What the scheduler acts on (the window's own controls, so the GUI stays in step)."""
+
+    def __init__(self, win):
+        self.win = win
+
+    @property
+    def running(self) -> bool:
+        return self.win.engine.running
+
+    def start(self) -> None:
+        if not self.win.engine.running:
+            self.win.toggle_running()
+
+    def stop(self) -> None:
+        if self.win.engine.running:
+            self.win.toggle_running()
+
+    def active_list(self) -> str:
+        return self.win.config.active_group
+
+    def set_list(self, name: str) -> None:
+        self.win.set_active_list(name)
+        self.win._refresh_list_combo()
+
+    def scanning(self) -> bool:
+        return self.win.config.scan.enabled
+
+    def set_scan(self, on: bool) -> None:
+        self.win.act_scan.setChecked(bool(on))
+
+    def message(self, text: str) -> None:
+        self.win.messages.appendPlainText(f"[{datetime.now():%H:%M:%S}] {text}")

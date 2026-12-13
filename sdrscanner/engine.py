@@ -38,6 +38,7 @@ from .config import AppConfig, ChannelConfig
 from .dsp import AUDIO_RATE, ChannelBank, Channelizer, IqTap, spectrum_db
 from .events import EventBus
 from .planner import Plan, ScanPlan, ScanSet, classify, plan_center, plan_scan
+from .search import SearchController
 from .scan import TONE_WAIT_CTCSS, TONE_WAIT_DCS, ScanController
 from .sources import CHUNK_SAMPLES, EndOfStream, IQSource, SourceError, make_source
 
@@ -190,6 +191,9 @@ class Engine:
         # Frequency calibration (#8): measure where a reference carrier really appears.
         self._measure: Optional[dict] = None
         self.measure_result: Optional[dict] = None
+        # Search mode (#13): sweeps a range; replaces scanning while it runs.
+        self.search: Optional[SearchController] = None
+        self._search_request: Optional[object] = None      # SearchSettings to start, False to stop
 
     # ----------------------------------------------------------------- control
     @property
@@ -275,6 +279,19 @@ class Engine:
     def scanning(self) -> bool:
         """True while the receiver steps between several scan sets."""
         return self._scan_on
+
+    def start_search(self, settings) -> None:
+        """Sweep settings.start_hz..stop_hz for activity (the receiver must be running)."""
+        self._search_request = settings
+        self._dirty.set()
+
+    def stop_search(self) -> None:
+        self._search_request = False
+        self._dirty.set()
+
+    @property
+    def searching(self) -> bool:
+        return self.search is not None
 
     def start_iq_recording(self, path: str) -> None:
         self._iq_request = path
@@ -495,8 +512,9 @@ class Engine:
                 chunk = self._q.get(timeout=0.2)
             except queue.Empty:
                 continue
-            if self._scan_on and chunk.seq != self._tune_seq:
-                continue                       # read before the scanner's latest retune
+            self._apply_search_request(chunk)
+            if (self._scan_on or self.search is not None) and chunk.seq != self._tune_seq:
+                continue                       # read before the scanner's / search's latest retune
             t0 = time.perf_counter()
 
             self._handle_iq_request(chunk)
@@ -539,6 +557,11 @@ class Engine:
             row = spectrum_db(chunk.samples, nfft)
             with self._lock:
                 self._spectrum.append((chunk.center, row))
+            if self.search is not None and self._source_tunable:
+                nxt = self.search.update(chunk.center, row, len(chunk.samples) / chunk.fs, time.time())
+                if nxt is not None and abs(nxt - chunk.center) > 1:
+                    self._request_tune(nxt)
+                    continue                   # the next chunks come from the new tuning
 
             x = chunk.samples
             if self.config.noise_blanker > 0:
@@ -573,6 +596,14 @@ class Engine:
                  replan: bool = True) -> ChannelBank:
         tunable = self._source_tunable
         enabled = self.config.monitored_channels()
+        if self.search is not None:
+            # Searching: the search decides the tuning; receive whatever channels it covers.
+            self._scan_plan, self._scan, self._scan_on = None, None, False
+            self._look, self._suspended = None, set()
+            self._plan = classify(Plan(chunk.center, chunk.fs), enabled)
+            bank = ChannelBank(chz, self._with_listen(enabled), old, self.config.spurs)
+            self._apply_bank(bank, enabled)
+            return bank
         if not replan and self._scan_on and self._scan_plan is not None and self._scan is not None:
             return self._rebuild_scan(chz, old, chunk, self._scan_plan, enabled, expect=self._scan.index)
         sp = plan_scan(enabled, chunk.fs) if tunable and self.config.scan.enabled else None
@@ -621,6 +652,14 @@ class Engine:
         if ctl is None:
             ctl = ScanController(self.config.scan, len(sp.sets), idx if here else 0)
         ctl.n, ctl.skip = len(sp.sets), skip
+        by_id = {c.id: c for c in enabled}
+        every, dwells = [], []
+        for s in sp.sets:
+            members = [by_id[i] for i in s.channel_ids if i in by_id]
+            every.append(min((c.scan_every for c in members), default=1))
+            own = [c.dwell_s for c in members if c.dwell_s >= 0]
+            dwells.append(max(own) if own else None)
+        ctl.set_weights(every, dwells)
         self._scan_plan, self._scan, self._scan_on = sp, ctl, True
         if not here:
             # Scanning just started or the sets changed: go to the set nearest the current tuning.
@@ -650,6 +689,8 @@ class Engine:
         for ch in channels:
             if not ch.enabled:
                 status[ch.id] = ChannelStatus(state="disabled")
+            elif self.config.is_locked_out(ch):
+                status[ch.id] = ChannelStatus(state="locked_out")
             elif ch.id not in monitored_ids:
                 status[ch.id] = ChannelStatus(state="not_in_list")
             elif ch.id in rejected:
@@ -706,7 +747,7 @@ class Engine:
         if ctl.index in self._prio_sets:
             self._prio_seen[ctl.index] = self._stream_t
         if ctl.update(dt, any_open, tone_wait):
-            self._scan_hop(chz, ctl.next_index())
+            self._scan_hop(chz, ctl.next_index(weighted=True))
         else:
             self._maybe_priority_look(chz)
 
@@ -1022,6 +1063,24 @@ class Engine:
         for cid in [k for k in self._iq_end if k not in fed]:
             del self._iq_end[cid]
         return frozenset(fed)
+
+    def _apply_search_request(self, chunk: Chunk) -> None:
+        req = self._search_request
+        if req is None:
+            return
+        self._search_request = None
+        if req is False:
+            if self.search is not None:
+                self.search = None
+                self._message("Search stopped")
+            return
+        if not self._source_tunable:
+            self._message("Search needs a tunable receiver (not an IQ file)")
+            return
+        self.search = SearchController(req, chunk.fs, self.config.spurs, self.config.channels)
+        self._message(f"Searching {req.start_hz / 1e6:.3f}-{req.stop_hz / 1e6:.3f} MHz in "
+                      f"{len(self.search.centers)} step(s)")
+        self._request_tune(self.search.center)
 
     def measure_reference(self, freq_hz: float, seconds: float = 2.0) -> None:
         """Measure a reference carrier at freq_hz (calibration); the answer appears in measure_result."""
