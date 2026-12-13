@@ -577,9 +577,24 @@ class ChannelDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
+        from PySide6.QtWidgets import QScrollArea, QTabWidget
+        from .processing import ProcessingPage, ScanRecordPage
+        main = QWidget()
+        main.setLayout(form)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(main)
+        self.processing = ProcessingPage(cfg)
+        self.scan_rec = ScanRecordPage(cfg)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(scroll, "Channel")
+        self.tabs.addTab(self.processing, "Audio processing")
+        self.tabs.addTab(self.scan_rec, "Scanning && recording")
         lay = QVBoxLayout(self)
-        lay.addLayout(form)
+        lay.addWidget(self.tabs)
         lay.addWidget(buttons)
+        self.resize(560, 720)
         self.mode.currentIndexChanged.connect(self._on_mode)
         self._update_mode_widgets()
 
@@ -665,6 +680,8 @@ class ChannelDialog(QDialog):
         c.record = self.record.isChecked()
         c.hold_time = self.hold.value()
         c.color = clean_color(self._color)
+        self.processing.apply(c)
+        self.scan_rec.apply(c)
         if self._decoders:
             known = {d[0] for d in self._decoders}
             chosen = [self.decoders.item(i).data(Qt.UserRole) for i in range(self.decoders.count())

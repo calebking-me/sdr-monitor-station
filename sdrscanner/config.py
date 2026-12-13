@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import dcs
+from .calibrate import clean_spurs
 
 PROFILE_VERSION = 4
 MAX_PROFILE_BYTES = 5 * 1024 * 1024
@@ -401,6 +402,8 @@ class RadioConfig:
     direct_sampling: str = "off"          # see DIRECT_SAMPLING
     upconverter_hz: float = 0.0           # e.g. 125 MHz for a Ham It Up; 0 = none
     bias_tee: bool = False                # 4.5 V on the antenna input (RTL-SDR Blog dongles)
+    dc_correction: bool = False           # remove the DC spike at the centre of the capture
+    iq_correction: bool = False           # correct I/Q gain and phase imbalance (mirror images)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], warnings: Optional[list[str]] = None) -> "RadioConfig":
@@ -434,6 +437,8 @@ class RadioConfig:
         rc.direct_sampling = ds
         rc.upconverter_hz = fx.num(d.get("upconverter_hz", 0.0), 0.0, 0.0, MAX_UPCONVERTER, "upconverter offset")
         rc.bias_tee = fx.boolean(d.get("bias_tee", False), False, "bias tee")
+        rc.dc_correction = fx.boolean(d.get("dc_correction", False), False, "DC correction")
+        rc.iq_correction = fx.boolean(d.get("iq_correction", False), False, "IQ correction")
         return rc
 
 
@@ -482,6 +487,7 @@ class AppConfig:
     master_mute: bool = False
     tone_prebuffer: bool = True           # play the start of tone-squelched transmissions (adds delay)
     noise_blanker: float = 0.0            # impulse blanker threshold (x median level); 0 = off
+    spurs: list[list[float]] = field(default_factory=list)   # receiver spurs: [Hz, width Hz] (blanked)
     # Problems found while loading (not saved).
     load_warnings: list[str] = field(default_factory=list, repr=False, compare=False)
 
@@ -502,6 +508,7 @@ class AppConfig:
             "master_mute": self.master_mute,
             "tone_prebuffer": self.tone_prebuffer,
             "noise_blanker": self.noise_blanker,
+            "spurs": [list(sp) for sp in self.spurs],
         }
 
     @classmethod
@@ -543,6 +550,7 @@ class AppConfig:
             tone_prebuffer=fx.boolean(d.get("tone_prebuffer", True), True, "tone pre-buffer"),
             noise_blanker=fx.num(d.get("noise_blanker", 0.0), 0.0, 0.0, 50.0, "noise blanker"),
         )
+        cfg.spurs = clean_spurs(d.get("spurs"), fx.warn)
         cfg.groups = _load_groups(d.get("groups", []), {c.id for c in channels}, warnings)
         active = clean_text(d.get("active_group", ""), MAX_GROUP_NAME)
         g = cfg.group(active) if active else None

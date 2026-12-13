@@ -134,6 +134,19 @@ class SettingsDialog(QDialog):
         f.addRow("Direct sampling (HF)", self.direct)
         f.addRow("Upconverter offset", self.upconv)
         f.addRow("", self.bias)
+        self.dcfix = QCheckBox("Remove the DC spike at the centre")
+        self.dcfix.setChecked(r.dc_correction)
+        self.iqfix = QCheckBox("Correct I/Q imbalance (mirror images of strong signals)")
+        self.iqfix.setChecked(r.iq_correction)
+        self.nb = QDoubleSpinBox(decimals=0, minimum=0, maximum=50, singleStep=1, suffix=" × level")
+        self.nb.setSpecialValueText("off")
+        self.nb.setValue(cfg.noise_blanker)
+        self.nb.setToolTip("Blank short impulses (ignition, arcing, switching noise) this many times above "
+                           "the typical signal level, before the channels are separated. 8-15 is a good "
+                           "start; lower blanks more.")
+        f.addRow("", self.dcfix)
+        f.addRow("", self.iqfix)
+        f.addRow("Noise blanker", self.nb)
 
         sc = cfg.scan
         scan = QGroupBox("Scanning (channels too far apart for one tuning)")
@@ -304,6 +317,9 @@ class SettingsDialog(QDialog):
         r.direct_sampling = self.direct.currentData()
         r.upconverter_hz = float(round(self.upconv.value() * 1e6))
         r.bias_tee = self.bias.isChecked()
+        r.dc_correction = self.dcfix.isChecked()
+        r.iq_correction = self.iqfix.isChecked()
+        self.cfg.noise_blanker = self.nb.value()
         after = (r.source, r.device_index, r.tcp_host, r.tcp_port, r.file_path,
                  r.file_center, r.file_rate, r.sample_rate, r.file_loop, r.direct_sampling, r.upconverter_hz)
         return before != after

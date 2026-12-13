@@ -31,6 +31,7 @@ from typing import Callable, Optional
 import numpy as np
 
 from .activity import ActivityEvent, IqRecorder, WavRecorder
+from .calibrate import IqCorrector, measure_peak
 from .chain import NoiseBlanker
 from .audio import AudioManager, pan_gains
 from .config import AppConfig, ChannelConfig
@@ -184,7 +185,11 @@ class Engine:
         # Everything that happens, for loggers, the web API, metrics and service plugins.
         self.bus = EventBus()
         self._nb = NoiseBlanker()
+        self._iqfix = IqCorrector()
         self._status_t = 0.0
+        # Frequency calibration (#8): measure where a reference carrier really appears.
+        self._measure: Optional[dict] = None
+        self.measure_result: Optional[dict] = None
 
     # ----------------------------------------------------------------- control
     @property
@@ -526,6 +531,10 @@ class Engine:
                 if self._scan_on and chunk.seq != self._tune_seq:
                     continue                   # the scanner is moving to another set
 
+            r = self.config.radio
+            if r.dc_correction or r.iq_correction:
+                chunk.samples = self._iqfix.process(chunk.samples, r.dc_correction, r.iq_correction)
+            self._measure_step(chunk)
             nfft = self.spectrum_fft if self.spectrum_fft in SPECTRUM_FFT_SIZES else 2048
             row = spectrum_db(chunk.samples, nfft)
             with self._lock:
@@ -575,7 +584,7 @@ class Engine:
         self._plan = plan
         if tunable and abs(plan.center - chunk.center) > 1:
             self._request_tune(plan.center)
-        bank = ChannelBank(chz, self._with_listen(enabled), old)
+        bank = ChannelBank(chz, self._with_listen(enabled), old, self.config.spurs)
         self._apply_bank(bank, enabled)
         return bank
 
@@ -601,7 +610,7 @@ class Engine:
         if here:
             ids = set(sp.sets[idx].channel_ids)
             chans = [c for c in enabled if c.id in ids]
-        bank = ChannelBank(chz, self._with_listen(chans), old)
+        bank = ChannelBank(chz, self._with_listen(chans), old, self.config.spurs)
         self._apply_bank(bank, enabled, sp)        # statuses first, so a GUI poll never sees sets without them
         prio = {c.id for c in enabled if c.priority}
         self._prio_sets = {i for i, s in enumerate(sp.sets) if prio.intersection(s.channel_ids)}
@@ -1013,6 +1022,41 @@ class Engine:
         for cid in [k for k in self._iq_end if k not in fed]:
             del self._iq_end[cid]
         return frozenset(fed)
+
+    def measure_reference(self, freq_hz: float, seconds: float = 2.0) -> None:
+        """Measure a reference carrier at freq_hz (calibration); the answer appears in measure_result."""
+        self.measure_result = None
+        self._measure = {"freq": float(freq_hz), "need": max(0.5, min(10.0, seconds)), "tap": None, "parts": []}
+
+    def _measure_step(self, chunk: Chunk) -> None:
+        m = self._measure
+        if m is None:
+            return
+        freq = m["freq"]
+        if abs(freq - chunk.center) > chunk.fs / 2 * 0.9:
+            self._measure = None
+            self.measure_result = {"freq": freq, "error": "The reference frequency is outside the current "
+                                   "tuning. Add a channel near it (or listen there) and try again."}
+            return
+        if m["tap"] is None or m["tap"].center != chunk.center:
+            # Wide enough for ±200 ppm (a cheap dongle can be off by 100+ ppm), at least 12 kHz.
+            want = min(chunk.fs / 2, max(12_000.0, 2.5 * 200e-6 * freq))
+            m["tap"], m["parts"] = IqTap(chunk.fs, chunk.center, freq, want), []
+        m["parts"].append(m["tap"].process(chunk.samples))
+        rate = m["tap"].rate
+        if sum(len(p) for p in m["parts"]) / rate < m["need"]:
+            return
+        iq = np.concatenate(m["parts"])[int(0.1 * rate):]          # skip the filter's start-up
+        self._measure = None
+        got = measure_peak(iq, rate, min(0.42 * rate, max(500.0, 200e-6 * freq)))
+        if got is None:
+            self.measure_result = {"freq": freq, "error": "No steady carrier found near the reference "
+                                   "frequency (a station with a constant carrier is needed)."}
+            return
+        off, snr = got
+        self.measure_result = {"freq": freq, "offset_hz": off, "snr_db": snr, "ppm": off / freq * 1e6,
+                               "current_ppm": self.config.radio.ppm,
+                               "suggested_ppm": int(round(self.config.radio.ppm - off / freq * 1e6))}
 
     def _publish_status(self) -> None:
         """About once a second, the receiver's state on the event bus (web API, metrics)."""

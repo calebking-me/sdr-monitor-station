@@ -298,6 +298,10 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&Radio")
         for a in (self.act_start, self.act_settings, self.act_iq, self.act_bias):
             m.addAction(a)
+        m.addAction(A("Calibrate frequency…", self.open_calibration,
+                      tip="Measure and correct the dongle's frequency error against a known carrier"))
+        m.addAction(A("Spurs (birdies)…", self.open_spurs,
+                      tip="Frequencies the receiver itself generates: notched out and ignored by search"))
         m.addSeparator()
         for a in (self.act_scan, self.act_hold, self.act_scan_prev, self.act_scan_next):
             m.addAction(a)
@@ -1674,6 +1678,15 @@ class MainWindow(QMainWindow):
         self._sync_plugin_tabs()
         self.channel_list.refresh_all()
         self.engine.channels_changed()
+
+    def open_calibration(self) -> None:
+        from .calibration import CalibrationDialog
+        CalibrationDialog(self.engine, self.config, self).exec()
+
+    def open_spurs(self) -> None:
+        from .calibration import SpurDialog
+        if SpurDialog(self.config, self.spectrum, self).exec():
+            self.engine.channels_changed()             # rebuild the channel filters with the notches
 
     def open_plugin_folder(self) -> None:
         folder = self.plugins.user_dir or user_plugin_dir()

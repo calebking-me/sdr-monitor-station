@@ -159,13 +159,24 @@ def _frozen(a: np.ndarray) -> np.ndarray:
 
 # Filter designs depend only on the channel rate and are shared by every bank: scanning
 # rebuilds the bank at every retune, so designing them once keeps a retune cheap.
-@lru_cache(maxsize=32)
-def _channel_filter(ntaps: int, cutoff: float, rate: float, nc: int, n: int, shift: float = 0.0) -> np.ndarray:
-    """Channel filter in the frequency domain; `shift` moves the passband (SSB sidebands)."""
+@lru_cache(maxsize=64)
+def _channel_filter(ntaps: int, cutoff: float, rate: float, nc: int, n: int, shift: float = 0.0,
+                    spurs: tuple = ()) -> np.ndarray:
+    """Channel filter in the frequency domain; `shift` moves the passband (SSB sidebands).
+
+    `spurs`: ((offset Hz, width Hz), ...) relative to the channel's frequency, notched out by
+    subtracting a narrow band-pass from the taps, so the filter stays a proper FIR of the
+    same length (zeroing FFT bins would break the overlap-save convolution).
+    """
     taps = signal.firwin(ntaps, cutoff, fs=rate, window=("kaiser", 7.0))
+    k = np.arange(ntaps) - (ntaps - 1) / 2
     if shift:
-        k = np.arange(ntaps) - (ntaps - 1) / 2
         taps = taps * np.exp(2j * np.pi * shift * k / rate)
+    for off, width in spurs:
+        bp = signal.firwin(ntaps, max(width / 2, 2 * rate / ntaps), fs=rate, window=("kaiser", 7.0))
+        bp = bp * np.exp(2j * np.pi * off * k / rate)
+        gain = np.sum(taps * np.exp(-2j * np.pi * off * k / rate))       # the filter's own gain there
+        taps = taps - bp * gain
     return _frozen((sfft.fft(taps, nc) * (nc / n)).astype(np.complex64))
 
 
@@ -282,7 +293,8 @@ class ChannelBank:
     SSB_DECAY_DB_S = 12.0    # ...then let it fall this fast
     SSB_LEVEL_MIN = 3e-5     # most gain (-90 dBFS), so the noise between words isn't blown up
 
-    def __init__(self, chz: Channelizer, cfgs: Sequence[Any], previous: Optional["ChannelBank"] = None):
+    def __init__(self, chz: Channelizer, cfgs: Sequence[Any], previous: Optional["ChannelBank"] = None,
+                 spurs: Sequence = ()):
         self.chz = chz
         n, nc, hop = chz.n, chz.nc, chz.hop_c
         rate = chz.rate
@@ -310,8 +322,11 @@ class ChannelBank:
         ntaps = min(nc - hop - 1, 255) | 1
         H = np.empty((C, nc), dtype=np.complex64)
         for i, c in enumerate(cfgs):
+            lo, hi = c.passband()
+            here = tuple((round(f - (c.frequency + self._fine(c)), 1), float(w)) for f, w in spurs
+                         if lo - w / 2 <= f <= hi + w / 2)
             H[i] = _channel_filter(ntaps, channel_cutoff(c.bandwidth, c.mode), rate, nc, n,
-                                   ssb_shift(c.bandwidth, c.mode))
+                                   ssb_shift(c.bandwidth, c.mode), here)
         self.H = H
         self.scale = np.array([rate / (2 * np.pi * nominal_deviation(c.bandwidth)) for c in cfgs],
                               dtype=np.float32)
