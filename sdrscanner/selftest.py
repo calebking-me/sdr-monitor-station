@@ -137,19 +137,30 @@ def _runner(pm, lp):
     from .plugins.api import INPUT_DISCRIMINATOR
     count = [0]
 
-    def run(samples, mode: str = "FM", settings: dict | None = None) -> list[dict]:
+    def run(samples, mode: str = "FM", settings: dict | None = None, rate: float | None = None,
+            frequency: float | None = None) -> list[dict]:
+        """Feed a test signal. IQ plugins get complex samples at `rate` (default: the plugin's iq_rate)."""
+        from .plugins.api import INPUT_IQ
         count[0] += 1
         if settings:
             pm.set_settings(lp.id, settings)
-        cfg = ChannelConfig(name=f"Self-test {count[0]}", frequency=150e6 + count[0] * 25e3, mode=mode,
-                            decoders=[lp.id])
-        x = np.asarray(samples, dtype=np.float32)
-        disc = lp.cls.input == INPUT_DISCRIMINATOR
+        freq = frequency or 150e6 + count[0] * 25e3
+        cfg = ChannelConfig(name=f"Self-test {count[0]}", frequency=freq, mode=mode, decoders=[lp.id])
         t0 = time.time()
-        for i in range(0, len(x), 2640):
-            b = x[i:i + 2640]
-            pm.feed(cfg, b if disc else None, None if disc else b, t0 + i / 48_000, -40.0, True)
-            _wait_for_plugins(pm, 32)
+        if lp.cls.input == INPUT_IQ:
+            x = np.asarray(samples, dtype=np.complex64)
+            fs = float(rate or lp.cls.iq_rate or 2_400_000.0)
+            step = max(1024, int(fs * 0.055))
+            for i in range(0, len(x), step):
+                pm.feed_iq(cfg, {float(lp.cls.iq_rate): (x[i:i + step], fs, freq)}, t0 + i / fs, -40.0, True)
+                _wait_for_plugins(pm, 32)
+        else:
+            x = np.asarray(samples, dtype=np.float32)
+            disc = lp.cls.input == INPUT_DISCRIMINATOR
+            for i in range(0, len(x), 2640):
+                b = x[i:i + 2640]
+                pm.feed(cfg, b if disc else None, None if disc else b, t0 + i / 48_000, -40.0, True)
+                _wait_for_plugins(pm, 32)
         pm.channels_now(set())              # the channel ends: the plugin finishes what it was decoding
         if not pm.wait_idle(lp.id):
             raise RuntimeError(f"{lp.name} did not finish")
