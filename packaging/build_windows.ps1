@@ -60,6 +60,34 @@ if (-not $SkipSelfTest) {
     if ($p.ExitCode -ne 0) { throw "Self-test failed (exit code $($p.ExitCode))" }
 }
 
+if (-not $SkipSelfTest) {
+    # The self-test runs with user settings switched off. Also start the program the way a user does
+    # (real window, settings folder, plugins, database) in a scratch settings folder, and make sure
+    # it is still running after 20 seconds.
+    Write-Host "Launch test"
+    $appdata = Join-Path $root "dist\launch-test-appdata"
+    if (Test-Path $appdata) { Remove-Item $appdata -Recurse -Force }
+    New-Item -ItemType Directory -Path $appdata | Out-Null
+    $oldAppData = $env:APPDATA
+    $env:APPDATA = $appdata
+    $p = Start-Process -FilePath $exe -PassThru
+    Start-Sleep -Seconds 20
+    $env:APPDATA = $oldAppData
+    $alive = -not $p.HasExited
+    $logs = Join-Path $appdata "SDRScanner"
+    foreach ($f in "crash.txt", "crash-native.txt", "log.txt") {
+        $path = Join-Path $logs $f
+        if ((Test-Path $path) -and (Get-Item $path).Length -gt 0) { Write-Host "--- $f"; Get-Content $path }
+    }
+    if ($alive) {
+        Stop-Process -Id $p.Id -Force
+        Write-Host "The program started and was still running after 20 s"
+    } else {
+        throw "The program exited during start-up (exit code $($p.ExitCode))"
+    }
+    if (Test-Path (Join-Path $logs "crash.txt")) { throw "The program reported an error during start-up" }
+}
+
 $zip = Join-Path $root "dist\SDRScanner-$version-win64.zip"
 if (Test-Path $zip) { Remove-Item $zip }
 Compress-Archive -Path $payload -DestinationPath $zip

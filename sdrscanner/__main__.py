@@ -11,6 +11,21 @@ from . import __version__
 
 
 def main(argv=None) -> int:
+    from .crashlog import install
+    install()
+    try:
+        return _main(argv)
+    except SystemExit:
+        raise
+    except BaseException:
+        import traceback
+        from .crashlog import show, write_report
+        text = traceback.format_exc()
+        show(text, write_report(text))
+        raise
+
+
+def _main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="sdrscanner",
                                      description="Multi-channel FM/AM voice scanner for RTL-SDR")
     parser.add_argument("profile", nargs="?", help="channel profile (.json) to load")
