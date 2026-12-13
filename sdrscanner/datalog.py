@@ -119,6 +119,18 @@ class DataLog:
         with self._lock:
             self._db.close()
 
+    def prune(self, days: float) -> int:
+        """Delete rows older than `days` (0 = keep everything). Returns the number deleted."""
+        if days <= 0:
+            return 0
+        cut = time.time() - days * 86400
+        n = 0
+        with self._lock:
+            for table, col in (("activity", "start"), ("decodes", "time"), ("alerts", "time"),
+                               ("positions", "time")):
+                n += self._db.execute(f"DELETE FROM {table} WHERE {col} < ?", (cut,)).rowcount
+        return n
+
     # ------------------------------------------------------------------ reading
     def _rows(self, sql: str, args: tuple = ()) -> list[tuple]:
         with self._lock:

@@ -84,14 +84,16 @@ class HubDialog(QDialog):
         if not rows:
             return
         e = self.entries[rows[0].row()]
-        text = (f"Install {e.name} {e.version}?\n\nFrom: {e.url}\nSHA-256: {e.sha256}\n"
+        folder = self.manager.user_dir or user_plugin_dir()
+        exists = (folder / f"{e.id}.py").exists() or (folder / e.id).exists()
+        text = ((f"A plugin called '{e.id}' is already installed; it will be REPLACED.\n\n" if exists else "") +
+                f"Install {e.name} {e.version}?\n\nFrom: {e.url}\nSHA-256: {e.sha256}\n"
                 f"Declares that it uses: {', '.join(e.permissions) or 'nothing special'}\n\n"
                 "A plugin runs with this program's rights. Only install plugins from people you trust.")
         box = QMessageBox(QMessageBox.Question, "Install plugin", text, QMessageBox.Yes | QMessageBox.No, self)
         box.setTextFormat(Qt.PlainText)
         if box.exec() != QMessageBox.Yes:
             return
-        folder = self.manager.user_dir or user_plugin_dir()
         builtin = tuple(lp.id for lp in self.manager.plugins() if lp.builtin)
         try:
             install(e, folder, builtin_ids=builtin)

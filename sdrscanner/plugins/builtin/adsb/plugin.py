@@ -23,6 +23,7 @@ FS4 = 4_000_000.0
 PRE_HI = np.array([0, 1, 4, 5, 14, 15, 18, 19])
 PRE_LO = np.array([2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17])
 MSG_SAMPLES = 32 + 112 * 4
+MAX_CANDIDATES = 3000          # preambles tried per block (bounds the CPU spent on noise)
 
 
 class _Aircraft:
@@ -94,6 +95,9 @@ class AdsbPlugin(Plugin):
         hi = sum(m[k:k + n] for k in PRE_HI) / len(PRE_HI)
         lo = sum(m[k:k + n] for k in PRE_LO) / len(PRE_LO)
         cand = np.flatnonzero(hi > self._thr * (lo + 1e-6))
+        if len(cand) > MAX_CANDIDATES:                  # a very noisy capture: try the strongest only
+            score = (hi - lo)[cand]
+            cand = np.sort(cand[np.argsort(score)[-MAX_CANDIDATES:]])
         i_last = -MSG_SAMPLES
         for i in cand:
             if i < i_last + 4:

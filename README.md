@@ -79,9 +79,62 @@ steps between sets of channels and stops wherever something is heard.
 - **Update check.** Optionally checks GitHub for a newer release at start-up
   (off with one click; nothing about you or your computer is sent).
 
-Out of scope: P25, NXDN and D-STAR, trunking, broadcast FM and transmit. DMR
-calls are decoded, but DMR voice audio needs a separate decoder program (see
-[DMR](#dmr)); encrypted voice is flagged, never decrypted.
+### New in 0.8
+
+- **Cleaner audio.** Per-channel noise reduction (audio and IF), automatic and
+  manual notches, a 3-band equaliser, loudness levelling, a voice-only squelch and
+  an impulse noise blanker (Channel dialog > Audio processing; Radio settings).
+- **Calibration.** Radio > Calibrate frequency measures your dongle's PPM error
+  against a known carrier; DC-spike and IQ-imbalance correction; Radio > Spurs
+  notches the dongle's own birdies.
+- **Search** a frequency range for activity (Search tab) and turn finds into
+  channels; **lock-outs** (permanent or until restart); **scan weighting**
+  (check some channels every Nth pass, per-channel dwell); a time-of-day
+  **schedule** (Radio > Schedule).
+- **Recording and audio.** FLAC/Ogg/Opus recordings, retention by age or size,
+  pre-roll and post-roll, record only when a tone or a decoder was heard,
+  **instant replay** (Ctrl+R), streaming to UDP, RTP or Icecast, and speech
+  **transcription** (optional faster-whisper or Vosk) - see File > Preferences.
+- **Data.** An activity and decode database with a **Statistics** tab (busiest
+  hours, per channel and talkgroup), a **Map** of everything that reports a
+  position (OpenStreetMap tiles only if you turn them on), offline country
+  look-ups for aircraft, ships and call signs, and Prometheus `/metrics`.
+- **Remote control.** A local **web UI and REST/WebSocket API** (off by default,
+  token required, this computer only unless you allow others) and a
+  **headless mode**: `SDRScanner --headless` runs without a window (the address
+  and token are printed and written to `headless.txt` in the settings folder).
+- **Alerts out** to MQTT, webhooks, Telegram or e-mail (Preferences > Alerts).
+- **More sources.** SoapySDR devices (Airspy, HackRF, SDRplay, LimeSDR... when
+  SoapySDR is installed), SpyServer, KiwiSDR, and **several receivers at once**
+  (Radio > Extra receivers): channels are shared out by frequency.
+- **Trunking.** DMR Tier III voice grants are followed on temporary channels
+  (DMR decoder settings: follow + channel plan); a **talkgroup list** with names,
+  priorities, recording, output device, receiver and lock-out, CSV import
+  (RadioReference exports), and unknown talkgroups logged
+  (Radio > Talkgroups & trunking).
+- **New decoders:** APRS, AIS (ships), ADS-B (aircraft, needs 2 MS/s at
+  1090 MHz), maritime DSC (VHF and HF), DTMF / 5-tone / SELCAL, RDS (broadcast
+  FM station name and radio text), a P25 / NXDN / dPMR identifier (P25 NAC and
+  frame types), a TETRA / VDL2 identifier, FLEX sync detection, an ISM-band OOK
+  analyzer, and **Signal average** - the average level of a channel over a
+  period you choose, with peak, minimum, best-so-far and an aiming tone, for
+  pointing antennas.
+- **Interface.** High-contrast theme, text size, S-meter, bookmarks shown on the
+  spectrum, panels that pop out into their own windows, spectrum image export,
+  translation support.
+- **Plugins.** A plugin hub (install from an index you choose, checked against
+  its SHA-256), reload after editing, an option to run a plugin in its own
+  process, and plugins' declared permissions shown before you turn them on.
+- **Builds** for Linux (AppImage) and macOS from CI, besides Windows.
+
+What the new decoders don't do: P25, NXDN, dPMR, TETRA and VDL2 are identified,
+not decoded (no voice, no messages); FLEX page contents and specific ISM sensor
+formats are not decoded yet; Capacity Plus is recognised but not followed.
+Nothing is ever decrypted, and the program never transmits.
+
+Out of scope: D-STAR, encrypted traffic and transmit. DMR calls are decoded,
+but DMR voice audio needs a separate decoder program (see [DMR](#dmr));
+encrypted voice is flagged, never decrypted.
 
 ---
 
@@ -1036,7 +1089,8 @@ people, so they are treated as untrusted input:
 - **DLLs.** A user-supplied `librtlsdr` is only loaded from the application's
   own folder, never the current directory.
 - **No code execution from data.** The program never runs shell commands and
-  never evaluates or unpickles data. The one program it can start is the DMR
+  never evaluates or unpickles data (the only pickled data is what passes between
+  the program and a plugin you chose to run in its own process). The one program it can start is the DMR
   voice decoder you enter yourself, run without a shell.
 - **Plugins** are code, and run with your rights. They are only loaded from your
   own plugin folder, and new ones start turned off. Plugin settings (including
@@ -1048,7 +1102,35 @@ people, so they are treated as untrusted input:
   The release tag is validated and passed through environment variables, never
   inlined into scripts.
 
-Still worth knowing: rtl_tcp is an unauthenticated plain-TCP protocol. A shared
+- **Network features are yours, not a profile's.** Everything that sends data
+  off the computer, listens for connections or deletes files - streams, alerts,
+  the web API, recording clean-up, map tiles, the plugin index - is set in your
+  own preferences (`prefs.json`, readable only by you), never in a profile
+  someone gives you, and all of it is off until you turn it on.
+- **Web API.** Listens on 127.0.0.1 unless you allow other computers; every call
+  needs the access token (compared in constant time; repeated wrong tokens are
+  refused for a minute); the Host header must name this computer while it is
+  local-only (stops DNS rebinding) and cross-origin requests are refused; the
+  web page uses a strict Content-Security-Policy and shows all data as plain
+  text; request bodies, WebSocket frames and connections are limited; controls
+  are checked against a fixed list. It is plain HTTP: allowing other computers
+  is for networks you trust (or put it behind an HTTPS proxy).
+- **Alerts.** Webhooks need https (plain http only to this computer or the local
+  network) and never follow redirects; e-mail uses TLS and refuses to send a
+  password without it.
+- **Plugin hub.** https only, size limits, the SHA-256 from the index must
+  match, archives are unpacked safely (no paths outside the plugin folder, no
+  links, only expected file types), built-in plugin names can't be replaced, and
+  you confirm each install, seeing where it comes from and what it declares.
+- **Decoded data is untrusted.** Text from the air (APRS comments, ship names,
+  RDS text, talker aliases...) is length-limited and shown as plain text;
+  decoders bound the work and memory a hostile or noisy signal can cause.
+- **Out-of-process plugins** protect the program from a plugin that crashes or
+  hangs; they are not a security sandbox.
+
+Still worth knowing: rtl_tcp is an unauthenticated plain-TCP protocol, and a
+shared profile can point the source (rtl_tcp, SpyServer, KiwiSDR, SoapyRemote)
+at someone else's server. A shared
 profile can set a recordings folder, and recordings (`.wav`/`.sigmf-*` files)
 are then written there.
 

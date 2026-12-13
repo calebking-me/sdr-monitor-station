@@ -125,9 +125,13 @@ class UserPrefs:
         p = path or self.path()
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
         try:
-            os.chmod(tmp, 0o600)                 # may hold stream / alert passwords
+            tmp.unlink()
         except OSError:
             pass
+        # Created readable by this user only from the start: it may hold stream / alert passwords and
+        # the web API token.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(self.to_dict(), indent=2))
         os.replace(tmp, p)

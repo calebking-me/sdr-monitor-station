@@ -343,7 +343,9 @@ class _Handler(BaseHTTPRequestHandler):
             return False
         auth = self.headers.get("Authorization", "")
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else None
-        if token is None:
+        if token is None and urlsplit(self.path).path == "/api/events":
+            # Only the WebSocket may carry the token in its URL (browsers can't give it headers);
+            # elsewhere it would end up in browser history and proxy logs.
             token = (parse_qs(urlsplit(self.path).query).get("token") or [None])[0]
         if not api.token_ok(token):
             api.failed(addr)

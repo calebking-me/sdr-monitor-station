@@ -70,6 +70,8 @@ class PulseFinder:
         self.gaps: list[int] = []
         self.end_gap = int(end_gap_s * rate)
         self.min_pulse = max(2, int(40e-6 * rate))
+        self.max_pulses = 2048                    # a packet longer than this is noise: start over
+        self.max_pulse = int(0.05 * rate)         # a "pulse" longer than 50 ms is a carrier, not OOK
 
     def push(self, mag: np.ndarray) -> list[tuple[list[int], list[int]]]:
         out = []
@@ -93,11 +95,16 @@ class PulseFinder:
                     if self.run >= self.min_pulse:
                         self.pulses.append(self.run)
                         self.state, self.run = 0, 1
+                        if len(self.pulses) > self.max_pulses:
+                            self.pulses, self.gaps = [], []
                     else:                                   # a noise spike: part of the gap
                         self.state = 0
                         self.run = (self.gaps.pop() if self.gaps else self.end_gap + 1) + self.run
                 else:
                     self.run += 1
+                    if self.run > self.max_pulse:          # a steady carrier: drop the packet
+                        self.pulses, self.gaps = [], []
+                        self.run = self.max_pulse
         return out
 
 

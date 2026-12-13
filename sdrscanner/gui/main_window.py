@@ -1956,6 +1956,13 @@ class MainWindow(QMainWindow):
             return
         self._cleanup_due = now + 3600
         p = self.prefs
+        if self.services.datalog is not None:
+            # The database keeps what the recordings keep, and at most a year.
+            days = min(p.retention_days, 365.0) if p.retention_days > 0 else 365.0
+            try:
+                self.services.datalog.prune(days)
+            except Exception:
+                pass
         if p.retention_days <= 0 and p.retention_gb <= 0:
             return
         from ..activity import cleanup_recordings
