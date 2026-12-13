@@ -344,6 +344,11 @@ class Engine:
         snap.iq_recording = str(rec.path) if rec else None
         return snap
 
+    def status_snapshot(self) -> dict[str, ChannelStatus]:
+        """Copies of the latest per-channel status without consuming anything (any thread)."""
+        with self._lock:
+            return {k: ChannelStatus(**vars(v)) for k, v in self._status.items()}
+
     def history_snapshot(self) -> list[tuple[str, float, Optional[float]]]:
         with self._history_lock:
             return list(self.history)

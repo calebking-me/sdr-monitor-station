@@ -119,6 +119,14 @@ class MainWindow(QMainWindow):
         if persist_view:
             self.streams.configure(self.prefs.streams)
         self._cleanup_due = 0.0
+        from ..services import Services
+        self.services = Services(self.engine, lambda: self.config, self.plugins,
+                                 report=lambda text: self.engine._message(text), apply=self._remote_control)
+        if persist_view:
+            if self.prefs.data_log:
+                self.services.open_log(self.config.effective_recordings_dir())
+            if self.services.configure(self.prefs):
+                self._save_prefs()
         self.engine.spectrum_fft = self.view.fft_size
         self.events: list[ActivityEvent] = []
         self._last_band = None
@@ -500,6 +508,16 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(log_box, "Activity log")
         self.tabs.addTab(self.search_panel, "Search")
         self.tabs.addTab(self.messages, "Messages")
+        from .mapview import MapPanel
+        from .stats import StatsPanel
+        from ..config import user_config_dir
+        self.map_panel = MapPanel(self.plugins.positions_snapshot, lambda: self.prefs.map_tiles,
+                                  lambda: self.prefs.lookups_online, user_config_dir() / "tiles",
+                                  f"SDRScanner/{__version__}")
+        self.stats_panel = StatsPanel(lambda: self.services.datalog)
+        self.tabs.addTab(self.map_panel, "Map")
+        self.tabs.addTab(self.stats_panel, "Statistics")
+        self.tabs.currentChanged.connect(self._tab_changed)
 
         self.main_split = QSplitter(Qt.Vertical)
         self.main_split.addWidget(self.spec_box)
@@ -1669,6 +1687,12 @@ class MainWindow(QMainWindow):
             self.spectrum.set_band(*band)
 
     def _slow_tick(self) -> None:
+        self.services.tick()
+        w = self.tabs.currentWidget()
+        if w is self.map_panel:
+            self.map_panel.refresh(self.plugins.position_seq)
+        elif w is self.stats_panel:
+            self.stats_panel.refresh(force=False)
         self._refresh_timeline()
         self._refresh_temp_mutes()
         self._refresh_search()
@@ -1722,7 +1746,64 @@ class MainWindow(QMainWindow):
         self._cleanup_due = 0.0
 
     def _apply_prefs_extra(self) -> None:
-        """Hook for preferences handled elsewhere (alerts, web API...)."""
+        """Alerts, web API and the activity database."""
+        if self.prefs.data_log and self._persist_view:
+            self.services.open_log(self.config.effective_recordings_dir())
+        elif not self.prefs.data_log and self.services.datalog is not None:
+            self.services.datalog.close()
+            self.services.datalog = None
+        self.services.configure(self.prefs)
+        self.map_panel._update_tiles()
+
+    def _save_prefs(self) -> None:
+        if not self._persist_view:
+            return
+        try:
+            self.prefs.save()
+        except OSError as e:
+            self.messages.appendPlainText(f"Could not save the preferences: {e}")
+
+    def _tab_changed(self, index: int) -> None:
+        w = self.tabs.widget(index)
+        if w is self.stats_panel:
+            self.stats_panel.refresh()
+        elif w is self.map_panel:
+            self.map_panel.refresh(self.plugins.position_seq)
+            self.map_panel._update_tiles()
+
+    def _remote_control(self, action: str, args: dict) -> None:
+        """A control from the web API (#44), applied through the window's own actions."""
+        if action == "start":
+            if not self.engine.running:
+                self.toggle_running()
+        elif action == "stop":
+            if self.engine.running:
+                self.toggle_running()
+        elif action == "channel":
+            ch = self.config.channel(args["id"])
+            if ch is None:
+                return
+            for key in ("enabled", "mute", "solo", "record", "volume"):
+                if key in args:
+                    setattr(ch, key, args[key])
+            if "lockout" in args:
+                self.set_lockout([ch.id], "permanent" if args["lockout"] else None)
+            self.channel_list.refresh_all()
+            self._channels_changed()
+        elif action == "listen":
+            if args.get("mode"):            # listen_at keeps the current listen mode
+                self._listen_cfg = ChannelConfig(name="Listen", frequency=args["frequency"], mode=args["mode"])
+            self.listen_at(args["frequency"])
+        elif action == "stop_listen":
+            self.stop_listening()
+        elif action == "scan_step":
+            self.scan_step(args["step"])
+        elif action == "scan_hold":
+            self.set_scan_hold(args["on"])
+        elif action == "mute_all":
+            self.set_master_mute(args["on"])
+        elif action == "replay":
+            self.replay(args["id"], args["seconds"])
 
     def _maybe_cleanup(self) -> None:
         now = time.time()
@@ -2083,6 +2164,7 @@ class MainWindow(QMainWindow):
         self.engine.stop()
         self.streams.stop()
         self.plugins.shutdown()
+        self.services.close()
         if self._autosave:
             try:
                 save_profile(self.config, last_profile_path())

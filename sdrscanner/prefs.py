@@ -79,6 +79,7 @@ class UserPrefs:
     api: dict = field(default_factory=dict)           # web API / headless server (see webapi.py)
     lookups_online: bool = False                      # allow online lookups (see lookups.py)
     map_tiles: bool = False                           # fetch OpenStreetMap tiles for the map
+    data_log: bool = True                             # activity / decode database (see datalog.py)
 
     @classmethod
     def path(cls) -> Path:
@@ -100,6 +101,7 @@ class UserPrefs:
         p.api = d.get("api") if isinstance(d.get("api"), dict) else {}
         p.lookups_online = d.get("lookups_online") is True
         p.map_tiles = d.get("map_tiles") is True
+        p.data_log = d.get("data_log", True) is not False
         return p
 
     def to_dict(self) -> dict:

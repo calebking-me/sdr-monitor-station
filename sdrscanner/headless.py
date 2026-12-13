@@ -1,0 +1,114 @@
+"""Headless mode (#45): run the receiver without a window, controlled through the web UI / API.
+
+    python -m sdrscanner --headless [profile.json] [--port 8765] [--allow-remote]
+
+The web API is switched on for this run (on this computer only unless
+--allow-remote is given). The access token is kept in the per-user preferences
+and printed at start-up; open the printed address in a browser and paste it.
+"""
+
+from __future__ import annotations
+
+import signal
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+from .config import AppConfig, last_profile_path, load_profile, save_profile
+
+
+def run(profile: Optional[str] = None, port: Optional[int] = None, allow_remote: bool = False,
+        iq: Optional[str] = None, seconds: float = 0.0, plugins=None) -> int:
+    from .engine import Engine
+    from .plugins.manager import PluginManager, PluginStore, plugin_search_dirs, user_plugin_dir
+    from .prefs import UserPrefs
+    from .services import Services, apply_to_engine
+    from .streaming import StreamHub
+
+    cfg = AppConfig()
+    source = Path(profile) if profile else last_profile_path()
+    if source.exists():
+        cfg = load_profile(source)
+    if iq:
+        from .config import SOURCE_FILE
+        cfg.radio.source = SOURCE_FILE
+        cfg.radio.file_path = str(Path(iq).resolve())
+        cfg.radio.file_center = cfg.radio.file_rate = 0.0
+    prefs = UserPrefs.load()
+    api = dict(prefs.api)
+    api["enabled"] = True
+    if port:
+        api["port"] = port
+    if allow_remote:
+        api["allow_remote"] = True
+    prefs.api = api
+
+    engine = Engine(cfg)
+    if plugins is None:
+        plugins = PluginManager(PluginStore(), user_dir=user_plugin_dir(), user_dirs=plugin_search_dirs(),
+                                recordings_dir=lambda: Path(cfg.effective_recordings_dir()), entry_points=True)
+        plugins.discover()
+    engine.plugins = plugins
+    plugins.attach_bus(engine.bus)
+    engine.prefs = prefs
+    engine.replay.seconds = prefs.replay_seconds
+    streams = StreamHub(lambda text: print(text, flush=True))
+    streams.configure(prefs.streams)
+    engine.streams = streams
+
+    lock = threading.Lock()
+
+    def apply(action: str, args: dict) -> None:
+        with lock:
+            apply_to_engine(engine, cfg, action, args)
+
+    services = Services(engine, lambda: cfg, plugins, report=lambda t: print(t, flush=True), apply=apply)
+    services.open_log(Path(cfg.effective_recordings_dir()))
+    if services.configure(prefs):
+        stored = UserPrefs.load()             # save only the new token, not this run's port/remote overrides
+        stored.api = dict(stored.api, token=prefs.api["token"])
+        try:
+            stored.save()
+        except OSError:
+            pass
+    if services.api is None:
+        services.close()
+        return 2
+    print(f"SDR Scanner (headless). Web UI: http://127.0.0.1:{services.api.port}/", flush=True)
+    if services.api_settings.allow_remote:
+        from .webapi import local_addresses
+        for a in local_addresses():
+            print(f"  also http://{a}:{services.api.port}/", flush=True)
+    print(f"Access token: {services.api_settings.token}", flush=True)
+    print("Press Ctrl+C to stop.", flush=True)
+
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, lambda *_: stop.set())
+        except (ValueError, OSError):        # not the main thread (tests)
+            pass
+    engine.start()
+    end = time.time() + seconds if seconds > 0 else None
+    try:
+        while not stop.is_set() and (end is None or time.time() < end):
+            services.tick()
+            for line in engine.poll().messages:
+                print(line, flush=True)
+            for text in plugins.take_messages():
+                print(text, flush=True)
+            for src, text in plugins.take_alerts():
+                print(f"ALERT {src}: {text}", flush=True)
+            stop.wait(0.2)
+    finally:
+        engine.stop()
+        streams.stop()
+        plugins.shutdown()
+        services.close()
+        if not profile:
+            try:
+                save_profile(cfg, last_profile_path())
+            except OSError:
+                pass
+    return 0

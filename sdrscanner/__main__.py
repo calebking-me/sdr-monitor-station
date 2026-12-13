@@ -20,6 +20,11 @@ def main(argv=None) -> int:
     parser.add_argument("--self-test", nargs="?", const="", metavar="REPORT",
                         help="check the installation (DSP, audio, librtlsdr, GUI) and exit; "
                              "optionally write the report to REPORT")
+    parser.add_argument("--headless", action="store_true",
+                        help="run without a window, controlled from the web UI (see --port, --allow-remote)")
+    parser.add_argument("--port", type=int, help="web UI / API port (headless; default 8765)")
+    parser.add_argument("--allow-remote", action="store_true",
+                        help="headless: accept connections from other computers (token still required)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)
 
@@ -29,6 +34,9 @@ def main(argv=None) -> int:
     if args.self_test is not None:
         from .selftest import run
         return run(args.self_test or None)
+    if args.headless:
+        from .headless import run as run_headless
+        return run_headless(args.profile, args.port, args.allow_remote, args.iq)
     from PySide6.QtWidgets import QApplication
 
     from .config import SOURCE_FILE, AppConfig, last_profile_path, load_profile
