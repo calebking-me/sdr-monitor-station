@@ -26,12 +26,19 @@ try:
 except Exception as e:  # pyrtlsdrlib is optional: users can drop in their own DLL
     print(f"WARNING: pyrtlsdrlib not bundled ({e})")
 
+# libsndfile (FLAC / Ogg / Opus recordings and Icecast streams) ships inside the soundfile wheel.
+try:
+    datas += collect_data_files("_soundfile_data")
+except Exception as e:  # without it recordings fall back to WAV
+    print(f"WARNING: libsndfile not bundled ({e})")
+
 hiddenimports = [
     "rtlsdr", "rtlsdr.librtlsdr",
     "pyrtlsdrlib", "pyrtlsdrlib.lib", "pyrtlsdrlib.lib.custom_build", "pyrtlsdrlib.platform",
     "scipy.signal", "scipy.fft", "scipy.io.wavfile",
     "sdrscanner.tools.gen_iq", "sdrscanner.tools.sim_source",     # used by --self-test
     "sdrscanner.update",                                          # loaded lazily by the update check
+    "soundfile", "_soundfile_data",
     # Built-in decoder plugins (loaded when the program starts), one package each.
     "sdrscanner.plugins.builtin",
     "sdrscanner.plugins.builtin.pocsag", "sdrscanner.plugins.builtin.pocsag.plugin",
@@ -49,6 +56,8 @@ hiddenimports = [
     "sdrscanner.plugins.builtin.atis.receiver", "sdrscanner.plugins.builtin.atis.signal",
     "sdrscanner.plugins.builtin.snr", "sdrscanner.plugins.builtin.snr.plugin",
     "sdrscanner.plugins.builtin.snr.panel",
+    "sdrscanner.plugins.builtin.transcribe",
+    "sdrscanner.plugins.builtin.transcribe.plugin",
     # Standard library modules the program itself doesn't use but users' plugins (.py files in the
     # plugin folder) may want: saving, databases, network alerts, e-mail.
     "json", "csv", "sqlite3", "wave", "statistics", "zipfile", "xml.etree.ElementTree", "logging",

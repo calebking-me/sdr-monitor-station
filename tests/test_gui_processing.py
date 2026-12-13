@@ -100,3 +100,25 @@ def test_spur_dialog_learns_and_saves(app):
     assert d.table.rowCount() == 1
     d.accept()
     assert len(cfg.spurs) == 1 and abs(cfg.spurs[0][0] - (145.0 + 500.5 * 2.4 / 2048) * 1e6) < 2000
+
+
+def test_prefs_dialog_round_trip(app):
+    from sdrscanner.gui.prefs import PrefsDialog
+    from sdrscanner.prefs import StreamConfig, UserPrefs
+    chans = [ChannelConfig(name="A"), ChannelConfig(name="B")]
+    p = UserPrefs(record_format="flac", retention_days=30, streams=[StreamConfig(name="Feed", host="10.0.0.2")])
+    d = PrefsDialog(p, chans)
+    assert d.fmt.currentData() == "flac" and d.days.value() == 30
+    d.gb.setValue(5)
+    d.replay.setValue(120)
+    ed = d.streams
+    assert ed.name.text() == "Feed" and ed.host.text() == "10.0.0.2"
+    ed.enabled.setChecked(True)
+    ed.kind.setCurrentIndex(ed.kind.findData("rtp"))
+    ed.which.item(1).setSelected(True)
+    ed._add()
+    ed.name.setText("Second")
+    d.apply()
+    assert p.retention_gb == 5 and p.replay_seconds == 120
+    assert [s.name for s in p.streams] == ["Feed", "Second"]
+    assert p.streams[0].enabled and p.streams[0].kind == "rtp" and p.streams[0].channels == [chans[1].id]

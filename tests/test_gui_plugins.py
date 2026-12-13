@@ -10,6 +10,9 @@ pytest.importorskip("PySide6.QtWidgets", reason="Qt libraries not available")
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+from sdrscanner.plugins.builtin import BUILTIN_PLUGINS  # noqa: E402
+
+BUILTIN_IDS = {c.id for c in BUILTIN_PLUGINS}
 from sdrscanner.config import AppConfig, ChannelConfig  # noqa: E402
 from sdrscanner.plugins.builtin import PocsagPlugin  # noqa: E402
 from sdrscanner.plugins.manager import PluginManager, PluginStore  # noqa: E402
@@ -52,10 +55,10 @@ def test_menu_and_a_tab_per_builtin_decoder(window):
     win = window()
     assert menu_texts(win, "Plugins") == ["Plugins…", "Open plugin folder"]
     names = tab_names(win)
-    for name in ("POCSAG", "Morse (CW)", "DMR", "ACARS", "ATIS", "Signal / SNR"):
+    for name in [c.name for c in BUILTIN_PLUGINS if c.columns or c.id == "snr"]:
         assert name in names
     assert names.index("POCSAG") > names.index("Messages")          # after the program's own tabs
-    assert {lp.id for lp in win.plugins.enabled_plugins()} == {"pocsag", "cw", "dmr", "acars", "atis", "snr"}
+    assert {lp.id for lp in win.plugins.enabled_plugins()} == BUILTIN_IDS
 
 
 def test_plugins_dialog_turns_a_plugin_off_and_on(window):
@@ -64,7 +67,7 @@ def test_plugins_dialog_turns_a_plugin_off_and_on(window):
     dlg = PluginsDialog(win.plugins, win.open_plugin_folder, win)
     dlg.pluginsChanged.connect(win._plugins_changed)
     rows = {dlg.table.item(r, 1).text(): r for r in range(dlg.table.rowCount())}
-    assert set(rows) == {"POCSAG", "Morse (CW)", "DMR", "ACARS", "ATIS", "Signal / SNR"}
+    assert set(rows) == {c.name for c in BUILTIN_PLUGINS}
     assert dlg.table.item(rows["POCSAG"], 3).text() == "built-in"
     assert dlg.table.item(rows["POCSAG"], 4).text() == "on"
     assert not dlg.problems.isVisibleTo(dlg)
@@ -89,7 +92,7 @@ def test_channel_dialog_and_menu_attach_decoders(window):
     cid = win.config.channels[0].id
     dlg = ChannelDialog(win.config.channels[0], win, "Edit", win.config.groups, win._decoder_choices())
     items = {dlg.decoders.item(i).data(Qt.UserRole): dlg.decoders.item(i) for i in range(dlg.decoders.count())}
-    assert set(items) == {"pocsag", "cw", "dmr", "acars", "atis", "snr"}
+    assert set(items) == BUILTIN_IDS
     assert "FM channels" in items["pocsag"].text() and "FM channels" not in items["cw"].text()
     items["pocsag"].setCheckState(Qt.Checked)
     dlg.apply()

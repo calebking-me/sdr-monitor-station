@@ -194,3 +194,14 @@ def pan_gains(pan: float) -> tuple[float, float]:
     """Balance law: centre = full level on both sides, fading one side out."""
     pan = max(-1.0, min(1.0, pan))
     return min(1.0, 1.0 - pan), min(1.0, 1.0 + pan)
+
+
+def play_once(audio: np.ndarray, device_key: str = "") -> bool:
+    """Play a mono 48 kHz clip on a device without the receiver running (instant replay)."""
+    if sd is None or not len(audio):
+        return False
+    try:
+        sd.play(np.asarray(audio, dtype=np.float32), AUDIO_RATE, device=resolve_device(device_key))
+        return True
+    except Exception:
+        return False

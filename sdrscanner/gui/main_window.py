@@ -108,6 +108,17 @@ class MainWindow(QMainWindow):
         self.engine = Engine(config)
         self.engine.plugins = self.plugins
         self.plugins.attach_bus(self.engine.bus)
+        # Per-user preferences (recording, replay, streams...): never from profiles; not in tests.
+        from ..prefs import UserPrefs
+        from ..streaming import StreamHub
+        self.prefs = UserPrefs.load() if persist_view else UserPrefs()
+        self.engine.prefs = self.prefs
+        self.engine.replay.seconds = self.prefs.replay_seconds
+        self.streams = StreamHub(lambda text: self.engine._message(text))
+        self.engine.streams = self.streams
+        if persist_view:
+            self.streams.configure(self.prefs.streams)
+        self._cleanup_due = 0.0
         self.engine.spectrum_fft = self.view.fft_size
         self.events: list[ActivityEvent] = []
         self._last_band = None
@@ -209,13 +220,16 @@ class MainWindow(QMainWindow):
                                tip="Go to the previous scan set now (Shift+F8)")
         self.act_scan_next = A("⏭ Next set", lambda: self.scan_step(1), "F8",
                                tip="Go to the next scan set now (F8)")
+        self.act_replay = A("⟲ Replay", lambda: self.replay(None), "Ctrl+R",
+                            tip="Play the last 30 seconds of the most recently active channel again (Ctrl+R)")
 
         tb = QToolBar("Main")
         tb.setObjectName("main_toolbar")
         tb.setMovable(False)
         self.toolbar = tb
         self.addToolBar(tb)
-        for a in (self.act_start, self.act_add, self.act_presets, self.act_import, self.act_settings, self.act_iq):
+        for a in (self.act_start, self.act_add, self.act_presets, self.act_import, self.act_settings, self.act_iq,
+                  self.act_replay):
             tb.addAction(a)
         tb.addSeparator()
         tb.addWidget(QLabel(" Monitor: "))
@@ -277,6 +291,9 @@ class MainWindow(QMainWindow):
         m.addAction(self.act_export_ch)
         m.addAction(A("Export activity &log (CSV)…", self.export_log))
         m.addAction(A("Open recordings folder", self.open_recordings_folder))
+        m.addSeparator()
+        m.addAction(A("Preferences…", self.open_prefs,
+                      tip="Recording format and clean-up, instant replay, audio streams, alerts, web access"))
         m.addSeparator()
         m.addAction(A("E&xit", self.close, "Ctrl+Q"))
 
@@ -1198,6 +1215,8 @@ class MainWindow(QMainWindow):
             label = f"DCS {st.dcs}" if st.dcs else f"CTCSS {st.tone:.1f}"
             menu.addAction(f"Use detected {label} as tone squelch", lambda: self.learn_tone(cid))
         menu.addAction("Set squelch from noise floor", lambda: self.auto_squelch(ids))
+        menu.addAction("Replay last 30 s", lambda: self.replay(cid))
+        menu.addAction("Save last 60 s as WAV…", lambda: self.save_replay(cid))
         choices = self._decoder_choices()
         if choices:
             sub = menu.addMenu("Decoders")
@@ -1654,6 +1673,7 @@ class MainWindow(QMainWindow):
         self._refresh_temp_mutes()
         self._refresh_search()
         self._schedule_tick()
+        self._maybe_cleanup()
 
     # ---------------------------------------------------------------- search (#13, #14)
     def start_search(self, settings) -> None:
@@ -1683,6 +1703,68 @@ class MainWindow(QMainWindow):
             self.messages.appendPlainText(f"Added a channel at {ch.frequency / 1e6:.4f} MHz from the search. "
                                           "Right-click it to set the squelch from the noise floor or use a "
                                           "detected CTCSS/DCS tone.")
+
+    # ---------------------------------------------------------------- recording, replay, prefs (#35-#39)
+    def open_prefs(self) -> None:
+        from .prefs import PrefsDialog
+        dlg = PrefsDialog(self.prefs, self.config.channels, self)
+        if not dlg.exec():
+            return
+        dlg.apply()
+        self.engine.replay.seconds = self.prefs.replay_seconds
+        self.streams.configure(self.prefs.streams)
+        self._apply_prefs_extra()
+        if self._persist_view:
+            try:
+                self.prefs.save()
+            except OSError as e:
+                self._notify("Preferences", f"Could not save the preferences:\n{e}", QMessageBox.Warning)
+        self._cleanup_due = 0.0
+
+    def _apply_prefs_extra(self) -> None:
+        """Hook for preferences handled elsewhere (alerts, web API...)."""
+
+    def _maybe_cleanup(self) -> None:
+        now = time.time()
+        if now < self._cleanup_due or not self._persist_view:
+            return
+        self._cleanup_due = now + 3600
+        p = self.prefs
+        if p.retention_days <= 0 and p.retention_gb <= 0:
+            return
+        from ..activity import cleanup_recordings
+        n, freed = cleanup_recordings(self.config.effective_recordings_dir(), p.retention_days, p.retention_gb)
+        if n:
+            self.messages.appendPlainText(f"[{datetime.now():%H:%M:%S}] Recording clean-up: deleted {n} "
+                                          f"old recording(s), {freed / 1e6:.1f} MB")
+
+    def replay(self, cid: Optional[str], seconds: float = 30.0) -> None:
+        got, length = self.engine.replay_now(cid, seconds)
+        ch = self.config.channel(got) if got else None
+        self.statusBar().showMessage(
+            f"Replaying {length:.0f} s of {ch.name}" if ch and length else "Nothing to replay yet", 4000)
+
+    def save_replay(self, cid: str, seconds: float = 60.0) -> None:
+        _, audio = self.engine.replay.take(cid, seconds)
+        ch = self.config.channel(cid)
+        if not len(audio) or ch is None:
+            self._notify("Save replay", "Nothing has been heard on this channel yet.")
+            return
+        from ..activity import safe_filename
+        default = str(self.config.effective_recordings_dir() /
+                      f"replay_{datetime.now():%Y%m%d_%H%M%S}_{safe_filename(ch.name)}.wav")
+        path, _ = QFileDialog.getSaveFileName(self, "Save replay", default, "WAV audio (*.wav)")
+        if not path:
+            return
+        import wave
+        try:
+            with wave.open(path, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(48_000)
+                w.writeframes((audio.clip(-1, 1) * 32767).astype("<i2").tobytes())
+        except OSError as e:
+            self._notify("Save replay", f"Could not save:\n{e}", QMessageBox.Warning)
 
     # ---------------------------------------------------------------- schedule (#17)
     def open_schedule(self) -> None:
@@ -1999,6 +2081,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, ev) -> None:
         self.engine.stop()
+        self.streams.stop()
         self.plugins.shutdown()
         if self._autosave:
             try:

@@ -42,6 +42,7 @@ MAX_SCAN_SETTLE_MS = 1000.0
 DEFAULT_PRIORITY_INTERVAL = 2.0   # s between priority checks while scanning (0 = off)
 MAX_PRIORITY_INTERVAL = 60.0
 MAX_PRE_ROLL = 5.0               # s of pre-/post-roll a recording may keep
+RECORD_TRIGGERS = ("squelch", "tone", "decoder")
 MAX_NOTCHES = 4
 
 SOURCE_RTLSDR = "rtlsdr"
@@ -274,6 +275,7 @@ class ChannelConfig:
     # Recording.
     pre_roll: float = 0.0                 # s of audio from before the squelch opened
     post_roll: float = 0.0                # s kept after it closed
+    record_trigger: str = "squelch"       # keep recordings: always | "tone" decoded | "decoder" output
     id: str = field(default_factory=_new_id)
 
     @classmethod
@@ -345,6 +347,8 @@ class ChannelConfig:
         ch.dwell_s = fx.num(d.get("dwell_s", -1.0), -1.0, -1.0, MAX_SCAN_DWELL, "dwell")
         ch.pre_roll = fx.num(d.get("pre_roll", 0.0), 0.0, 0.0, MAX_PRE_ROLL, "pre-roll")
         ch.post_roll = fx.num(d.get("post_roll", 0.0), 0.0, 0.0, MAX_PRE_ROLL, "post-roll")
+        trig = str(d.get("record_trigger", "squelch"))
+        ch.record_trigger = trig if trig in RECORD_TRIGGERS else "squelch"
         cid = str(d.get("id", "") or "")
         ch.id = cid if _ID_RE.match(cid) else _new_id()
         return ch

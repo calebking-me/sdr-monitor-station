@@ -11,7 +11,8 @@ from .cw import CwPlugin
 from .dmr import DmrPlugin
 from .pocsag import PocsagPlugin
 from .snr import SnrPlugin
+from .transcribe import TranscribePlugin
 
-BUILTIN_PLUGINS = [PocsagPlugin, CwPlugin, DmrPlugin, AcarsPlugin, AtisPlugin, SnrPlugin]
+BUILTIN_PLUGINS = [PocsagPlugin, CwPlugin, DmrPlugin, AcarsPlugin, AtisPlugin, SnrPlugin, TranscribePlugin]
 
-__all__ = ["BUILTIN_PLUGINS", "AcarsPlugin", "AtisPlugin", "CwPlugin", "DmrPlugin", "PocsagPlugin", "SnrPlugin"]
+__all__ = ["BUILTIN_PLUGINS", "AcarsPlugin", "AtisPlugin", "CwPlugin", "DmrPlugin", "PocsagPlugin", "SnrPlugin", "TranscribePlugin"]

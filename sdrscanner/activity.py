@@ -135,6 +135,97 @@ class WavRecorder:
                 pass
 
 
+class SoundFileRecorder:
+    """One transmission as FLAC or Ogg (Vorbis / Opus), 16 kHz mono, via libsndfile (#37)."""
+
+    FORMATS = {"flac": ("FLAC", "PCM_16", ".flac"), "ogg": ("OGG", "VORBIS", ".ogg"),
+               "opus": ("OGG", "OPUS", ".opus")}
+
+    def __init__(self, directory: Path, channel_name: str, frequency: float, start: float, fmt: str):
+        import soundfile as sf
+        container, subtype, suffix = self.FORMATS[fmt]
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.fromtimestamp(start).strftime("%Y%m%d_%H%M%S")
+        stem = f"{stamp}_{safe_filename(channel_name)}_{frequency / 1e6:.4f}MHz"
+        self.path, self._file = _create_exclusive(directory, stem, suffix)
+        self._sf = sf.SoundFile(self._file, "w", RECORD_RATE, 1, format=container, subtype=subtype)
+
+    def write(self, audio: np.ndarray) -> None:
+        self._sf.write(np.clip(audio[::RECORD_DECIMATION], -1.0, 1.0).astype(np.float32))
+
+    def close(self) -> None:
+        for obj in (self._sf, self._file):
+            try:
+                obj.close()
+            except Exception:
+                pass
+
+
+def make_recorder(directory: Path, channel_name: str, frequency: float, start: float, fmt: str = "wav"):
+    """A recorder for the chosen format; WAV if libsndfile isn't available."""
+    if fmt in SoundFileRecorder.FORMATS:
+        try:
+            return SoundFileRecorder(directory, channel_name, frequency, start, fmt)
+        except ImportError:
+            pass
+    return WavRecorder(directory, channel_name, frequency, start)
+
+
+RECORDING_SUFFIXES = (".wav", ".flac", ".ogg", ".opus")
+_RECORDING_NAME = re.compile(r"^\d{8}_\d{6}_[A-Za-z0-9_.-]*_\d+\.\d{4}MHz(_\d+)?\.(wav|flac|ogg|opus)$")
+
+
+def cleanup_recordings(directory: Path, max_age_days: float = 0.0, max_gb: float = 0.0,
+                       now: Optional[float] = None) -> tuple[int, int]:
+    """Delete old recordings (#37): older than max_age_days, then oldest first while the folder's
+    recordings exceed max_gb. Only touches files this program wrote (its naming pattern, its
+    audio formats) directly in `directory`; never follows links or descends into folders.
+    Returns (files deleted, bytes freed)."""
+    import time as _time
+    directory = Path(directory)
+    if (max_age_days <= 0 and max_gb <= 0) or not directory.is_dir():
+        return 0, 0
+    now = _time.time() if now is None else now
+    files = []
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return 0, 0
+    for f in entries:
+        try:
+            if f.is_symlink() or not f.is_file() or not _RECORDING_NAME.match(f.name):
+                continue
+            st = f.stat()
+        except OSError:
+            continue
+        files.append((st.st_mtime, st.st_size, f))
+    files.sort()
+    deleted = freed = 0
+    keep = []
+    for mtime, size, f in files:
+        if max_age_days > 0 and now - mtime > max_age_days * 86400:
+            try:
+                f.unlink()
+                deleted, freed = deleted + 1, freed + size
+            except OSError:
+                pass
+        else:
+            keep.append((mtime, size, f))
+    if max_gb > 0:
+        total = sum(sz for _, sz, _ in keep)
+        limit = max_gb * 1024 ** 3
+        for mtime, size, f in keep:
+            if total <= limit:
+                break
+            try:
+                f.unlink()
+                deleted, freed, total = deleted + 1, freed + size, total - size
+            except OSError:
+                pass
+    return deleted, freed
+
+
 class IqRecorder:
     """Records the raw wideband IQ as SigMF cu8 for later playback."""
 

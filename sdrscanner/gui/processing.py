@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QDoubleSpinBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QSlider, QSpinBox, QWidget,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QSlider, QSpinBox, QWidget,
 )
 
 from ..config import MAX_NOTCHES, MAX_PRE_ROLL, MAX_SCAN_DWELL, ChannelConfig
@@ -147,7 +147,13 @@ class ScanRecordPage(QWidget):
         form.addRow("", self.lockout)
         form.addRow("Check every", self.every)
         form.addRow("Dwell after a transmission", dwell_box)
+        self.trigger = QComboBox()
+        for key, label in (("squelch", "Every transmission"), ("tone", "Only when a CTCSS/DCS tone was heard"),
+                           ("decoder", "Only when a decoder on this channel decoded something")):
+            self.trigger.addItem(label, key)
+        self.trigger.setCurrentIndex(max(0, self.trigger.findData(cfg.record_trigger)))
         form.addRow(QLabel("<b>Recording</b>"))
+        form.addRow("Keep recordings", self.trigger)
         form.addRow("Pre-roll", self.pre)
         form.addRow("Post-roll", self.post)
 
@@ -157,3 +163,4 @@ class ScanRecordPage(QWidget):
         c.dwell_s = self.dwell.value() if self.dwell_on.isChecked() else -1.0
         c.pre_roll = self.pre.value()
         c.post_roll = self.post.value()
+        c.record_trigger = self.trigger.currentData()

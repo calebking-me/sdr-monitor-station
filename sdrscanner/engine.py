@@ -30,7 +30,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from .activity import ActivityEvent, IqRecorder, WavRecorder
+from .activity import ActivityEvent, IqRecorder, make_recorder
 from .calibrate import IqCorrector, measure_peak
 from .chain import NoiseBlanker
 from .audio import AudioManager, pan_gains
@@ -38,6 +38,8 @@ from .config import AppConfig, ChannelConfig
 from .dsp import AUDIO_RATE, ChannelBank, Channelizer, IqTap, spectrum_db
 from .events import EventBus
 from .planner import Plan, ScanPlan, ScanSet, classify, plan_center, plan_scan
+from .prefs import UserPrefs
+from .replay import ReplayStore
 from .search import SearchController
 from .scan import TONE_WAIT_CTCSS, TONE_WAIT_DCS, ScanController
 from .sources import CHUNK_SAMPLES, EndOfStream, IQSource, SourceError, make_source
@@ -111,10 +113,13 @@ class _OpenEvent:
     peak: float
     tone: Optional[float]
     dcs: Optional[str]
-    recorder: Optional[WavRecorder]
+    recorder: Optional[object]       # activity.WavRecorder / SoundFileRecorder
     last_open: float = 0.0   # time of the last frame with the squelch open
     holding: bool = False    # squelch closed, waiting up to hold_time for the signal to return
     gap: int = 0             # samples of silence to write if it does return
+    post_left: int = 0       # post-roll samples still to record after the squelch closed (#39)
+    post_written: int = 0
+    trigger: str = "squelch"  # keep the recording: always (squelch) / if a tone was decoded / if decoded
 
 
 class Engine:
@@ -194,6 +199,15 @@ class Engine:
         # Search mode (#13): sweeps a range; replaces scanning while it runs.
         self.search: Optional[SearchController] = None
         self._search_request: Optional[object] = None      # SearchSettings to start, False to stop
+        # Audio & recording (#35-#39). prefs come from the per-user preferences (set by the app).
+        self.prefs = UserPrefs()
+        self.replay = ReplayStore(self.prefs.replay_seconds)
+        self.streams = None                                 # streaming.StreamHub
+        self._replay_play: dict[str, deque] = {}            # device key -> float32 blocks to play
+        self._preroll: dict[str, deque] = {}                # channel id -> recent pre-gate frames
+        self._pending_close: list[dict] = []                 # recordings waiting for a decoder (#39)
+        self._decodes = self.bus.subscribe(["decode"], maxlen=500)
+        self._recent_decodes: deque = deque(maxlen=500)      # (time, channel name)
 
     # ----------------------------------------------------------------- control
     @property
@@ -496,6 +510,7 @@ class Engine:
             self._running = False
         finally:
             self._close_all_events()
+            self._finish_pending(force=True)
             rec, self._iq_rec = self._iq_rec, None
             if rec:
                 rec.close()
@@ -571,6 +586,7 @@ class Engine:
             if self._scan_on:
                 self._scan_after_chunk(chz, chunk, any_open, tone_wait)
             self._publish_status()
+            self._finish_pending()
 
             dt = time.perf_counter() - t0
             load = dt / (len(chunk.samples) / chunk.fs)
@@ -885,6 +901,13 @@ class Engine:
                     a = pm.take_audio(cfgs[i].id, hop)
                     out[i] = a if a is not None and len(a) == hop else 0.0
             for i, cfg in enumerate(cfgs):
+                if cfg.pre_roll > 0 and cfg.record:
+                    ring = self._preroll.get(cfg.id)
+                    want = int(cfg.pre_roll / frame_dur) + 2
+                    if ring is None or ring.maxlen != want:
+                        ring = self._preroll[cfg.id] = deque(ring or (), maxlen=want)
+                    ring.append(f.pre[i].copy())
+            for i, cfg in enumerate(cfgs):
                 cid = cfg.id
                 is_open = f.open[i]
                 if f.pending[i]:
@@ -914,14 +937,24 @@ class Engine:
                     head = np.concatenate(early) if early else None
                     if ev is None:
                         rec = None
+                        start = began if (began is not None and head is not None) else now - frame_dur
+                        roll = list(self._preroll.get(cid, ()))
+                        if roll:
+                            roll = roll[:-1]                        # this frame is recorded below
+                            if early:
+                                roll = roll[:max(0, len(roll) - len(early))]   # the head covers these
                         if cfg.record:
                             try:
-                                rec = WavRecorder(rec_dir, cfg.name, cfg.frequency, now)
+                                start_rec = start - len(roll) * frame_dur
+                                rec = make_recorder(rec_dir, cfg.name, cfg.frequency, start_rec,
+                                                    self.prefs.record_format)
                             except OSError as e:
                                 self._message(f"Recording failed for {cfg.name}: {e}")
-                        start = began if (began is not None and head is not None) else now - frame_dur
                         ev = _OpenEvent(rows[i].key, cfg.name, cfg.frequency, cfg.mode, start,
                                         float(f.rssi[i]), f.tones[i], f.dcs[i], rec)
+                        ev.trigger = getattr(cfg, "record_trigger", "squelch")
+                        if roll and rec is not None:
+                            self._record(ev, np.concatenate(roll), cfg)
                         open_events[cid] = ev
                         with self._history_lock:
                             self.history.append((cid, ev.start, None))
@@ -932,6 +965,7 @@ class Engine:
                     elif ev.holding:
                         # The signal came back within the hold time: same transmission.
                         ev.holding = False
+                        ev.post_left = 0
                         gap = ev.gap - (len(head) if head is not None else 0)
                         if gap > 0:
                             self._record(ev, np.zeros(gap, dtype=np.float32), cfg)
@@ -949,10 +983,16 @@ class Engine:
                     if not ev.holding:
                         ev.holding = True
                         ev.gap = 0
+                        ev.post_left = int(cfg.post_roll * AUDIO_RATE)
+                        ev.post_written = 0
                         self._record(ev, f.audio[i], cfg)       # the squelch fade-out
+                    elif ev.post_left > 0:
+                        self._record(ev, f.pre[i], cfg)         # post-roll: what followed, ungated
+                        ev.post_left -= hop
+                        ev.post_written += hop
                     else:
                         ev.gap += hop
-                    if now - ev.last_open >= cfg.hold_time:
+                    if now - ev.last_open >= max(cfg.hold_time, cfg.post_roll):
                         self._close_event(cid, ev.last_open + frame_dur)
 
             if delay:
@@ -968,11 +1008,21 @@ class Engine:
                     if not f.open[i] and not any(fr.any() for fr in q) and not out[i].any():
                         del delay[cfg.id]          # the transmission has played out
 
+            any_solo = any(c.solo for c in cfgs)
+            audible = [(f.open[i] or c.id in delay or i in replaced) and not c.mute and c.id not in muted
+                       and (c.solo or not any_solo or c.id == LISTEN_ID) and c.volume > 0
+                       for i, c in enumerate(cfgs)]
+            for i, c in enumerate(cfgs):
+                if audible[i] and c.id != LISTEN_ID:
+                    self.replay.add(c.id, out[i], now)          # instant replay (#36)
+            hub = self.streams
+            if hub is not None and hub.streamers:              # streaming (#35)
+                for s in hub.streamers:
+                    sel = [i for i, c in enumerate(cfgs) if audible[i] and s.wants(c.id)]
+                    mono = (np.sum([out[i] * c_vol for i, c_vol in ((i, cfgs[i].volume) for i in sel)], axis=0)
+                            * master) if sel else np.zeros(hop, dtype=np.float32)
+                    s.push(np.clip(mono, -1.0, 1.0))
             if self.audio and self.audio.enabled:
-                any_solo = any(c.solo for c in cfgs)
-                audible = [(f.open[i] or c.id in delay or i in replaced) and not c.mute and c.id not in muted
-                           and (c.solo or not any_solo or c.id == LISTEN_ID) and c.volume > 0
-                           for i, c in enumerate(cfgs)]
                 priority_on = any(audible[i] and cfgs[i].priority for i in range(C))
                 gl = np.zeros(C, dtype=np.float32)
                 gr = np.zeros(C, dtype=np.float32)
@@ -987,6 +1037,11 @@ class Engine:
                     mix = np.empty((a.shape[1], 2), dtype=np.float32)
                     mix[:, 0] = gl[idx] @ a
                     mix[:, 1] = gr[idx] @ a
+                    rq = self._replay_play.get(key)
+                    if rq:                                      # an instant replay playing here
+                        r = self._take_replay(rq, mix.shape[0])
+                        mix[:, 0] += r
+                        mix[:, 1] += r
                     np.clip(mix, -1.0, 1.0, out=mix)
                     self.audio.write(key, mix)
 
@@ -1178,6 +1233,17 @@ class Engine:
         if ev.recorder is not None:
             ev.recorder.close()
             path = str(ev.recorder.path)
+            if ev.trigger == "tone" and not (ev.tone or ev.dcs):
+                self._discard(path)                     # recorded only when a CTCSS/DCS tone was heard
+                path = ""
+            elif ev.trigger == "decoder":
+                # Keep it only if a decoder on this channel published something (decoders lag a little).
+                self._pending_close.append({"cid": cid, "ev": ev, "end": end, "path": path,
+                                            "due": time.time() + 2.0})
+                return
+        self._emit_activity(cid, ev, end, path)
+
+    def _emit_activity(self, cid: str, ev: "_OpenEvent", end: float, path: str) -> None:
         event = ActivityEvent(cid, ev.name, ev.frequency, ev.start, end, ev.peak, ev.tone, path, ev.mode, ev.dcs)
         with self._lock:
             self._events.append(event)
@@ -1191,6 +1257,66 @@ class Engine:
                 if h[0] == cid and h[2] is None:
                     self.history[i] = (cid, h[1], end)
                     break
+
+    @staticmethod
+    def _discard(path: str) -> None:
+        try:
+            Path(path).unlink()
+        except OSError:
+            pass
+
+    def _finish_pending(self, force: bool = False) -> None:
+        """Decoder-triggered recordings: keep the ones a decoder spoke during, delete the rest."""
+        for _, p in self._decodes.drain():
+            rec = p.get("record") or {}
+            self._recent_decodes.append((p.get("time", time.time()), str(rec.get("channel", ""))))
+        if not self._pending_close:
+            return
+        now = time.time()
+        keep = []
+        for item in self._pending_close:
+            if item["due"] > now and not force:
+                keep.append(item)
+                continue
+            ev = item["ev"]
+            hit = any(name == ev.name and ev.start - 1 <= t <= item["end"] + 2.0 for t, name in self._recent_decodes)
+            path = item["path"]
+            if not hit:
+                self._discard(path)
+                path = ""
+            self._emit_activity(item["cid"], ev, item["end"], path)
+        self._pending_close = keep
+
+    def _take_replay(self, q: deque, n: int) -> np.ndarray:
+        out = np.zeros(n, dtype=np.float32)
+        got = 0
+        while got < n and q:
+            a = q[0]
+            k = min(n - got, len(a))
+            out[got:got + k] = a[:k]
+            got += k
+            if k == len(a):
+                q.popleft()
+            else:
+                q[0] = a[k:]
+        return out
+
+    def replay_now(self, channel_id: Optional[str] = None, seconds: float = 30.0) -> tuple[Optional[str], float]:
+        """Play back the last `seconds` heard on a channel (None = the latest active one) on its
+        output device. Returns (channel id, seconds queued)."""
+        cid, audio = self.replay.take(channel_id, seconds)
+        if cid is None or not len(audio):
+            return None, 0.0
+        cfg = self.config.channel(cid)
+        key = cfg.audio_device if cfg is not None else ""
+        if self._running and self.audio is not None and self.audio.enabled:
+            q = self._replay_play.setdefault(key, deque())
+            q.clear()
+            q.append(audio * 0.9)
+        else:
+            from .audio import play_once
+            play_once(audio, key)
+        return cid, len(audio) / AUDIO_RATE
 
     def _close_all_events(self) -> None:
         now = time.time()
