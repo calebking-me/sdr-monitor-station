@@ -53,6 +53,10 @@ class DisplayDialog(QDialog):
         self.updates.setToolTip("Sends one plain request to GitHub's public release list; no information "
                                 "about you or this computer is sent. Nothing is downloaded automatically.")
 
+        self.s9 = QDoubleSpinBox(decimals=0, minimum=-140, maximum=0, suffix=" dBFS")
+        self.s9.setValue(view.smeter_s9)
+        self.s9.setToolTip("The channel level that reads S9 on the S-meter (6 dB per S-unit below it). Tune a "
+                           "known signal and set this to calibrate.")
         form = QFormLayout()
         form.addRow("FFT size", self.fft)
         form.addRow("Spectrum averaging", self.avg)
@@ -64,6 +68,7 @@ class DisplayDialog(QDialog):
         form.addRow("Level ceiling", self.lmax)
         form.addRow("", self.peak)
         form.addRow("Channel labels", self.labels)
+        form.addRow("S-meter: S9 is", self.s9)
         form.addRow("Updates", self.updates)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
@@ -90,4 +95,5 @@ class DisplayDialog(QDialog):
         v.peak_hold = self.peak.isChecked()
         v.channel_labels = self.labels.currentData()
         v.check_updates = self.updates.isChecked()
+        v.smeter_s9 = self.s9.value()
         v.validate()

@@ -7,6 +7,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 from PySide6.QtCore import QByteArray, QEvent, QPoint, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut
@@ -106,6 +107,31 @@ class MainWindow(QMainWindow):
         ChannelStrip.decoder_name = staticmethod(self.plugins.name_of)
         self.engine = Engine(config)
         self.engine.plugins = self.plugins
+        self.plugins.attach_bus(self.engine.bus)
+        from ..receivers import ReceiverPool
+        from ..trunking import FollowRouter
+        self.pool = ReceiverPool(self.engine, config, self.plugins)
+        self.router = FollowRouter(self.plugins, lambda: self.pool.engines, lambda: self.config,
+                                   lambda text: self.engine._message(text))
+        # Per-user preferences (recording, replay, streams...): never from profiles; not in tests.
+        from ..prefs import UserPrefs
+        from ..streaming import StreamHub
+        self.prefs = UserPrefs.load() if persist_view else UserPrefs()
+        self.engine.prefs = self.prefs
+        self.engine.replay.seconds = self.prefs.replay_seconds
+        self.streams = StreamHub(lambda text: self.engine._message(text))
+        self.engine.streams = self.streams
+        if persist_view:
+            self.streams.configure(self.prefs.streams)
+        self._cleanup_due = 0.0
+        from ..services import Services
+        self.services = Services(self.engine, lambda: self.config, self.plugins,
+                                 report=lambda text: self.engine._message(text), apply=self._remote_control)
+        if persist_view:
+            if self.prefs.data_log:
+                self.services.open_log(self.config.effective_recordings_dir())
+            if self.services.configure(self.prefs):
+                self._save_prefs()
         self.engine.spectrum_fft = self.view.fft_size
         self.events: list[ActivityEvent] = []
         self._last_band = None
@@ -144,6 +170,9 @@ class MainWindow(QMainWindow):
         self.timeline_timer.timeout.connect(self._slow_tick)
         self.timeline_timer.start(500)
 
+        from ..schedule import ScheduleApplier, Scheduler
+        self._scheduler = Scheduler()
+        self._schedule_applier = ScheduleApplier(_ScheduleTarget(self))
         self._updateResult.connect(self._on_update_result)
         if self._persist_view and self.view.check_updates:
             QTimer.singleShot(2500, lambda: self._run_update_check(manual=False))
@@ -204,13 +233,16 @@ class MainWindow(QMainWindow):
                                tip="Go to the previous scan set now (Shift+F8)")
         self.act_scan_next = A("⏭ Next set", lambda: self.scan_step(1), "F8",
                                tip="Go to the next scan set now (F8)")
+        self.act_replay = A("⟲ Replay", lambda: self.replay(None), "Ctrl+R",
+                            tip="Play the last 30 seconds of the most recently active channel again (Ctrl+R)")
 
         tb = QToolBar("Main")
         tb.setObjectName("main_toolbar")
         tb.setMovable(False)
         self.toolbar = tb
         self.addToolBar(tb)
-        for a in (self.act_start, self.act_add, self.act_presets, self.act_import, self.act_settings, self.act_iq):
+        for a in (self.act_start, self.act_add, self.act_presets, self.act_import, self.act_settings, self.act_iq,
+                  self.act_replay):
             tb.addAction(a)
         tb.addSeparator()
         tb.addWidget(QLabel(" Monitor: "))
@@ -273,6 +305,9 @@ class MainWindow(QMainWindow):
         m.addAction(A("Export activity &log (CSV)…", self.export_log))
         m.addAction(A("Open recordings folder", self.open_recordings_folder))
         m.addSeparator()
+        m.addAction(A("Preferences…", self.open_prefs,
+                      tip="Recording format and clean-up, instant replay, audio streams, alerts, web access"))
+        m.addSeparator()
         m.addAction(A("E&xit", self.close, "Ctrl+Q"))
 
         m = mb.addMenu("&Channels")
@@ -294,9 +329,22 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addAction(A("Remove all channels…", self.remove_all_channels))
 
+        self.bookmark_menu = mb.addMenu("&Bookmarks")
+        self.bookmark_menu.aboutToShow.connect(self._fill_bookmarks)
+
         m = mb.addMenu("&Radio")
         for a in (self.act_start, self.act_settings, self.act_iq, self.act_bias):
             m.addAction(a)
+        m.addAction(A("Calibrate frequency…", self.open_calibration,
+                      tip="Measure and correct the dongle's frequency error against a known carrier"))
+        m.addAction(A("Schedule…", self.open_schedule,
+                      tip="Receive, scan or switch channel lists at set times of day"))
+        m.addAction(A("Spurs (birdies)…", self.open_spurs,
+                      tip="Frequencies the receiver itself generates: notched out and ignored by search"))
+        m.addAction(A("Extra receivers…", self.open_receivers,
+                      tip="Use more dongles or SDR servers at the same time; channels are shared out by frequency"))
+        m.addAction(A("Talkgroups && trunking…", self.open_talkgroups,
+                      tip="Talkgroup names, priorities, recording and lock-outs; following trunked calls"))
         m.addSeparator()
         for a in (self.act_scan, self.act_hold, self.act_scan_prev, self.act_scan_next):
             m.addAction(a)
@@ -308,12 +356,37 @@ class MainWindow(QMainWindow):
         sub = m.addMenu("Theme")
         self.theme_group = QActionGroup(self)
         self.theme_actions = {}
-        for key, label in (("dark", "Dark"), ("light", "Light")):
+        for key, label in (("dark", "Dark"), ("light", "Light"), ("contrast", "High contrast")):
             a = A(label, checkable=True)
             a.triggered.connect(lambda _=False, k=key: self.set_theme(k))
             self.theme_group.addAction(a)
             sub.addAction(a)
             self.theme_actions[key] = a
+        sub = m.addMenu("Text size")
+        self.scale_group = QActionGroup(self)
+        self.scale_actions = {}
+        for pct in (90, 100, 115, 130, 150, 175, 200):
+            a = A(f"{pct}%", checkable=True)
+            a.triggered.connect(lambda _=False, v=pct / 100: self.set_text_scale(v))
+            self.scale_group.addAction(a)
+            sub.addAction(a)
+            self.scale_actions[pct] = a
+        sub = m.addMenu("Language")
+        from .i18n import available
+        lang_group = QActionGroup(self)
+        for code in [""] + available():
+            a = A(code or "System language", checkable=True)
+            a.setChecked(self.view.language == code)
+            a.triggered.connect(lambda _=False, c=code: self.set_language(c))
+            lang_group.addAction(a)
+            sub.addAction(a)
+        self.act_smeter = A("S-meter on channels", checkable=True,
+                            tip="Show S-units next to each channel's meter (calibrate S9 in Display settings)")
+        self.act_smeter.toggled.connect(self.set_smeter)
+        m.addAction(self.act_smeter)
+        m.addAction(A("Pop out current panel", self.pop_out_tab,
+                      tip="Move the panel tab that is showing into its own window (close it to put it back)"))
+        m.addAction(A("Save spectrum && waterfall image…", self.save_spectrum_image))
         sub = m.addMenu("Layout")
         self.layout_group = QActionGroup(self)
         self.layout_actions = {}
@@ -459,11 +532,32 @@ class MainWindow(QMainWindow):
         self.messages = QPlainTextEdit(readOnly=True)
         self.messages.setMaximumBlockCount(1000)
 
+        from .search import SearchPanel
+        self.search_panel = SearchPanel(self.config.search)
+        self.search_panel.startRequested.connect(self.start_search)
+        self.search_panel.stopRequested.connect(self.stop_search)
+        self.search_panel.addChannel.connect(self.add_found_channel)
+        self.search_panel.listen.connect(self.listen_at)
+
+        self.spectrum.setAccessibleName("Spectrum and waterfall")
+        self.spectrum.setAccessibleDescription("Click a frequency to listen to it")
         self.tabs = QTabWidget()
+        self.tabs.setAccessibleName("Panels")
         self.tabs.addTab(scroll, "Channels")
         self.tabs.addTab(tl_box, "Activity timeline")
         self.tabs.addTab(log_box, "Activity log")
+        self.tabs.addTab(self.search_panel, "Search")
         self.tabs.addTab(self.messages, "Messages")
+        from .mapview import MapPanel
+        from .stats import StatsPanel
+        from ..config import user_config_dir
+        self.map_panel = MapPanel(self.plugins.positions_snapshot, lambda: self.prefs.map_tiles,
+                                  lambda: self.prefs.lookups_online, user_config_dir() / "tiles",
+                                  f"SDRScanner/{__version__}")
+        self.stats_panel = StatsPanel(lambda: self.services.datalog)
+        self.tabs.addTab(self.map_panel, "Map")
+        self.tabs.addTab(self.stats_panel, "Statistics")
+        self.tabs.currentChanged.connect(self._tab_changed)
 
         self.main_split = QSplitter(Qt.Vertical)
         self.main_split.addWidget(self.spec_box)
@@ -509,6 +603,19 @@ class MainWindow(QMainWindow):
     def _apply_view(self, initial: bool = False) -> None:
         v = self.view
         self.theme_actions[v.theme].setChecked(True)
+        pct = min(self.scale_actions, key=lambda k: abs(k / 100 - v.text_scale))
+        self.scale_actions[pct].setChecked(True)
+        app = QApplication.instance()
+        if not hasattr(self, "_base_point_size"):
+            self._base_point_size = app.font().pointSizeF()
+        f = app.font()
+        f.setPointSizeF(self._base_point_size * v.text_scale)
+        app.setFont(f)
+        self.act_smeter.blockSignals(True)
+        self.act_smeter.setChecked(v.smeter)
+        self.act_smeter.blockSignals(False)
+        ChannelStrip.smeter_s9 = v.smeter_s9 if v.smeter else None
+        self.spectrum.set_bookmarks(self.config.bookmarks)
         self.layout_actions[v.layout].setChecked(True)
         self.label_actions[v.channel_labels].setChecked(True)
         self.cmap_actions[v.colormap].setChecked(True)
@@ -557,10 +664,92 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Streamlined view - press Ctrl+M (or right-click the spectrum) to "
                                          "show the menus again", 8000)
 
+    # ---------------------------------------------------------------- interface & accessibility (#47, #48)
+    def set_text_scale(self, value: float) -> None:
+        self._set_view("text_scale", value)
+
+    def set_language(self, code: str) -> None:
+        self.view.language = code
+        from .i18n import install
+        install(QApplication.instance(), code)
+        self.statusBar().showMessage("The language applies fully after a restart", 6000)
+
+    def set_smeter(self, on: bool) -> None:
+        self._set_view("smeter", bool(on))
+
+    def pop_out_tab(self) -> None:
+        from PySide6.QtWidgets import QDockWidget
+        i = self.tabs.currentIndex()
+        if i <= 0:
+            self.statusBar().showMessage("Choose a panel tab other than Channels to pop out", 5000)
+            return
+        w, title = self.tabs.widget(i), self.tabs.tabText(i)
+        self.tabs.removeTab(i)
+        dock = QDockWidget(title, self)
+        dock.setObjectName(f"dock-{title}")
+        dock.setWidget(w)
+        dock.setAllowedAreas(Qt.AllDockWidgetAreas)
+        dock.setAttribute(Qt.WA_DeleteOnClose)
+
+        def back(*_):
+            if w.parent() is not self.tabs:
+                self.tabs.insertTab(min(i, self.tabs.count()), w, title)
+                w.show()
+        dock.destroyed.connect(back)
+        dock.visibilityChanged.connect(lambda vis: None if vis else dock.close())
+        self.addDockWidget(Qt.RightDockWidgetArea, dock)
+        dock.setFloating(True)
+        dock.resize(640, 420)
+        dock.show()
+
+    def save_spectrum_image(self) -> None:
+        default = str(self.config.effective_recordings_dir() / f"spectrum_{datetime.now():%Y%m%d_%H%M%S}.png")
+        path, _ = QFileDialog.getSaveFileName(self, "Save spectrum image", default, "PNG image (*.png)")
+        if path and not self.spec_box.grab().save(path, "PNG"):
+            self._notify("Save image", "Could not save the image.", QMessageBox.Warning)
+
+    def _fill_bookmarks(self) -> None:
+        m = self.bookmark_menu
+        m.clear()
+        m.addAction(self._action("Add bookmark…", self.add_bookmark))
+        m.addAction(self._action("Remove all bookmarks…", self.clear_bookmarks))
+        if self.config.bookmarks:
+            m.addSeparator()
+        for b in sorted(self.config.bookmarks, key=lambda b: b[0]):
+            a = self._action(f"{b[0] / 1e6:.4f} MHz  {b[1]}")
+            a.triggered.connect(lambda _=False, b=b: self.goto_bookmark(b))
+            m.addAction(a)
+
+    def add_bookmark(self) -> None:
+        from PySide6.QtWidgets import QInputDialog
+        from ..config import MAX_BOOKMARKS, clean_bookmarks
+        start = self._listen_cfg.frequency / 1e6 if self._listen_cfg is not None else \
+            (self.engine.center / 1e6 if self.engine.running else 146.52)
+        mhz, ok = QInputDialog.getDouble(self, "Add bookmark", "Frequency (MHz)", start, 0.1, 6000, 5)
+        if not ok:
+            return
+        name, ok = QInputDialog.getText(self, "Add bookmark", "Name")
+        if not ok:
+            return
+        mode = self._listen_cfg.mode if self._listen_cfg is not None else ""
+        self.config.bookmarks = clean_bookmarks(self.config.bookmarks + [[mhz * 1e6, name, mode]])[:MAX_BOOKMARKS]
+        self.spectrum.set_bookmarks(self.config.bookmarks)
+
+    def clear_bookmarks(self) -> None:
+        if self.config.bookmarks and self._ask("Bookmarks", f"Remove all {len(self.config.bookmarks)} bookmarks?"):
+            self.config.bookmarks = []
+            self.spectrum.set_bookmarks([])
+
+    def goto_bookmark(self, b) -> None:
+        if b[2]:
+            self._listen_cfg = ChannelConfig(name="Listen", frequency=b[0], mode=b[2])
+        self.listen_at(b[0])
+
     def set_theme(self, name: str) -> None:
         self.view.theme = name
         theme.apply(QApplication.instance(), name)
         self.spectrum.apply_theme()
+        self.spectrum.set_bookmarks(self.config.bookmarks)
         self.channel_list.refresh_all()
         self.timeline.update()
         self.update()
@@ -751,7 +940,7 @@ class MainWindow(QMainWindow):
         s.contextRequested.connect(self._strip_menu)
 
     def _channels_changed(self) -> None:
-        self.engine.channels_changed()
+        self.pool.sync(self.config)
         self.spectrum.set_channels(self.config.monitored_channels())
         self._update_plan_preview()
 
@@ -1166,12 +1355,21 @@ class MainWindow(QMainWindow):
             sub.addAction(f"{minutes} minutes", lambda m=minutes: self.mute_for(ids, m * 60))
         if any(self.engine.mute_until.get(i, 0) > time.time() for i in ids):
             menu.addAction("Unmute now", lambda: self.mute_for(ids, 0))
+        chans_sel = [c for c in (self.config.channel(i) for i in ids) if c is not None]
+        locked = bool(chans_sel) and all(self.config.is_locked_out(c) for c in chans_sel)
+        if locked:
+            menu.addAction("Remove lockout", lambda: self.set_lockout(ids, None))
+        else:
+            menu.addAction("Lock out", lambda: self.set_lockout(ids, "permanent"))
+            menu.addAction("Lock out until the program closes", lambda: self.set_lockout(ids, "session"))
         strip = self.channel_list.strips.get(cid)
         st = strip.last_status if strip is not None else None
         if ch.mode == MODE_FM and st is not None and (st.dcs or st.tone):
             label = f"DCS {st.dcs}" if st.dcs else f"CTCSS {st.tone:.1f}"
             menu.addAction(f"Use detected {label} as tone squelch", lambda: self.learn_tone(cid))
         menu.addAction("Set squelch from noise floor", lambda: self.auto_squelch(ids))
+        menu.addAction("Replay last 30 s", lambda: self.replay(cid))
+        menu.addAction("Save last 60 s as WAV…", lambda: self.save_replay(cid))
         choices = self._decoder_choices()
         if choices:
             sub = menu.addMenu("Decoders")
@@ -1191,6 +1389,21 @@ class MainWindow(QMainWindow):
             menu.addSeparator()
             menu.addAction(self.act_streamlined)
         menu.exec(pos)
+
+    def set_lockout(self, ids: list[str], kind: Optional[str]) -> None:
+        """Lock channels out of reception and scanning ('permanent' / 'session'), or clear it (None)."""
+        for cid in ids:
+            ch = self.config.channel(cid)
+            if ch is None:
+                continue
+            ch.lockout = kind == "permanent"
+            if kind == "session":
+                self.config.session_lockouts.add(cid)
+            else:
+                self.config.session_lockouts.discard(cid)
+        self.channel_list.refresh_all()
+        self.pool.sync(self.config)
+        self._update_plan_preview()
 
     def mute_for(self, ids: list[str], seconds: float) -> None:
         until = time.time() + seconds
@@ -1428,7 +1641,7 @@ class MainWindow(QMainWindow):
     # ================================================================ scanning
     def set_scan_enabled(self, on: bool) -> None:
         self.config.scan.enabled = bool(on)
-        self.engine.channels_changed()
+        self.pool.sync(self.config)
         self._update_plan_preview()
 
     def set_scan_hold(self, on: bool) -> None:
@@ -1496,9 +1709,12 @@ class MainWindow(QMainWindow):
     def toggle_running(self) -> None:
         if self.engine.running:
             self.engine.stop()
+            self.pool.stop()
             self.act_iq.setChecked(False)
         else:
+            self.pool.sync(self.config)
             self.engine.start()
+            self.pool.start()
         self._sync_run_state()
 
     def _sync_run_state(self) -> None:
@@ -1544,6 +1760,13 @@ class MainWindow(QMainWindow):
 
     def _tick(self) -> None:
         snap = self.engine.poll()
+        self.router.tick()
+        for extra in self.pool.poll_extra():           # extra receivers (#11): their channels and events
+            for cid, st in extra.channels.items():
+                if st.state not in ("not_in_list", "disabled", "locked_out") or cid not in snap.channels:
+                    snap.channels[cid] = st
+            snap.events += extra.events
+            snap.messages += extra.messages
         if self._was_running and not snap.running:
             self.engine.stop()               # ended by itself (file finished, error): release devices
             self.act_iq.setChecked(False)
@@ -1609,8 +1832,207 @@ class MainWindow(QMainWindow):
             self.spectrum.set_band(*band)
 
     def _slow_tick(self) -> None:
+        self.services.tick()
+        w = self.tabs.currentWidget()
+        if w is self.map_panel:
+            self.map_panel.refresh(self.plugins.position_seq)
+        elif w is self.stats_panel:
+            self.stats_panel.refresh(force=False)
         self._refresh_timeline()
         self._refresh_temp_mutes()
+        self._refresh_search()
+        self._schedule_tick()
+        self._maybe_cleanup()
+
+    # ---------------------------------------------------------------- search (#13, #14)
+    def start_search(self, settings) -> None:
+        if not self.engine.running:
+            self.engine.start()
+            self._sync_run_state()
+        if self.act_scan.isChecked():
+            self.act_scan.setChecked(False)        # searching replaces scanning
+        self.engine.start_search(settings)
+
+    def stop_search(self) -> None:
+        self.engine.stop_search()
+
+    def _refresh_search(self) -> None:
+        ctl = self.engine.search
+        self.search_panel.set_running(ctl is not None and self.engine.running)
+        if ctl is not None:
+            if self.search_panel.cleared:
+                ctl.clear()
+                self.search_panel.cleared = False
+            self.search_panel.update_hits(ctl.snapshot(), ctl.sweeps, ctl.index, len(ctl.centers))
+
+    def add_found_channel(self, hit) -> None:
+        from ..search import channel_for_hit
+        ch = channel_for_hit(hit)
+        if self.add_channel(ch.frequency, like=ch):
+            self.messages.appendPlainText(f"Added a channel at {ch.frequency / 1e6:.4f} MHz from the search. "
+                                          "Right-click it to set the squelch from the noise floor or use a "
+                                          "detected CTCSS/DCS tone.")
+
+    # ---------------------------------------------------------------- recording, replay, prefs (#35-#39)
+    def open_prefs(self) -> None:
+        from .prefs import PrefsDialog
+        dlg = PrefsDialog(self.prefs, self.config.channels, self)
+        if not dlg.exec():
+            return
+        dlg.apply()
+        self.engine.replay.seconds = self.prefs.replay_seconds
+        self.streams.configure(self.prefs.streams)
+        self._apply_prefs_extra()
+        if self._persist_view:
+            try:
+                self.prefs.save()
+            except OSError as e:
+                self._notify("Preferences", f"Could not save the preferences:\n{e}", QMessageBox.Warning)
+        self._cleanup_due = 0.0
+
+    def _apply_prefs_extra(self) -> None:
+        """Alerts, web API and the activity database."""
+        if self.prefs.data_log and self._persist_view:
+            self.services.open_log(self.config.effective_recordings_dir())
+        elif not self.prefs.data_log and self.services.datalog is not None:
+            self.services.datalog.close()
+            self.services.datalog = None
+        self.services.configure(self.prefs)
+        self.map_panel._update_tiles()
+
+    def _save_prefs(self) -> None:
+        if not self._persist_view:
+            return
+        try:
+            self.prefs.save()
+        except OSError as e:
+            self.messages.appendPlainText(f"Could not save the preferences: {e}")
+
+    def _tab_changed(self, index: int) -> None:
+        w = self.tabs.widget(index)
+        if w is self.stats_panel:
+            self.stats_panel.refresh()
+        elif w is self.map_panel:
+            self.map_panel.refresh(self.plugins.position_seq)
+            self.map_panel._update_tiles()
+
+    def _remote_control(self, action: str, args: dict) -> None:
+        """A control from the web API (#44), applied through the window's own actions."""
+        if action == "start":
+            if not self.engine.running:
+                self.toggle_running()
+        elif action == "stop":
+            if self.engine.running:
+                self.toggle_running()
+        elif action == "channel":
+            ch = self.config.channel(args["id"])
+            if ch is None:
+                return
+            for key in ("enabled", "mute", "solo", "record", "volume"):
+                if key in args:
+                    setattr(ch, key, args[key])
+            if "lockout" in args:
+                self.set_lockout([ch.id], "permanent" if args["lockout"] else None)
+            self.channel_list.refresh_all()
+            self._channels_changed()
+        elif action == "listen":
+            if args.get("mode"):            # listen_at keeps the current listen mode
+                self._listen_cfg = ChannelConfig(name="Listen", frequency=args["frequency"], mode=args["mode"])
+            self.listen_at(args["frequency"])
+        elif action == "stop_listen":
+            self.stop_listening()
+        elif action == "scan_step":
+            self.scan_step(args["step"])
+        elif action == "scan_hold":
+            self.set_scan_hold(args["on"])
+        elif action == "mute_all":
+            self.set_master_mute(args["on"])
+        elif action == "replay":
+            self.replay(args["id"], args["seconds"])
+
+    def _maybe_cleanup(self) -> None:
+        now = time.time()
+        if now < self._cleanup_due or not self._persist_view:
+            return
+        self._cleanup_due = now + 3600
+        p = self.prefs
+        if self.services.datalog is not None:
+            # The database keeps what the recordings keep, and at most a year.
+            days = min(p.retention_days, 365.0) if p.retention_days > 0 else 365.0
+            try:
+                self.services.datalog.prune(days)
+            except Exception:
+                pass
+        if p.retention_days <= 0 and p.retention_gb <= 0:
+            return
+        from ..activity import cleanup_recordings
+        n, freed = cleanup_recordings(self.config.effective_recordings_dir(), p.retention_days, p.retention_gb)
+        if n:
+            self.messages.appendPlainText(f"[{datetime.now():%H:%M:%S}] Recording clean-up: deleted {n} "
+                                          f"old recording(s), {freed / 1e6:.1f} MB")
+
+    def replay(self, cid: Optional[str], seconds: float = 30.0) -> None:
+        got, length = self.engine.replay_now(cid, seconds)
+        ch = self.config.channel(got) if got else None
+        self.statusBar().showMessage(
+            f"Replaying {length:.0f} s of {ch.name}" if ch and length else "Nothing to replay yet", 4000)
+
+    def save_replay(self, cid: str, seconds: float = 60.0) -> None:
+        _, audio = self.engine.replay.take(cid, seconds)
+        ch = self.config.channel(cid)
+        if not len(audio) or ch is None:
+            self._notify("Save replay", "Nothing has been heard on this channel yet.")
+            return
+        from ..activity import safe_filename
+        default = str(self.config.effective_recordings_dir() /
+                      f"replay_{datetime.now():%Y%m%d_%H%M%S}_{safe_filename(ch.name)}.wav")
+        path, _ = QFileDialog.getSaveFileName(self, "Save replay", default, "WAV audio (*.wav)")
+        if not path:
+            return
+        import wave
+        try:
+            with wave.open(path, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(48_000)
+                w.writeframes((audio.clip(-1, 1) * 32767).astype("<i2").tobytes())
+        except OSError as e:
+            self._notify("Save replay", f"Could not save:\n{e}", QMessageBox.Warning)
+
+    # ---------------------------------------------------------------- schedule (#17)
+    def open_receivers(self) -> None:
+        from .trunking import ReceiversDialog
+        dlg = ReceiversDialog(self.config.receivers, self)
+        if dlg.exec():
+            self.config.receivers = dlg.result_receivers()
+            self.pool.sync(self.config)
+            self._update_plan_preview()
+
+    def open_talkgroups(self) -> None:
+        from .trunking import TalkgroupDialog
+        dlg = TalkgroupDialog(self.config.talkgroups, self.config.trunking, self)
+        if dlg.exec():
+            # Keep counts of calls heard while the dialog was open.
+            new = dlg.result_db()
+            for tg, t in self.config.talkgroups.by_tg.items():
+                if tg in new.by_tg:
+                    new.by_tg[tg].count = max(new.by_tg[tg].count, t.count)
+                    new.by_tg[tg].last_seen = max(new.by_tg[tg].last_seen, t.last_seen)
+            self.config.talkgroups = new
+            self.config.trunking = dlg.result_settings()
+
+    def open_schedule(self) -> None:
+        from .schedule import ScheduleDialog
+        dlg = ScheduleDialog(self.config.schedule, [g.name for g in self.config.groups], self)
+        if dlg.exec():
+            self.config.schedule = dlg.rules()
+            self._scheduler.reset()
+            self._schedule_tick()
+
+    def _schedule_tick(self) -> None:
+        if not self._persist_view and not getattr(self, "_schedule_in_tests", False):
+            return                                   # tests / self-test: never act on the clock
+        self._schedule_applier.apply(self._scheduler.tick(self.config.schedule))
 
     def _refresh_timeline(self) -> None:
         if self.tabs.currentIndex() == 1 and self.tabs.isVisible():
@@ -1652,7 +2074,7 @@ class MainWindow(QMainWindow):
             elif not on and pid in ch.decoders:
                 ch.decoders.remove(pid)
         self.channel_list.refresh_all()
-        self.engine.channels_changed()
+        self.pool.sync(self.config)
 
     def open_plugins(self) -> None:
         dlg = PluginsDialog(self.plugins, self.open_plugin_folder, self)
@@ -1672,7 +2094,16 @@ class MainWindow(QMainWindow):
     def _plugins_changed(self) -> None:
         self._sync_plugin_tabs()
         self.channel_list.refresh_all()
-        self.engine.channels_changed()
+        self.pool.sync(self.config)
+
+    def open_calibration(self) -> None:
+        from .calibration import CalibrationDialog
+        CalibrationDialog(self.engine, self.config, self).exec()
+
+    def open_spurs(self) -> None:
+        from .calibration import SpurDialog
+        if SpurDialog(self.config, self.spectrum, self).exec():
+            self.pool.sync(self.config)             # rebuild the channel filters with the notches
 
     def open_plugin_folder(self) -> None:
         folder = self.plugins.user_dir or user_plugin_dir()
@@ -1851,15 +2282,30 @@ class MainWindow(QMainWindow):
     def _replace_config(self, cfg: AppConfig) -> None:
         was_running = self.engine.running
         self.engine.stop()
+        self.pool.stop()
         self.config = cfg
-        self.engine = Engine(cfg)
+        old = self.engine
+        # The new engine keeps the event bus (plugins, database, web API and alerts listen to it)
+        # and the per-user preferences, replay buffer and streams.
+        self.engine = Engine(cfg, bus=old.bus)
         self.engine.plugins = self.plugins
+        self.engine.prefs = old.prefs
+        self.engine.replay = old.replay
+        self.engine.streams = old.streams
+        self.engine.source_factory = old.source_factory
         self.engine.spectrum_fft = self.view.fft_size
+        old._decodes.close()
+        old.bus.unsubscribe(old._decodes)
+        self.services.engine = self.engine
+        from ..receivers import ReceiverPool
+        self.pool = ReceiverPool(self.engine, cfg, self.plugins)
+        self.pool.sync(cfg)
         self.timeline_minutes.setValue(cfg.timeline_minutes)
         self._last_band = None
         self._last_scan = None
         self._heard.clear()
         self._prev_open.clear()
+        self.spectrum.set_bookmarks(cfg.bookmarks)
         self.channel_list.set_selection([])
         self.rebuild_channels()
         self._update_plan_preview()
@@ -1904,7 +2350,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, ev) -> None:
         self.engine.stop()
+        self.pool.stop()
+        self.streams.stop()
         self.plugins.shutdown()
+        self.services.close()
         if self._autosave:
             try:
                 save_profile(self.config, last_profile_path())
@@ -1921,3 +2370,38 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
         super().closeEvent(ev)
+
+
+class _ScheduleTarget:
+    """What the scheduler acts on (the window's own controls, so the GUI stays in step)."""
+
+    def __init__(self, win):
+        self.win = win
+
+    @property
+    def running(self) -> bool:
+        return self.win.engine.running
+
+    def start(self) -> None:
+        if not self.win.engine.running:
+            self.win.toggle_running()
+
+    def stop(self) -> None:
+        if self.win.engine.running:
+            self.win.toggle_running()
+
+    def active_list(self) -> str:
+        return self.win.config.active_group
+
+    def set_list(self, name: str) -> None:
+        self.win.set_active_list(name)
+        self.win._refresh_list_combo()
+
+    def scanning(self) -> bool:
+        return self.win.config.scan.enabled
+
+    def set_scan(self, on: bool) -> None:
+        self.win.act_scan.setChecked(bool(on))
+
+    def message(self, text: str) -> None:
+        self.win.messages.appendPlainText(f"[{datetime.now():%H:%M:%S}] {text}")

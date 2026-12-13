@@ -30,11 +30,17 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from .activity import ActivityEvent, IqRecorder, WavRecorder
+from .activity import ActivityEvent, IqRecorder, make_recorder
+from .calibrate import IqCorrector, measure_peak
+from .chain import NoiseBlanker
 from .audio import AudioManager, pan_gains
 from .config import AppConfig, ChannelConfig
-from .dsp import AUDIO_RATE, ChannelBank, Channelizer, spectrum_db
+from .dsp import AUDIO_RATE, ChannelBank, Channelizer, IqTap, spectrum_db
+from .events import EventBus
 from .planner import Plan, ScanPlan, ScanSet, classify, plan_center, plan_scan
+from .prefs import UserPrefs
+from .replay import ReplayStore
+from .search import SearchController
 from .scan import TONE_WAIT_CTCSS, TONE_WAIT_DCS, ScanController
 from .sources import CHUNK_SAMPLES, EndOfStream, IQSource, SourceError, make_source
 
@@ -44,7 +50,16 @@ CENTER_TOLERANCE_HZ = 500.0     # a chunk tuned this close to a scan set's centr
 PREBUFFER_MAX_S = 1.5           # audio kept while a tone-squelched channel's tone is being decoded
 WRONG_TONE_MEMORY_S = 20.0      # forget a wrong-tone carrier after this long at the latest
 LISTEN_ID = "__listen__"        # id of the temporary click-to-listen channel
+FOLLOW_PREFIX = "follow:"       # ids of temporary trunking "follow" channels
+FOLLOW_GRACE_S = 1.5            # a follow channel may stay silent this long before its first transmission
 PRIORITY_LOOK_S = 0.25          # how long a priority check listens (plus the tone decode if needed)
+
+
+def chunk_size(fs: float) -> int:
+    """Samples per read: CHUNK_SAMPLES, or about 55 ms for slow sources (KiwiSDR, narrow servers)."""
+    if fs <= 0 or fs >= 500_000:
+        return CHUNK_SAMPLES
+    return max(4096, int(fs * 0.055) // 256 * 256)
 
 
 @dataclass
@@ -107,14 +122,17 @@ class _OpenEvent:
     peak: float
     tone: Optional[float]
     dcs: Optional[str]
-    recorder: Optional[WavRecorder]
+    recorder: Optional[object]       # activity.WavRecorder / SoundFileRecorder
     last_open: float = 0.0   # time of the last frame with the squelch open
     holding: bool = False    # squelch closed, waiting up to hold_time for the signal to return
     gap: int = 0             # samples of silence to write if it does return
+    post_left: int = 0       # post-roll samples still to record after the squelch closed (#39)
+    post_written: int = 0
+    trigger: str = "squelch"  # keep the recording: always (squelch) / if a tone was decoded / if decoded
 
 
 class Engine:
-    def __init__(self, config: AppConfig):
+    def __init__(self, config: AppConfig, bus: Optional[EventBus] = None, name: str = ""):
         self.config = config
         self._lock = threading.Lock()
         self._running = False
@@ -166,6 +184,10 @@ class Engine:
         self._prio_sets: set[int] = set()
         # Click-to-listen: a temporary channel received with the others (set from the GUI thread).
         self._listen: Optional[ChannelConfig] = None
+        # Trunking (#18): temporary channels following voice grants (requests from the GUI thread).
+        self._follow_cmds: deque = deque()
+        self._follow_chans: dict[str, dict] = {}          # channel id -> {"cfg", "id", "last", "hold"}
+        self.follow_ended: deque = deque(maxlen=500)       # (follow id, reason), taken by the follow router
         self.scan_hold = False
         self._iq_request: Optional[str] = None      # path to start, "" to stop
         self._iq_rec: Optional[IqRecorder] = None
@@ -177,6 +199,29 @@ class Engine:
         # Plugins (a PluginManager, set by the application): fed from the DSP thread.
         self.plugins = None
         self._plug_end: dict[str, tuple[int, int]] = {}   # channel id -> (channelizer id, stream pos fed to)
+        self._iq_taps: dict[tuple[str, float], IqTap] = {}  # (channel id, wanted rate) -> tap
+        self._iq_end: dict[str, int] = {}                  # channel id -> stream position IQ was fed to
+        # Everything that happens, for loggers, the web API, metrics and service plugins.
+        self.bus = bus if bus is not None else EventBus()
+        self.name = name                                   # "" for the main receiver, "Receiver 2"...
+        self._nb = NoiseBlanker()
+        self._iqfix = IqCorrector()
+        self._status_t = 0.0
+        # Frequency calibration (#8): measure where a reference carrier really appears.
+        self._measure: Optional[dict] = None
+        self.measure_result: Optional[dict] = None
+        # Search mode (#13): sweeps a range; replaces scanning while it runs.
+        self.search: Optional[SearchController] = None
+        self._search_request: Optional[object] = None      # SearchSettings to start, False to stop
+        # Audio & recording (#35-#39). prefs come from the per-user preferences (set by the app).
+        self.prefs = UserPrefs()
+        self.replay = ReplayStore(self.prefs.replay_seconds)
+        self.streams = None                                 # streaming.StreamHub
+        self._replay_play: dict[str, deque] = {}            # device key -> float32 blocks to play
+        self._preroll: dict[str, deque] = {}                # channel id -> recent pre-gate frames
+        self._pending_close: list[dict] = []                 # recordings waiting for a decoder (#39)
+        self._decodes = self.bus.subscribe(["decode"], maxlen=500)
+        self._recent_decodes: deque = deque(maxlen=500)      # (time, channel name)
 
     # ----------------------------------------------------------------- control
     @property
@@ -230,6 +275,10 @@ class Engine:
             self.audio = None
         self._source_ok = False
         self._scan_on = False
+        for info in self._follow_chans.values():
+            self.follow_ended.append((info["id"], "stopped"))
+        self._follow_chans.clear()
+        self._follow_cmds.clear()
 
     def channels_changed(self) -> None:
         self._dirty.set()
@@ -254,6 +303,48 @@ class Engine:
         self._listen = cfg
         self._dirty.set()
 
+    def follow_start(self, follow_id: str, cfg: ChannelConfig, hold: float = 2.0) -> None:
+        """Receive `cfg` as a temporary channel until it has been quiet for `hold` s (trunking)."""
+        cfg.id = FOLLOW_PREFIX + follow_id
+        self._follow_cmds.append(("start", follow_id, cfg, max(0.2, min(float(hold), 60.0))))
+
+    def follow_end(self, follow_id: str) -> None:
+        self._follow_cmds.append(("end", follow_id))
+
+    def following(self) -> list[dict]:
+        """The follow channels being received now (any thread; a snapshot)."""
+        return [{"id": f["id"], "name": f["cfg"].name, "frequency": f["cfg"].frequency}
+                for f in list(self._follow_chans.values())]
+
+    def _apply_follow_cmds(self) -> bool:
+        changed = False
+        while self._follow_cmds:
+            cmd = self._follow_cmds.popleft()
+            if cmd[0] == "start":
+                _, fid, cfg, hold = cmd
+                self._follow_chans[cfg.id] = {"cfg": cfg, "id": fid, "hold": hold,
+                                              "last": time.time() + FOLLOW_GRACE_S}
+                changed = True
+            else:
+                info = self._follow_chans.pop(FOLLOW_PREFIX + cmd[1], None)
+                if info is not None:
+                    self.follow_ended.append((info["id"], "ended"))
+                    changed = True
+        return changed
+
+    def _expire_follows(self) -> bool:
+        now = time.time()
+        gone = []
+        for cid, info in self._follow_chans.items():
+            if cid in self._open_events:
+                info["last"] = now
+            elif now - info["last"] > info["hold"]:
+                gone.append(cid)
+        for cid in gone:
+            info = self._follow_chans.pop(cid)
+            self.follow_ended.append((info["id"], "quiet"))
+        return bool(gone)
+
     @property
     def listening(self) -> bool:
         return self._listen is not None
@@ -263,6 +354,19 @@ class Engine:
         """True while the receiver steps between several scan sets."""
         return self._scan_on
 
+    def start_search(self, settings) -> None:
+        """Sweep settings.start_hz..stop_hz for activity (the receiver must be running)."""
+        self._search_request = settings
+        self._dirty.set()
+
+    def stop_search(self) -> None:
+        self._search_request = False
+        self._dirty.set()
+
+    @property
+    def searching(self) -> bool:
+        return self.search is not None
+
     def start_iq_recording(self, path: str) -> None:
         self._iq_request = path
 
@@ -270,8 +374,11 @@ class Engine:
         self._iq_request = ""
 
     def _message(self, text: str) -> None:
+        if self.name:
+            text = f"{self.name}: {text}"
         stamp = datetime.now().strftime("%H:%M:%S")
         self._messages.append(f"[{stamp}] {text}")
+        self.bus.publish("message", {"text": text})
 
     def poll(self) -> Snapshot:
         """Collect everything new since the last poll (GUI thread). Consumes events/rows/messages."""
@@ -298,6 +405,11 @@ class Engine:
         rec = self._iq_rec
         snap.iq_recording = str(rec.path) if rec else None
         return snap
+
+    def status_snapshot(self) -> dict[str, ChannelStatus]:
+        """Copies of the latest per-channel status without consuming anything (any thread)."""
+        with self._lock:
+            return {k: ChannelStatus(**vars(v)) for k, v in self._status.items()}
 
     def history_snapshot(self) -> list[tuple[str, float, Optional[float]]]:
         with self._history_lock:
@@ -421,7 +533,7 @@ class Engine:
                         discard -= max(1, got)
                         pos += got
                         continue
-                    x = src.read(CHUNK_SAMPLES)
+                    x = src.read(chunk_size(src.sample_rate))
                 except EndOfStream:
                     self._message("IQ file playback finished")
                     self._running = False
@@ -465,6 +577,7 @@ class Engine:
             self._running = False
         finally:
             self._close_all_events()
+            self._finish_pending(force=True)
             rec, self._iq_rec = self._iq_rec, None
             if rec:
                 rec.close()
@@ -481,8 +594,9 @@ class Engine:
                 chunk = self._q.get(timeout=0.2)
             except queue.Empty:
                 continue
-            if self._scan_on and chunk.seq != self._tune_seq:
-                continue                       # read before the scanner's latest retune
+            self._apply_search_request(chunk)
+            if (self._scan_on or self.search is not None) and chunk.seq != self._tune_seq:
+                continue                       # read before the scanner's / search's latest retune
             t0 = time.perf_counter()
 
             self._handle_iq_request(chunk)
@@ -509,6 +623,8 @@ class Engine:
             if self._dirty.is_set():
                 self._dirty.clear()
                 replan = rebuild = True
+            if self._follow_cmds and self._apply_follow_cmds():
+                rebuild = True
             if self._scan_rebuild:               # moved to another set (even one at the same tuning)
                 self._scan_rebuild = False
                 rebuild = True
@@ -517,14 +633,31 @@ class Engine:
                 if self._scan_on and chunk.seq != self._tune_seq:
                     continue                   # the scanner is moving to another set
 
+            r = self.config.radio
+            if r.dc_correction or r.iq_correction:
+                chunk.samples = self._iqfix.process(chunk.samples, r.dc_correction, r.iq_correction)
+            self._measure_step(chunk)
             nfft = self.spectrum_fft if self.spectrum_fft in SPECTRUM_FFT_SIZES else 2048
             row = spectrum_db(chunk.samples, nfft)
             with self._lock:
                 self._spectrum.append((chunk.center, row))
+            if self.search is not None and self._source_tunable:
+                nxt = self.search.update(chunk.center, row, len(chunk.samples) / chunk.fs, time.time())
+                if nxt is not None and abs(nxt - chunk.center) > 1:
+                    self._request_tune(nxt)
+                    continue                   # the next chunks come from the new tuning
 
-            any_open, tone_wait = self._process_frames(chz, bank, chunk.samples, chunk.pos)
+            x = chunk.samples
+            if self.config.noise_blanker > 0:
+                x = self._nb.process(x, self.config.noise_blanker)
+            iq_ids = self._feed_iq(chunk, x, bank)
+            any_open, tone_wait = self._process_frames(chz, bank, x, chunk.pos, iq_ids)
             if self._scan_on:
                 self._scan_after_chunk(chz, chunk, any_open, tone_wait)
+            self._publish_status()
+            self._finish_pending()
+            if self._follow_chans and self._expire_follows():
+                self._scan_rebuild = True
 
             dt = time.perf_counter() - t0
             load = dt / (len(chunk.samples) / chunk.fs)
@@ -550,6 +683,14 @@ class Engine:
                  replan: bool = True) -> ChannelBank:
         tunable = self._source_tunable
         enabled = self.config.monitored_channels()
+        if self.search is not None:
+            # Searching: the search decides the tuning; receive whatever channels it covers.
+            self._scan_plan, self._scan, self._scan_on = None, None, False
+            self._look, self._suspended = None, set()
+            self._plan = classify(Plan(chunk.center, chunk.fs), enabled)
+            bank = ChannelBank(chz, self._with_listen(enabled), old, self.config.spurs)
+            self._apply_bank(bank, enabled)
+            return bank
         if not replan and self._scan_on and self._scan_plan is not None and self._scan is not None:
             return self._rebuild_scan(chz, old, chunk, self._scan_plan, enabled, expect=self._scan.index)
         sp = plan_scan(enabled, chunk.fs) if tunable and self.config.scan.enabled else None
@@ -561,13 +702,15 @@ class Engine:
         self._plan = plan
         if tunable and abs(plan.center - chunk.center) > 1:
             self._request_tune(plan.center)
-        bank = ChannelBank(chz, self._with_listen(enabled), old)
+        bank = ChannelBank(chz, self._with_listen(enabled), old, self.config.spurs)
         self._apply_bank(bank, enabled)
         return bank
 
     def _with_listen(self, chans: list) -> list:
         listen = self._listen
-        return chans + [listen] if listen is not None else chans
+        extra = [listen] if listen is not None else []
+        extra += [f["cfg"] for f in self._follow_chans.values()]
+        return chans + extra if extra else chans
 
     def _rebuild_scan(self, chz: Channelizer, old: Optional[ChannelBank], chunk: Chunk,
                       sp: ScanPlan, enabled: list, expect: Optional[int] = None) -> ChannelBank:
@@ -587,7 +730,7 @@ class Engine:
         if here:
             ids = set(sp.sets[idx].channel_ids)
             chans = [c for c in enabled if c.id in ids]
-        bank = ChannelBank(chz, self._with_listen(chans), old)
+        bank = ChannelBank(chz, self._with_listen(chans), old, self.config.spurs)
         self._apply_bank(bank, enabled, sp)        # statuses first, so a GUI poll never sees sets without them
         prio = {c.id for c in enabled if c.priority}
         self._prio_sets = {i for i, s in enumerate(sp.sets) if prio.intersection(s.channel_ids)}
@@ -598,6 +741,14 @@ class Engine:
         if ctl is None:
             ctl = ScanController(self.config.scan, len(sp.sets), idx if here else 0)
         ctl.n, ctl.skip = len(sp.sets), skip
+        by_id = {c.id: c for c in enabled}
+        every, dwells = [], []
+        for s in sp.sets:
+            members = [by_id[i] for i in s.channel_ids if i in by_id]
+            every.append(min((c.scan_every for c in members), default=1))
+            own = [c.dwell_s for c in members if c.dwell_s >= 0]
+            dwells.append(max(own) if own else None)
+        ctl.set_weights(every, dwells)
         self._scan_plan, self._scan, self._scan_on = sp, ctl, True
         if not here:
             # Scanning just started or the sets changed: go to the set nearest the current tuning.
@@ -627,6 +778,8 @@ class Engine:
         for ch in channels:
             if not ch.enabled:
                 status[ch.id] = ChannelStatus(state="disabled")
+            elif self.config.is_locked_out(ch):
+                status[ch.id] = ChannelStatus(state="locked_out")
             elif ch.id not in monitored_ids:
                 status[ch.id] = ChannelStatus(state="not_in_list")
             elif ch.id in rejected:
@@ -638,6 +791,12 @@ class Engine:
         listen = self._listen
         if listen is not None:
             status[LISTEN_ID] = ChannelStatus() if LISTEN_ID in live else ChannelStatus(state="out_of_band")
+        for cid in list(self._follow_chans):
+            if cid in live:
+                status[cid] = ChannelStatus()
+            else:                                    # outside the band received now: can't follow it
+                info = self._follow_chans.pop(cid)
+                self.follow_ended.append((info["id"], "out_of_band"))
         with self._lock:
             self._status = status
         if self.audio:
@@ -645,6 +804,7 @@ class Engine:
             keep = {ch.audio_device for ch in enabled}
             if listen is not None:
                 keep.add(listen.audio_device)
+            keep.update(f["cfg"].audio_device for f in self._follow_chans.values())
             self.audio.close_unused(keep)
 
     # ----------------------------------------------------------------- scanning
@@ -655,7 +815,7 @@ class Engine:
         dt = len(chunk.samples) / chunk.fs
         self._stream_t += dt
         listening = self._listen is not None
-        ctl.hold = self.scan_hold or listening          # listening pauses the scan
+        ctl.hold = self.scan_hold or listening or bool(self._follow_chans)   # listening / following pause it
         if self._look is not None and (listening or self._scan_cmds or self._tune_failed):
             self._abort_look(chz)
         failed = self._tune_failed
@@ -683,7 +843,7 @@ class Engine:
         if ctl.index in self._prio_sets:
             self._prio_seen[ctl.index] = self._stream_t
         if ctl.update(dt, any_open, tone_wait):
-            self._scan_hop(chz, ctl.next_index())
+            self._scan_hop(chz, ctl.next_index(weighted=True))
         else:
             self._maybe_priority_look(chz)
 
@@ -768,7 +928,7 @@ class Engine:
         self._look, self._suspended, self._resume_idx = None, set(), None
 
     def _process_frames(self, chz: Channelizer, bank: ChannelBank, x: np.ndarray,
-                        pos: int = -1) -> tuple[bool, float]:
+                        pos: int = -1, iq_ids: frozenset = frozenset()) -> tuple[bool, float]:
         rows = bank.rows
         cfgs = [r.cfg for r in rows]
         C = len(cfgs)
@@ -821,6 +981,13 @@ class Engine:
                     a = pm.take_audio(cfgs[i].id, hop)
                     out[i] = a if a is not None and len(a) == hop else 0.0
             for i, cfg in enumerate(cfgs):
+                if cfg.pre_roll > 0 and cfg.record:
+                    ring = self._preroll.get(cfg.id)
+                    want = int(cfg.pre_roll / frame_dur) + 2
+                    if ring is None or ring.maxlen != want:
+                        ring = self._preroll[cfg.id] = deque(ring or (), maxlen=want)
+                    ring.append(f.pre[i].copy())
+            for i, cfg in enumerate(cfgs):
                 cid = cfg.id
                 is_open = f.open[i]
                 if f.pending[i]:
@@ -828,7 +995,7 @@ class Engine:
                     # start of the transmission is not lost if the tone turns out to be right.
                     pre_since.setdefault(cid, now - frame_dur)
                     if prebuffer:
-                        pre.setdefault(cid, deque(maxlen=max_pre)).append(f.raw[i].copy())
+                        pre.setdefault(cid, deque(maxlen=max_pre)).append(f.pre[i].copy())
                 early = None
                 began = None
                 if is_open:
@@ -838,7 +1005,7 @@ class Engine:
                         # Play the buffered start, then everything else as many frames later.
                         if out is f.audio:
                             out = f.audio.copy()
-                        out[i] = f.raw[i]          # no fade-in between the buffered start and the rest
+                        out[i] = f.pre[i]          # no fade-in between the buffered start and the rest
                         delay[cid] = deque(early)
                 elif not f.pending[i]:
                     pre.pop(cid, None)
@@ -850,22 +1017,35 @@ class Engine:
                     head = np.concatenate(early) if early else None
                     if ev is None:
                         rec = None
+                        start = began if (began is not None and head is not None) else now - frame_dur
+                        roll = list(self._preroll.get(cid, ()))
+                        if roll:
+                            roll = roll[:-1]                        # this frame is recorded below
+                            if early:
+                                roll = roll[:max(0, len(roll) - len(early))]   # the head covers these
                         if cfg.record:
                             try:
-                                rec = WavRecorder(rec_dir, cfg.name, cfg.frequency, now)
+                                start_rec = start - len(roll) * frame_dur
+                                rec = make_recorder(rec_dir, cfg.name, cfg.frequency, start_rec,
+                                                    self.prefs.record_format)
                             except OSError as e:
                                 self._message(f"Recording failed for {cfg.name}: {e}")
-                        start = began if (began is not None and head is not None) else now - frame_dur
                         ev = _OpenEvent(rows[i].key, cfg.name, cfg.frequency, cfg.mode, start,
                                         float(f.rssi[i]), f.tones[i], f.dcs[i], rec)
+                        ev.trigger = getattr(cfg, "record_trigger", "squelch")
+                        if roll and rec is not None:
+                            self._record(ev, np.concatenate(roll), cfg)
                         open_events[cid] = ev
                         with self._history_lock:
                             self.history.append((cid, ev.start, None))
+                        self.bus.publish("open", {"channel_id": cid, "name": cfg.name,
+                                                  "frequency": cfg.frequency, "mode": cfg.mode, "time": ev.start})
                         if head is not None:
                             self._record(ev, head, cfg)
                     elif ev.holding:
                         # The signal came back within the hold time: same transmission.
                         ev.holding = False
+                        ev.post_left = 0
                         gap = ev.gap - (len(head) if head is not None else 0)
                         if gap > 0:
                             self._record(ev, np.zeros(gap, dtype=np.float32), cfg)
@@ -883,10 +1063,16 @@ class Engine:
                     if not ev.holding:
                         ev.holding = True
                         ev.gap = 0
+                        ev.post_left = int(cfg.post_roll * AUDIO_RATE)
+                        ev.post_written = 0
                         self._record(ev, f.audio[i], cfg)       # the squelch fade-out
+                    elif ev.post_left > 0:
+                        self._record(ev, f.pre[i], cfg)         # post-roll: what followed, ungated
+                        ev.post_left -= hop
+                        ev.post_written += hop
                     else:
                         ev.gap += hop
-                    if now - ev.last_open >= cfg.hold_time:
+                    if now - ev.last_open >= max(cfg.hold_time, cfg.post_roll):
                         self._close_event(cid, ev.last_open + frame_dur)
 
             if delay:
@@ -902,11 +1088,21 @@ class Engine:
                     if not f.open[i] and not any(fr.any() for fr in q) and not out[i].any():
                         del delay[cfg.id]          # the transmission has played out
 
+            any_solo = any(c.solo for c in cfgs)
+            audible = [(f.open[i] or c.id in delay or i in replaced) and not c.mute and c.id not in muted
+                       and (c.solo or not any_solo or c.id == LISTEN_ID) and c.volume > 0
+                       for i, c in enumerate(cfgs)]
+            for i, c in enumerate(cfgs):
+                if audible[i] and c.id != LISTEN_ID:
+                    self.replay.add(c.id, out[i], now)          # instant replay (#36)
+            hub = self.streams
+            if hub is not None and hub.streamers:              # streaming (#35)
+                for s in hub.streamers:
+                    sel = [i for i, c in enumerate(cfgs) if audible[i] and s.wants(c.id)]
+                    mono = (np.sum([out[i] * c_vol for i, c_vol in ((i, cfgs[i].volume) for i in sel)], axis=0)
+                            * master) if sel else np.zeros(hop, dtype=np.float32)
+                    s.push(np.clip(mono, -1.0, 1.0))
             if self.audio and self.audio.enabled:
-                any_solo = any(c.solo for c in cfgs)
-                audible = [(f.open[i] or c.id in delay or i in replaced) and not c.mute and c.id not in muted
-                           and (c.solo or not any_solo or c.id == LISTEN_ID) and c.volume > 0
-                           for i, c in enumerate(cfgs)]
                 priority_on = any(audible[i] and cfgs[i].priority for i in range(C))
                 gl = np.zeros(C, dtype=np.float32)
                 gr = np.zeros(C, dtype=np.float32)
@@ -921,11 +1117,16 @@ class Engine:
                     mix = np.empty((a.shape[1], 2), dtype=np.float32)
                     mix[:, 0] = gl[idx] @ a
                     mix[:, 1] = gr[idx] @ a
+                    rq = self._replay_play.get(key)
+                    if rq:                                      # an instant replay playing here
+                        r = self._take_replay(rq, mix.shape[0])
+                        mix[:, 0] += r
+                        mix[:, 1] += r
                     np.clip(mix, -1.0, 1.0, out=mix)
                     self.audio.write(key, mix)
 
         if pm is not None:
-            self._feed_plugins(pm, chz, feeds, parts, last, pos, len(x))
+            self._feed_plugins(pm, chz, feeds, parts, last, pos, len(x), iq_ids)
         if last is not None:
             with self._lock:
                 for i, cfg in enumerate(cfgs):
@@ -938,9 +1139,10 @@ class Engine:
                     st.state = "active" if last.open[i] else "idle"
         return any_open, self._tone_wait(cfgs, last)
 
-    def _feed_plugins(self, pm, chz: Channelizer, feeds: list, parts: dict, last, pos: int, n_in: int) -> None:
+    def _feed_plugins(self, pm, chz: Channelizer, feeds: list, parts: dict, last, pos: int, n_in: int,
+                      iq_ids: frozenset = frozenset()) -> None:
         """Hand this chunk of every channel with plugins attached to them (one block per channel)."""
-        fed = {cfg.id for _i, cfg, _d, _a in feeds}
+        fed = {cfg.id for _i, cfg, _d, _a in feeds} | set(iq_ids)
         t_end = time.time()
         for i, cfg, _want_d, _want_a in feeds:
             disc_parts, audio_parts = parts[i]
@@ -959,6 +1161,109 @@ class Engine:
         pm.channels_now(fed)
         for cid in [k for k in self._plug_end if k not in fed]:
             del self._plug_end[cid]
+
+    def _feed_iq(self, chunk: Chunk, x: np.ndarray, bank: Optional[ChannelBank]) -> frozenset:
+        """Give IQ plugins (plugin API 3) the IQ around their channels. Returns the ids fed."""
+        pm = self.plugins
+        if pm is None or bank is None:
+            return frozenset()
+        fed: set[str] = set()
+        live: set[tuple[str, float]] = set()
+        t0 = time.time() - len(x) / chunk.fs
+        for r in bank.rows:
+            cfg = r.cfg
+            if not cfg.decoders or cfg.id == LISTEN_ID:
+                continue
+            rates = pm.iq_rates(cfg)
+            if not rates:
+                continue
+            continuous = self._iq_end.get(cfg.id) == chunk.pos
+            iq = {}
+            for rate in rates:
+                key = (cfg.id, rate)
+                tap = self._iq_taps.get(key)
+                if tap is None or tap.fs != chunk.fs or tap.center != chunk.center or \
+                        (not tap.whole and tap.freq != cfg.frequency):
+                    tap = self._iq_taps[key] = IqTap(chunk.fs, chunk.center, cfg.frequency, rate)
+                    continuous = False
+                iq[rate] = (tap.process(x), tap.rate, tap.freq)
+                live.add(key)
+            self._iq_end[cfg.id] = chunk.pos + len(x)
+            st = self._status.get(cfg.id)
+            rssi = st.rssi_db if st is not None else -150.0
+            pm.feed_iq(cfg, iq, t0, rssi, bool(st and st.open), continuous, bool(st and st.carrier))
+            fed.add(cfg.id)
+        for key in [k for k in self._iq_taps if k not in live]:
+            del self._iq_taps[key]
+        for cid in [k for k in self._iq_end if k not in fed]:
+            del self._iq_end[cid]
+        return frozenset(fed)
+
+    def _apply_search_request(self, chunk: Chunk) -> None:
+        req = self._search_request
+        if req is None:
+            return
+        self._search_request = None
+        if req is False:
+            if self.search is not None:
+                self.search = None
+                self._message("Search stopped")
+            return
+        if not self._source_tunable:
+            self._message("Search needs a tunable receiver (not an IQ file)")
+            return
+        self.search = SearchController(req, chunk.fs, self.config.spurs, self.config.channels)
+        self._message(f"Searching {req.start_hz / 1e6:.3f}-{req.stop_hz / 1e6:.3f} MHz in "
+                      f"{len(self.search.centers)} step(s)")
+        self._request_tune(self.search.center)
+
+    def measure_reference(self, freq_hz: float, seconds: float = 2.0) -> None:
+        """Measure a reference carrier at freq_hz (calibration); the answer appears in measure_result."""
+        self.measure_result = None
+        self._measure = {"freq": float(freq_hz), "need": max(0.5, min(10.0, seconds)), "tap": None, "parts": []}
+
+    def _measure_step(self, chunk: Chunk) -> None:
+        m = self._measure
+        if m is None:
+            return
+        freq = m["freq"]
+        if abs(freq - chunk.center) > chunk.fs / 2 * 0.9:
+            self._measure = None
+            self.measure_result = {"freq": freq, "error": "The reference frequency is outside the current "
+                                   "tuning. Add a channel near it (or listen there) and try again."}
+            return
+        if m["tap"] is None or m["tap"].center != chunk.center:
+            # Wide enough for ±200 ppm (a cheap dongle can be off by 100+ ppm), at least 12 kHz.
+            want = min(chunk.fs / 2, max(12_000.0, 2.5 * 200e-6 * freq))
+            m["tap"], m["parts"] = IqTap(chunk.fs, chunk.center, freq, want), []
+        m["parts"].append(m["tap"].process(chunk.samples))
+        rate = m["tap"].rate
+        if sum(len(p) for p in m["parts"]) / rate < m["need"]:
+            return
+        iq = np.concatenate(m["parts"])[int(0.1 * rate):]          # skip the filter's start-up
+        self._measure = None
+        got = measure_peak(iq, rate, min(0.42 * rate, max(500.0, 200e-6 * freq)))
+        if got is None:
+            self.measure_result = {"freq": freq, "error": "No steady carrier found near the reference "
+                                   "frequency (a station with a constant carrier is needed)."}
+            return
+        off, snr = got
+        self.measure_result = {"freq": freq, "offset_hz": off, "snr_db": snr, "ppm": off / freq * 1e6,
+                               "current_ppm": self.config.radio.ppm,
+                               "suggested_ppm": int(round(self.config.radio.ppm - off / freq * 1e6))}
+
+    def _publish_status(self) -> None:
+        """About once a second, the receiver's state on the event bus (web API, metrics)."""
+        now = time.monotonic()
+        if now - self._status_t < 1.0 or not self.bus.subscribers:
+            return
+        self._status_t = now
+        with self._lock:
+            chans = {cid: {"rssi_db": round(st.rssi_db, 1), "noise_db": round(st.noise_db, 1), "open": st.open,
+                           "state": st.state, "tone": st.tone, "dcs": st.dcs} for cid, st in self._status.items()}
+        self.bus.publish("status", {"running": self._running, "center": self._center,
+                                    "sample_rate": self._fs, "dsp_load": round(self._dsp_load, 3),
+                                    "channels": chans})
 
     def _tone_wait(self, cfgs: list, f) -> float:
         """How long the scanner should wait for tone-squelched carriers whose tone is not known yet.
@@ -1008,15 +1313,90 @@ class Engine:
         if ev.recorder is not None:
             ev.recorder.close()
             path = str(ev.recorder.path)
+            if ev.trigger == "tone" and not (ev.tone or ev.dcs):
+                self._discard(path)                     # recorded only when a CTCSS/DCS tone was heard
+                path = ""
+            elif ev.trigger == "decoder":
+                # Keep it only if a decoder on this channel published something (decoders lag a little).
+                self._pending_close.append({"cid": cid, "ev": ev, "end": end, "path": path,
+                                            "due": time.time() + 2.0})
+                return
+        self._emit_activity(cid, ev, end, path)
+
+    def _emit_activity(self, cid: str, ev: "_OpenEvent", end: float, path: str) -> None:
         event = ActivityEvent(cid, ev.name, ev.frequency, ev.start, end, ev.peak, ev.tone, path, ev.mode, ev.dcs)
         with self._lock:
             self._events.append(event)
+        self.bus.publish("activity", {"channel_id": cid, "name": ev.name, "frequency": ev.frequency,
+                                      "mode": ev.mode, "start": ev.start, "end": end,
+                                      "duration": round(end - ev.start, 2), "peak_db": round(ev.peak, 1),
+                                      "tone": ev.tone, "dcs": ev.dcs, "recording": path, "time": end})
         with self._history_lock:
             for i in range(len(self.history) - 1, -1, -1):
                 h = self.history[i]
                 if h[0] == cid and h[2] is None:
                     self.history[i] = (cid, h[1], end)
                     break
+
+    @staticmethod
+    def _discard(path: str) -> None:
+        try:
+            Path(path).unlink()
+        except OSError:
+            pass
+
+    def _finish_pending(self, force: bool = False) -> None:
+        """Decoder-triggered recordings: keep the ones a decoder spoke during, delete the rest."""
+        for _, p in self._decodes.drain():
+            rec = p.get("record") or {}
+            self._recent_decodes.append((p.get("time", time.time()), str(rec.get("channel", ""))))
+        if not self._pending_close:
+            return
+        now = time.time()
+        keep = []
+        for item in self._pending_close:
+            if item["due"] > now and not force:
+                keep.append(item)
+                continue
+            ev = item["ev"]
+            hit = any(name == ev.name and ev.start - 1 <= t <= item["end"] + 2.0 for t, name in self._recent_decodes)
+            path = item["path"]
+            if not hit:
+                self._discard(path)
+                path = ""
+            self._emit_activity(item["cid"], ev, item["end"], path)
+        self._pending_close = keep
+
+    def _take_replay(self, q: deque, n: int) -> np.ndarray:
+        out = np.zeros(n, dtype=np.float32)
+        got = 0
+        while got < n and q:
+            a = q[0]
+            k = min(n - got, len(a))
+            out[got:got + k] = a[:k]
+            got += k
+            if k == len(a):
+                q.popleft()
+            else:
+                q[0] = a[k:]
+        return out
+
+    def replay_now(self, channel_id: Optional[str] = None, seconds: float = 30.0) -> tuple[Optional[str], float]:
+        """Play back the last `seconds` heard on a channel (None = the latest active one) on its
+        output device. Returns (channel id, seconds queued)."""
+        cid, audio = self.replay.take(channel_id, seconds)
+        if cid is None or not len(audio):
+            return None, 0.0
+        cfg = self.config.channel(cid)
+        key = cfg.audio_device if cfg is not None else ""
+        if self._running and self.audio is not None and self.audio.enabled:
+            q = self._replay_play.setdefault(key, deque())
+            q.clear()
+            q.append(audio * 0.9)
+        else:
+            from .audio import play_once
+            play_once(audio, key)
+        return cid, len(audio) / AUDIO_RATE
 
     def _close_all_events(self) -> None:
         now = time.time()

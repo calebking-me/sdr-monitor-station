@@ -74,10 +74,19 @@ def status_tone_text(st: Optional[ChannelStatus]) -> str:
 AUTO_MARGIN_DB = 8.0     # Auto squelch: this far above the noise floor
 
 
+def s_units(rssi_db: float, s9_dbfs: float) -> str:
+    """S-meter reading: 6 dB per S-unit below S9, dB over S9 above it."""
+    over = rssi_db - s9_dbfs
+    if over >= 0:
+        return f"S9+{over:.0f}" if over >= 1 else "S9"
+    return f"S{max(0, int(round(9 + over / 6)))}"
+
+
 class ChannelStrip(QFrame):
     """One row in the channel list with live controls (full or compact layout)."""
 
     decoder_name = staticmethod(lambda pid: pid.upper())     # plugin id -> name (set by the main window)
+    smeter_s9: Optional[float] = None       # dBFS that reads S9 when S-units are shown (None = off)
 
     changed = Signal()                      # live setting changed (no DSP rebuild needed)
     structureChanged = Signal()             # enable toggled (DSP rebuild)
@@ -240,6 +249,9 @@ class ChannelStrip(QFrame):
         summary = html.escape(channel_summary(c))
         sep = " " if self.compact else "<br>"
         self.name.setText(f"<b>{name}</b>{badges}{sep}<span style='color:{t['muted']}'>{summary}</span>")
+        # Screen readers: the strip and its meter are named after the channel (#48).
+        self.setAccessibleName(f"Channel {self.cfg.name}")
+        self.meter.setAccessibleName(f"{self.cfg.name} signal level")
         tips = [name, summary]
         if c.priority:
             tips.append("Priority channel: other channels are turned down while it is active")
@@ -292,10 +304,12 @@ class ChannelStrip(QFrame):
 
     def update_status(self, st: ChannelStatus | None) -> None:
         self.last_status = st
-        if st is None or st.state in ("disabled", "out_of_band", "stopped", "not_in_list", "scanning"):
+        if st is None or st.state in ("disabled", "out_of_band", "stopped", "not_in_list", "scanning",
+                                      "locked_out"):
             self.led.set_state(False)
             self.meter.set_values(-120, -120, self.cfg.squelch_db, False, dimmed=True)
-            text = {"out_of_band": "out of band", "disabled": "disabled"}.get(st.state if st else "", "")
+            text = {"out_of_band": "out of band", "disabled": "disabled",
+                    "locked_out": "L/O locked out"}.get(st.state if st else "", "")
             if st is not None and st.state == "scanning":
                 # Waiting for the scanner to reach this channel's set.
                 text = f"scanning · set {st.scan_set}" if st.scan_set else "scanning"
@@ -306,7 +320,12 @@ class ChannelStrip(QFrame):
         self.led.set_state(st.open, clean_color(self.cfg.color) or "#66ff66")
         self.meter.set_values(st.rssi_db, st.noise_db, self.cfg.squelch_db, st.open)
         text = status_tone_text(st)
-        self.tone.setText(f"♪ {text}" if text else "")
+        text = f"♪ {text}" if text else ""
+        if ChannelStrip.smeter_s9 is not None:
+            s_text = s_units(st.rssi_db, ChannelStrip.smeter_s9)
+            text = f"{s_text}  {text}" if text else s_text
+            self.meter.setAccessibleDescription(f"{st.rssi_db:.0f} dBFS, {s_text}")
+        self.tone.setText(text)
 
     @property
     def noise_db(self) -> Optional[float]:
@@ -577,9 +596,24 @@ class ChannelDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
+        from PySide6.QtWidgets import QScrollArea, QTabWidget
+        from .processing import ProcessingPage, ScanRecordPage
+        main = QWidget()
+        main.setLayout(form)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(main)
+        self.processing = ProcessingPage(cfg)
+        self.scan_rec = ScanRecordPage(cfg)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(scroll, "Channel")
+        self.tabs.addTab(self.processing, "Audio processing")
+        self.tabs.addTab(self.scan_rec, "Scanning && recording")
         lay = QVBoxLayout(self)
-        lay.addLayout(form)
+        lay.addWidget(self.tabs)
         lay.addWidget(buttons)
+        self.resize(560, 720)
         self.mode.currentIndexChanged.connect(self._on_mode)
         self._update_mode_widgets()
 
@@ -665,6 +699,8 @@ class ChannelDialog(QDialog):
         c.record = self.record.isChecked()
         c.hold_time = self.hold.value()
         c.color = clean_color(self._color)
+        self.processing.apply(c)
+        self.scan_rec.apply(c)
         if self._decoders:
             known = {d[0] for d in self._decoders}
             chosen = [self.decoders.item(i).data(Qt.UserRole) for i in range(self.decoders.count())

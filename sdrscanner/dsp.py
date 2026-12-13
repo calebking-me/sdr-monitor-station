@@ -25,6 +25,7 @@ import scipy.fft as sfft
 from scipy import signal
 
 from . import dcs
+from .chain import ChannelChain
 from .config import (  # noqa: F401  (CTCSS_TONES re-exported)
     CTCSS_TONES, MAX_FINE_TUNE, MODE_AM, MODE_FM, MODE_LSB, MODE_USB, SSB_LOW_HZ, SSB_MODES,
 )
@@ -158,13 +159,24 @@ def _frozen(a: np.ndarray) -> np.ndarray:
 
 # Filter designs depend only on the channel rate and are shared by every bank: scanning
 # rebuilds the bank at every retune, so designing them once keeps a retune cheap.
-@lru_cache(maxsize=32)
-def _channel_filter(ntaps: int, cutoff: float, rate: float, nc: int, n: int, shift: float = 0.0) -> np.ndarray:
-    """Channel filter in the frequency domain; `shift` moves the passband (SSB sidebands)."""
+@lru_cache(maxsize=64)
+def _channel_filter(ntaps: int, cutoff: float, rate: float, nc: int, n: int, shift: float = 0.0,
+                    spurs: tuple = ()) -> np.ndarray:
+    """Channel filter in the frequency domain; `shift` moves the passband (SSB sidebands).
+
+    `spurs`: ((offset Hz, width Hz), ...) relative to the channel's frequency, notched out by
+    subtracting a narrow band-pass from the taps, so the filter stays a proper FIR of the
+    same length (zeroing FFT bins would break the overlap-save convolution).
+    """
     taps = signal.firwin(ntaps, cutoff, fs=rate, window=("kaiser", 7.0))
+    k = np.arange(ntaps) - (ntaps - 1) / 2
     if shift:
-        k = np.arange(ntaps) - (ntaps - 1) / 2
         taps = taps * np.exp(2j * np.pi * shift * k / rate)
+    for off, width in spurs:
+        bp = signal.firwin(ntaps, max(width / 2, 2 * rate / ntaps), fs=rate, window=("kaiser", 7.0))
+        bp = bp * np.exp(2j * np.pi * off * k / rate)
+        gain = np.sum(taps * np.exp(-2j * np.pi * off * k / rate))       # the filter's own gain there
+        taps = taps - bp * gain
     return _frozen((sfft.fft(taps, nc) * (nc / n)).astype(np.complex64))
 
 
@@ -227,6 +239,7 @@ class _Row:
     fast_wrong: bool = False             # a different tone/code is clearly there
     wrong_streak: int = 0
     fine: float = 0.0                    # fine tune the row is tuned with (follows cfg.fine_tune_hz)
+    chain: Optional[ChannelChain] = None  # NR, notches, EQ, VAD... (created when first switched on)
 
 
 @dataclass
@@ -246,6 +259,9 @@ class BankFrame:
     # (C, hop) FM discriminator output (1.0 = the channel's nominal deviation), before de-emphasis and
     # audio filtering: what data decoders (plugins) work on. Meaningless for AM / SSB rows.
     disc: Optional[np.ndarray] = None
+    # (C, hop) audio before the squelch gate *after* the channel's processing (NR, notches, EQ...):
+    # what the listener hears. `raw` stays unprocessed for decoders.
+    pre: Optional[np.ndarray] = None
 
 
 class ChannelBank:
@@ -277,7 +293,8 @@ class ChannelBank:
     SSB_DECAY_DB_S = 12.0    # ...then let it fall this fast
     SSB_LEVEL_MIN = 3e-5     # most gain (-90 dBFS), so the noise between words isn't blown up
 
-    def __init__(self, chz: Channelizer, cfgs: Sequence[Any], previous: Optional["ChannelBank"] = None):
+    def __init__(self, chz: Channelizer, cfgs: Sequence[Any], previous: Optional["ChannelBank"] = None,
+                 spurs: Sequence = ()):
         self.chz = chz
         n, nc, hop = chz.n, chz.nc, chz.hop_c
         rate = chz.rate
@@ -305,8 +322,11 @@ class ChannelBank:
         ntaps = min(nc - hop - 1, 255) | 1
         H = np.empty((C, nc), dtype=np.complex64)
         for i, c in enumerate(cfgs):
+            lo, hi = c.passband()
+            here = tuple((round(f - (c.frequency + self._fine(c)), 1), float(w)) for f, w in spurs
+                         if lo - w / 2 <= f <= hi + w / 2)
             H[i] = _channel_filter(ntaps, channel_cutoff(c.bandwidth, c.mode), rate, nc, n,
-                                   ssb_shift(c.bandwidth, c.mode))
+                                   ssb_shift(c.bandwidth, c.mode), here)
         self.H = H
         self.scale = np.array([rate / (2 * np.pi * nominal_deviation(c.bandwidth)) for c in cfgs],
                               dtype=np.float32)
@@ -431,6 +451,12 @@ class ChannelBank:
 
         power = np.mean(y.real ** 2 + y.imag ** 2, axis=1)
         rssi = 10.0 * np.log10(power + 1e-20)
+        bank_rows = self.rows
+        for i, r in enumerate(bank_rows):           # pre-detector noise reduction (after the level)
+            if ChannelChain.if_active(r.cfg):
+                if r.chain is None:
+                    r.chain = ChannelChain()
+                y[i] = r.chain.process_if(y[i], r.cfg)
 
         # FM discriminator for all rows (AM rows are overwritten below).
         prev = np.concatenate((self.prev[:, None], y[:, :-1]), axis=1)
@@ -447,7 +473,20 @@ class ChannelBank:
 
         audio, self.voice_zi = signal.sosfilt(self.voice_sos, s, axis=1, zi=self.voice_zi)
         audio = (audio * HEADROOM).astype(np.float32)
-        raw = audio.copy()                     # before the squelch gate (pre-buffering)
+        raw = audio.copy()                     # before the squelch gate, unprocessed (decoders)
+        dt = chz.frame_seconds
+        voice: dict[int, bool] = {}
+        for i, r in enumerate(bank_rows):
+            cfg = r.cfg
+            if cfg.vad:
+                if r.chain is None:
+                    r.chain = ChannelChain()
+                voice[i] = r.chain.voice(raw[i], dt, cfg.hang_time)
+            if ChannelChain.audio_active(cfg):
+                if r.chain is None:
+                    r.chain = ChannelChain()
+                audio[i] = r.chain.process_audio(audio[i], cfg, r.squelch.open)
+        pre = audio.copy()                     # before the squelch gate, processed (pre-buffering)
 
         self._subaudio(d)
 
@@ -457,7 +496,6 @@ class ChannelBank:
         pending, tone_states = [], []
         gains = np.empty(C, dtype=np.float32)
         noise = np.empty(C)
-        dt = chz.frame_seconds
         for i, r in enumerate(self.rows):
             v = rssi_l[i]
             if not r.noise_init:
@@ -485,6 +523,8 @@ class ChannelBank:
                 elif state == 0 and r.fast_wrong:
                     state = -1
                 tone_ok = state == 1
+            if i in voice:
+                tone_ok = tone_ok and voice[i]      # voice squelch: speech, not just a carrier
             is_open = r.squelch.update(v, cfg.squelch_db, cfg.hysteresis_db, cfg.hang_time, tone_ok, dt)
             pending.append(squelched and r.squelch.carrier and not is_open)
             tone_states.append(state)
@@ -498,7 +538,7 @@ class ChannelBank:
 
         g = gains[:, None] + (targets - gains)[:, None] * self.ramp01[None, :]
         audio *= g
-        return BankFrame(audio, rssi, noise, opened, carrier, tones, codes, raw, pending, tone_states, d)
+        return BankFrame(audio, rssi, noise, opened, carrier, tones, codes, raw, pending, tone_states, d, pre)
 
     def _am_detect(self, y: np.ndarray) -> np.ndarray:
         """Envelope detector with carrier-tracking AGC: output = modulation index."""
@@ -781,3 +821,40 @@ def complex_to_u8(x: np.ndarray) -> np.ndarray:
     f[0::2] = x.real
     f[1::2] = x.imag
     return np.clip(np.round(f * 128.0 + 127.4), 0, 255).astype(np.uint8)
+
+
+class IqTap:
+    """IQ around one frequency for plugins that want raw samples (plugin API 3, INPUT_IQ).
+
+    Mixes `freq` down to 0 Hz, low-pass filters and decimates by an integer factor so the
+    output rate is the nearest at or above `want_rate`. State carries over between chunks,
+    so the output is continuous. want_rate <= 0 (or >= the capture rate) passes the whole
+    capture through untouched.
+    """
+
+    def __init__(self, fs: float, center: float, freq: float, want_rate: float):
+        self.fs, self.center = float(fs), float(center)
+        self.whole = want_rate <= 0 or want_rate >= fs
+        self.decim = 1 if self.whole else max(1, int(fs // want_rate))
+        self.rate = self.fs / self.decim
+        self.freq = self.center if self.whole else float(freq)
+        self.offset = self.freq - self.center
+        self.phase = 0.0
+        self.skip = 0                                  # input samples before the next kept one
+        if not self.whole:
+            ntaps = min(511, 8 * self.decim + 1) | 1
+            self.h = signal.firwin(ntaps, 0.42 * self.rate, fs=self.fs).astype(np.float32)
+            self.zi = np.zeros(ntaps - 1, dtype=np.complex64)
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        if self.whole:
+            return x
+        n = len(x)
+        step = -2 * np.pi * self.offset / self.fs
+        ph = self.phase + step * np.arange(n)
+        self.phase = float((self.phase + step * n) % (2 * np.pi))
+        mixed = x * np.exp(1j * ph).astype(np.complex64)
+        y, self.zi = signal.lfilter(self.h, 1.0, mixed, zi=self.zi)
+        out = y[self.skip::self.decim]
+        self.skip = (self.skip - n) % self.decim
+        return out.astype(np.complex64)

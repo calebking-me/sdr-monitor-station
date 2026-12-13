@@ -17,9 +17,13 @@ import sys
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from . import dcs
+from .calibrate import clean_spurs
+
+if TYPE_CHECKING:
+    from .search import SearchSettings
 
 PROFILE_VERSION = 4
 MAX_PROFILE_BYTES = 5 * 1024 * 1024
@@ -37,11 +41,17 @@ MAX_SCAN_BUSY = 600.0
 MAX_SCAN_SETTLE_MS = 1000.0
 DEFAULT_PRIORITY_INTERVAL = 2.0   # s between priority checks while scanning (0 = off)
 MAX_PRIORITY_INTERVAL = 60.0
+MAX_PRE_ROLL = 5.0               # s of pre-/post-roll a recording may keep
+RECORD_TRIGGERS = ("squelch", "tone", "decoder")
+MAX_NOTCHES = 4
 
 SOURCE_RTLSDR = "rtlsdr"
 SOURCE_RTLTCP = "rtl_tcp"
 SOURCE_FILE = "file"
-SOURCE_TYPES = (SOURCE_RTLSDR, SOURCE_RTLTCP, SOURCE_FILE)
+SOURCE_SOAPY = "soapy"            # any SoapySDR device (Airspy, HackRF, SDRplay, LimeSDR, SoapyRemote...)
+SOURCE_SPYSERVER = "spyserver"    # an Airspy / RTL-SDR shared with SpyServer
+SOURCE_KIWI = "kiwisdr"           # a KiwiSDR (HF, 12 kHz IQ: one channel at a time)
+SOURCE_TYPES = (SOURCE_RTLSDR, SOURCE_RTLTCP, SOURCE_FILE, SOURCE_SOAPY, SOURCE_SPYSERVER, SOURCE_KIWI)
 
 # Sample rates the RTL2832U handles reliably (Hz).
 RTL_SAMPLE_RATES = (
@@ -134,6 +144,22 @@ def clean_decoders(value: Any) -> list[str]:
             if _PLUGIN_ID_RE.match(v) and v not in out:
                 out.append(v)
     return out[:MAX_CHANNEL_DECODERS]
+
+
+def clean_notches(value: Any, fx: Optional["_Fixer"] = None) -> list[list[float]]:
+    """Manual notches: up to MAX_NOTCHES [frequency Hz, width Hz, depth dB], each clamped."""
+    out: list[list[float]] = []
+    if not isinstance(value, (list, tuple)):
+        return out
+    for item in value[:MAX_NOTCHES]:
+        try:
+            f, w, dpt = (parse_float(v) for v in item)
+        except (TypeError, ValueError):
+            if fx is not None:
+                fx.warn(f"invalid notch {item!r} skipped")
+            continue
+        out.append([min(max(f, 50.0), 23_900.0), min(max(w, 5.0), 2_000.0), min(max(dpt, 3.0), 60.0)])
+    return out
 
 
 def parse_float(value: Any) -> float:
@@ -235,6 +261,24 @@ class ChannelConfig:
     fine_tune_hz: float = 0.0             # receive this much above the frequency (SSB clarifier)
     color: str = ""
     decoders: list[str] = field(default_factory=list)   # plugins decoding this channel (plugin ids)
+    # Signal processing (see chain.py); all off by default.
+    nr: float = 0.0                       # audio noise reduction strength 0..1
+    if_nr: float = 0.0                    # pre-detector (IF) noise reduction strength 0..1
+    auto_notch: bool = False              # remove steady tones / heterodynes automatically
+    notches: list[list[float]] = field(default_factory=list)   # up to 4 [Hz, width Hz, depth dB]
+    eq_low_db: float = 0.0                # 300 Hz shelf
+    eq_mid_db: float = 0.0                # 1 kHz peak
+    eq_high_db: float = 0.0               # 2.5 kHz shelf
+    level: bool = False                   # loudness levelling
+    vad: bool = False                     # open only on speech (voice-activity squelch)
+    # Scanning.
+    lockout: bool = False                 # skipped by scanning and search, still listed
+    scan_every: int = 1                   # check this channel's set only every Nth pass (1 = always)
+    dwell_s: float = -1.0                 # dwell after a transmission; -1 = the scan setting
+    # Recording.
+    pre_roll: float = 0.0                 # s of audio from before the squelch opened
+    post_roll: float = 0.0                # s kept after it closed
+    record_trigger: str = "squelch"       # keep recordings: always | "tone" decoded | "decoder" output
     id: str = field(default_factory=_new_id)
 
     @classmethod
@@ -293,6 +337,21 @@ class ChannelConfig:
         ch.audio_device = clean_text(d.get("audio_device", ""), 256)
         ch.color = clean_color(d.get("color", ""))
         ch.decoders = clean_decoders(d.get("decoders"))
+        ch.nr = fx.num(d.get("nr", 0.0), 0.0, 0.0, 1.0, "noise reduction")
+        ch.if_nr = fx.num(d.get("if_nr", 0.0), 0.0, 0.0, 1.0, "IF noise reduction")
+        ch.auto_notch = fx.boolean(d.get("auto_notch", False), False, "automatic notch")
+        ch.notches = clean_notches(d.get("notches"), fx)
+        for key, label in (("eq_low_db", "EQ low"), ("eq_mid_db", "EQ mid"), ("eq_high_db", "EQ high")):
+            setattr(ch, key, fx.num(d.get(key, 0.0), 0.0, -12.0, 12.0, label))
+        ch.level = fx.boolean(d.get("level", False), False, "levelling")
+        ch.vad = fx.boolean(d.get("vad", False), False, "voice squelch")
+        ch.lockout = fx.boolean(d.get("lockout", False), False, "lockout")
+        ch.scan_every = fx.integer(d.get("scan_every", 1), 1, 1, 20, "scan every")
+        ch.dwell_s = fx.num(d.get("dwell_s", -1.0), -1.0, -1.0, MAX_SCAN_DWELL, "dwell")
+        ch.pre_roll = fx.num(d.get("pre_roll", 0.0), 0.0, 0.0, MAX_PRE_ROLL, "pre-roll")
+        ch.post_roll = fx.num(d.get("post_roll", 0.0), 0.0, 0.0, MAX_PRE_ROLL, "post-roll")
+        trig = str(d.get("record_trigger", "squelch"))
+        ch.record_trigger = trig if trig in RECORD_TRIGGERS else "squelch"
         cid = str(d.get("id", "") or "")
         ch.id = cid if _ID_RE.match(cid) else _new_id()
         return ch
@@ -353,6 +412,10 @@ class RadioConfig:
     direct_sampling: str = "off"          # see DIRECT_SAMPLING
     upconverter_hz: float = 0.0           # e.g. 125 MHz for a Ham It Up; 0 = none
     bias_tee: bool = False                # 4.5 V on the antenna input (RTL-SDR Blog dongles)
+    dc_correction: bool = False           # remove the DC spike at the centre of the capture
+    iq_correction: bool = False           # correct I/Q gain and phase imbalance (mirror images)
+    soapy_args: str = ""                  # SoapySDR device arguments, e.g. "driver=airspy"
+    soapy_rate: float = 0.0               # SoapySDR sample rate (0 = the sample rate above)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], warnings: Optional[list[str]] = None) -> "RadioConfig":
@@ -386,6 +449,10 @@ class RadioConfig:
         rc.direct_sampling = ds
         rc.upconverter_hz = fx.num(d.get("upconverter_hz", 0.0), 0.0, 0.0, MAX_UPCONVERTER, "upconverter offset")
         rc.bias_tee = fx.boolean(d.get("bias_tee", False), False, "bias tee")
+        rc.dc_correction = fx.boolean(d.get("dc_correction", False), False, "DC correction")
+        rc.iq_correction = fx.boolean(d.get("iq_correction", False), False, "IQ correction")
+        rc.soapy_args = clean_text(d.get("soapy_args", ""), 256)
+        rc.soapy_rate = fx.num(d.get("soapy_rate", 0.0), 0.0, 0.0, 61.44e6, "SoapySDR sample rate")
         return rc
 
 
@@ -433,8 +500,20 @@ class AppConfig:
     master_volume: float = 1.0            # 0..1, applied to every channel
     master_mute: bool = False
     tone_prebuffer: bool = True           # play the start of tone-squelched transmissions (adds delay)
+    noise_blanker: float = 0.0            # impulse blanker threshold (x median level); 0 = off
+    spurs: list[list[float]] = field(default_factory=list)   # receiver spurs: [Hz, width Hz] (blanked)
+    search: "SearchSettings" = field(default_factory=lambda: _search_settings())
+    schedule: list = field(default_factory=list)            # schedule.Rule (time-of-day automation)
+    talkgroups: Any = field(default_factory=lambda: _talkgroup_db())     # trunking.TalkgroupDB (#20)
+    trunking: Any = field(default_factory=lambda: _trunk_settings())     # trunking.TrunkSettings (#18)
+    receivers: list[RadioConfig] = field(default_factory=list)          # extra receivers (#11)
+    bookmarks: list = field(default_factory=list)                       # [[Hz, name, mode]] (#47)
+    # Extra receivers: the channel ids this config's engine receives (not saved; None = all).
+    receiver_filter: Optional[set] = field(default=None, repr=False, compare=False)
     # Problems found while loading (not saved).
     load_warnings: list[str] = field(default_factory=list, repr=False, compare=False)
+    # Channels locked out until the program closes (not saved).
+    session_lockouts: set[str] = field(default_factory=set, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -452,6 +531,14 @@ class AppConfig:
             "master_volume": self.master_volume,
             "master_mute": self.master_mute,
             "tone_prebuffer": self.tone_prebuffer,
+            "noise_blanker": self.noise_blanker,
+            "spurs": [list(sp) for sp in self.spurs],
+            "search": self.search.to_dict(),
+            "schedule": _rules_to_dicts(self.schedule),
+            "talkgroups": self.talkgroups.to_list(),
+            "trunking": self.trunking.to_dict(),
+            "receivers": [asdict(r) for r in self.receivers],
+            "bookmarks": [list(b) for b in self.bookmarks],
         }
 
     @classmethod
@@ -491,7 +578,19 @@ class AppConfig:
             master_volume=fx.num(d.get("master_volume", 1.0), 1.0, 0.0, 1.0, "master volume"),
             master_mute=fx.boolean(d.get("master_mute", False), False, "master mute"),
             tone_prebuffer=fx.boolean(d.get("tone_prebuffer", True), True, "tone pre-buffer"),
+            noise_blanker=fx.num(d.get("noise_blanker", 0.0), 0.0, 0.0, 50.0, "noise blanker"),
         )
+        cfg.spurs = clean_spurs(d.get("spurs"), fx.warn)
+        cfg.search = _search_settings(d.get("search"), fx.warn)
+        from .schedule import clean_rules
+        cfg.schedule = clean_rules(d.get("schedule"), fx.warn)
+        from .trunking import TalkgroupDB, TrunkSettings
+        cfg.talkgroups = TalkgroupDB.from_list(d.get("talkgroups"), fx.warn)
+        cfg.trunking = TrunkSettings.from_dict(d.get("trunking"))
+        cfg.bookmarks = clean_bookmarks(d.get("bookmarks"))
+        recv = d.get("receivers", [])
+        cfg.receivers = [RadioConfig.from_dict(r, warnings) for r in (recv if isinstance(recv, list) else [])
+                         if isinstance(r, dict)][:MAX_RECEIVERS - 1]
         cfg.groups = _load_groups(d.get("groups", []), {c.id for c in channels}, warnings)
         active = clean_text(d.get("active_group", ""), MAX_GROUP_NAME)
         g = cfg.group(active) if active else None
@@ -519,9 +618,16 @@ class AppConfig:
         return list(self.channels) if ids is None else [c for c in self.channels if c.id in ids]
 
     def monitored_channels(self) -> list[ChannelConfig]:
-        """Channels that are received right now: enabled and in the active list."""
+        """Channels that are received right now: enabled, not locked out, and in the active list."""
         ids = self.active_ids()
-        return [c for c in self.channels if c.enabled and (ids is None or c.id in ids)]
+        out = self.session_lockouts
+        if self.receiver_filter is not None:
+            ids = self.receiver_filter if ids is None else ids & self.receiver_filter
+        return [c for c in self.channels if c.enabled and not c.lockout and c.id not in out
+                and (ids is None or c.id in ids)]
+
+    def is_locked_out(self, ch: ChannelConfig) -> bool:
+        return ch.lockout or ch.id in self.session_lockouts
 
     def groups_of(self, ch_id: str) -> list[str]:
         return [g.name for g in self.groups if ch_id in g.ids]
@@ -558,6 +664,16 @@ class AppConfig:
         if self.recordings_dir:
             return Path(self.recordings_dir)
         return Path.home() / "SDRScanner" / "recordings"
+
+
+def _rules_to_dicts(rules) -> list:
+    from .schedule import rules_to_dicts
+    return rules_to_dicts(rules)
+
+
+def _search_settings(d=None, warn=None):
+    from .search import SearchSettings
+    return SearchSettings.from_dict(d, warn) if d is not None else SearchSettings()
 
 
 def unique_group_name(cfg: AppConfig, wanted: str) -> str:
@@ -627,6 +743,38 @@ def user_config_dir() -> Path:
 
 def last_profile_path() -> Path:
     return user_config_dir() / "last_profile.json"
+
+
+MAX_BOOKMARKS = 500
+
+
+def clean_bookmarks(raw) -> list:
+    out = []
+    for b in (raw if isinstance(raw, list) else [])[:MAX_BOOKMARKS]:
+        if not isinstance(b, (list, tuple)) or len(b) < 2:
+            continue
+        try:
+            f = float(b[0])
+        except (TypeError, ValueError):
+            continue
+        if not (MIN_FREQ <= f <= MAX_FREQ) or f != f:
+            continue
+        mode = b[2] if len(b) > 2 and b[2] in MODES else ""
+        out.append([round(f), clean_text(b[1], 40) or f"{f / 1e6:.4f}", mode])
+    return out
+
+
+MAX_RECEIVERS = 4                 # the main receiver plus up to 3 extra dongles / servers
+
+
+def _talkgroup_db():
+    from .trunking import TalkgroupDB
+    return TalkgroupDB()
+
+
+def _trunk_settings():
+    from .trunking import TrunkSettings
+    return TrunkSettings()
 
 
 def guess_mode(freq_hz: float) -> str:

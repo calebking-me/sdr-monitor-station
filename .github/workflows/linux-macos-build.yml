@@ -1,0 +1,92 @@
+name: Linux and macOS builds
+
+# Test builds (artifacts only, no releases): a Linux AppImage and a macOS app.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  appimage:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: System libraries (Qt, audio, USB)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 \
+            libxcb-shape0 libportaudio2 libusb-1.0-0 librtlsdr0 libfuse2
+      - name: Tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+          python -m pytest -q
+      - name: appimagetool (pinned release)
+        run: |
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+      - name: Build AppImage and self-test it
+        env:
+          QT_QPA_PLATFORM: offscreen
+          APPIMAGETOOL: ./appimagetool
+        run: |
+          python -m pip install "pyinstaller>=6.3"
+          packaging/build_appimage.sh python
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SDRScanner-linux-x86_64
+          path: |
+            dist/SDRScanner-*-x86_64.AppImage
+            dist/selftest-linux.txt
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Libraries (rtl-sdr, PortAudio)
+        run: brew install librtlsdr portaudio
+      - name: Tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+          python -m pytest -q
+      - name: Build the app and self-test it
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m pip install "pyinstaller>=6.3"
+          python -m PyInstaller packaging/sdrscanner.spec --noconfirm
+          dist/SDRScanner/SDRScanner --self-test dist/selftest-macos.txt || { cat dist/selftest-macos.txt; exit 1; }
+          VERSION=$(python -c 'import sdrscanner; print(sdrscanner.__version__)')
+          ditto -c -k --keepParent dist/SDRScanner.app "dist/SDRScanner-$VERSION-macos-arm64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SDRScanner-macos-arm64
+          path: |
+            dist/SDRScanner-*-macos-arm64.zip
+            dist/selftest-macos.txt
+          if-no-files-found: error

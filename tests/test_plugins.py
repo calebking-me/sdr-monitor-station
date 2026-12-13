@@ -71,7 +71,7 @@ def test_builtin_plugins_are_valid_and_on_by_default(manager):
     for cls in BUILTIN_PLUGINS:
         assert valid_plugin_class(cls) is None, cls
     pm = manager()
-    assert {lp.id for lp in pm.plugins()} == {"pocsag", "cw", "dmr", "acars", "atis", "snr"}
+    assert {lp.id for lp in pm.plugins()} == {c.id for c in BUILTIN_PLUGINS} >= {"pocsag", "cw", "dmr", "acars"}
     assert all(lp.enabled and lp.builtin for lp in pm.plugins())
 
 
@@ -328,15 +328,17 @@ def test_the_readme_example_plugin_works(manager):
 # ---------------------------------------------------------------------------- packaging plugins separately
 
 BUILTIN_DIR = __import__("pathlib").Path(__file__).resolve().parents[1] / "sdrscanner" / "plugins" / "builtin"
-PACKAGES = ["pocsag", "cw", "dmr", "acars", "atis", "snr"]
+PACKAGES = sorted(p.name for p in BUILTIN_DIR.iterdir() if (p / "__init__.py").is_file())
 
 
 def test_builtin_plugins_use_only_the_public_plugin_api():
-    """Each built-in plugin is a package that imports nothing of the program but sdrscanner.plugins(.api),
+    """Each built-in plugin is a package that imports nothing of the program but sdrscanner.plugins(.api / .toolkit),
     so it can be moved out and distributed on its own."""
     import ast
     import sys as _sys
-    allowed_third_party = {"numpy", "scipy", "PySide6"}
+    # numpy, scipy and PySide6 ship with the program; the speech recognisers are optional imports the
+    # transcription plugin loads lazily and copes without.
+    allowed_third_party = {"numpy", "scipy", "PySide6", "faster_whisper", "vosk"}
     for name in PACKAGES:
         for path in (BUILTIN_DIR / name).glob("*.py"):
             tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -349,7 +351,8 @@ def test_builtin_plugins_use_only_the_public_plugin_api():
                 for full in names:
                     top = full.split(".")[0]
                     if top == "sdrscanner":
-                        assert full in ("sdrscanner.plugins", "sdrscanner.plugins.api"), f"{path.name}: {full}"
+                        assert full in ("sdrscanner.plugins", "sdrscanner.plugins.api", "sdrscanner.plugins.toolkit"), \
+                            f"{path.name}: {full}"
                     else:
                         assert top in _sys.stdlib_module_names or top in allowed_third_party, f"{path.name}: {full}"
 

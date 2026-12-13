@@ -396,6 +396,11 @@ class PluginSettingsDialog(QDialog):
         return {s.key: _widget_value(s, self.widgets[s.key]) for s in self.settings}
 
 
+PERMISSION_TEXT = {"network": "sends or receives data over the network",
+                   "files": "reads or writes files outside its own data folder",
+                   "process": "runs other programs", "listen": "accepts network connections"}
+
+
 class PluginsDialog(QDialog):
     """Turn plugins on and off, change their settings, see what failed to load."""
 
@@ -426,6 +431,17 @@ class PluginsDialog(QDialog):
         self.settings_btn.clicked.connect(self.edit_settings)
         folder = QPushButton("Open plugin folder")
         folder.clicked.connect(open_folder)
+        self.reload_btn = QPushButton("Reload")
+        self.reload_btn.setToolTip("Load the plugin's file again after you edited it")
+        self.reload_btn.clicked.connect(self.reload_selected)
+        self.isolate_btn = QPushButton("Run in its own process")
+        self.isolate_btn.setCheckable(True)
+        self.isolate_btn.setToolTip("A crash or hang then only stops the plugin's own process (plugin-folder "
+                                    "plugins only; their custom panel is replaced by the standard table)")
+        self.isolate_btn.clicked.connect(self.toggle_isolated)
+        hub = QPushButton("Get plugins…")
+        hub.setToolTip("Install plugins from a plugin index (an address you choose)")
+        hub.clicked.connect(self.open_hub)
         self.problems = QPlainTextEdit(readOnly=True)
         self.problems.setMaximumHeight(90)
         note = QLabel("Plugin files (.py) or plugin folders in the plugin folder are loaded when the program "
@@ -438,7 +454,10 @@ class PluginsDialog(QDialog):
         close.rejected.connect(self.reject)
         row = QHBoxLayout()
         row.addWidget(self.settings_btn)
+        row.addWidget(self.reload_btn)
+        row.addWidget(self.isolate_btn)
         row.addWidget(folder)
+        row.addWidget(hub)
         row.addStretch(1)
         lay = QVBoxLayout(self)
         lay.addWidget(self.table)
@@ -493,23 +512,79 @@ class PluginsDialog(QDialog):
         if lp is None:
             self.about.setText("")
             self.settings_btn.setEnabled(False)
+            self.reload_btn.setEnabled(False)
+            self.isolate_btn.setEnabled(False)
             return
+        own = not lp.builtin and not lp.source.startswith("package ")
+        self.reload_btn.setEnabled(own)
+        self.isolate_btn.setEnabled(own)
+        self.isolate_btn.setChecked(self.manager.store.isolated(lp.id))
         cls = lp.cls
         modes = ", ".join(cls.modes)
         by = f" by {html.escape(cls.author)}" if cls.author else ""
         self.about.setText(f"<b>{html.escape(cls.name)}</b> {html.escape(str(cls.version))}{by}<br>"
                            f"{html.escape(cls.description)}<br>"
                            f"<span style='color:{theme.tokens()['muted']}'>Works on {html.escape(modes)} "
-                           f"channels.</span>")
+                           f"channels.</span>" + self._permissions_html(cls))
         self.settings_btn.setEnabled(bool(cls.settings))
+
+    @staticmethod
+    def _permissions_html(cls) -> str:
+        perms = [p for p in getattr(cls, "permissions", ()) or ()]
+        if not perms:
+            return ""
+        return "<br><b>Declares that it:</b> " + html.escape(", ".join(PERMISSION_TEXT.get(p, p) for p in perms))
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() != 0:
             return
         pid = item.data(Qt.UserRole)
-        self.manager.set_enabled(pid, item.checkState() == Qt.Checked)
+        on = item.checkState() == Qt.Checked
+        lp = self.manager.get(pid)
+        perms = list(getattr(lp.cls, "permissions", ()) or ()) if lp is not None else []
+        if on and lp is not None and not lp.enabled and perms:
+            text = (f"{lp.name} declares that it:\n\n" + "\n".join(f"  • {PERMISSION_TEXT.get(p, p)}" for p in perms)
+                    + "\n\nTurn it on?")
+            box = QMessageBox(QMessageBox.Question, "Turn on plugin", text, QMessageBox.Yes | QMessageBox.No, self)
+            box.setTextFormat(Qt.PlainText)
+            if box.exec() != QMessageBox.Yes:
+                self.refresh()
+                return
+        self.manager.set_enabled(pid, on)
         self.refresh()
         self.pluginsChanged.emit()
+
+    def reload_selected(self) -> None:
+        lp = self.selected()
+        if lp is None:
+            return
+        problem = self.manager.reload(lp.id)
+        self.refresh()
+        self.pluginsChanged.emit()
+        box = QMessageBox(QMessageBox.Warning if problem else QMessageBox.Information, "Reload plugin",
+                          f"Could not reload {lp.name} (the previous version keeps running):\n{problem}"
+                          if problem else f"{lp.name} reloaded.", QMessageBox.Ok, self)
+        box.setTextFormat(Qt.PlainText)
+        box.exec()
+
+    def toggle_isolated(self) -> None:
+        lp = self.selected()
+        if lp is None:
+            return
+        problem = self.manager.set_isolated(lp.id, self.isolate_btn.isChecked())
+        if problem:
+            QMessageBox.warning(self, "Plugins", problem)
+        self.refresh()
+        self.pluginsChanged.emit()
+
+    def open_hub(self) -> None:
+        from .hub import HubDialog
+        dlg = HubDialog(self.manager, self)
+        dlg.exec()
+        if dlg.installed:
+            QMessageBox.information(self, "Plugins", "Installed: " + ", ".join(dlg.installed) +
+                                    "\n\nNew plugins are loaded when the program starts next time "
+                                    "(an updated one can be reloaded here).")
 
     def edit_settings(self) -> None:
         lp = self.selected()

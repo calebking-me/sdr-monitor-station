@@ -54,7 +54,7 @@ class SimulatedSource(IQSource):
 
     def __init__(self, transmitters: list[SimTransmitter], sample_rate: float = 2_400_000.0,
                  noise_db: float = -60.0, realtime: bool = True, seed: int = 1,
-                 tune_range: tuple[float, float] = (24e6, 1_766e6)):
+                 tune_range: tuple[float, float] = (24e6, 1_766e6), xtal_ppm: float = 0.0):
         super().__init__()
         self.transmitters = transmitters
         self.fs = float(sample_rate)
@@ -66,6 +66,10 @@ class SimulatedSource(IQSource):
         self.retunes: list[float] = []
         self._phase = [0.0] * len(transmitters)
         self._t0 = 0.0
+        # A crystal that runs xtal_ppm fast tunes that much high, so signals appear low; set_ppm
+        # corrects it the way librtlsdr's frequency correction does.
+        self.xtal_ppm = float(xtal_ppm)
+        self.ppm = 0
 
     @property
     def stream_time(self) -> float:
@@ -91,14 +95,15 @@ class SimulatedSource(IQSource):
         pass
 
     def set_ppm(self, ppm: int) -> None:
-        pass
+        self.ppm = int(ppm)
 
     def read(self, n: int) -> np.ndarray:
         fs = self.fs
         t = (self.n + np.arange(n)) / fs
         x = (self.rng.standard_normal(n) + 1j * self.rng.standard_normal(n)) * self.noise_amp
+        lo = self.center * (1 + (self.xtal_ppm - self.ppm) * 1e-6)
         for k, tx in enumerate(self.transmitters):
-            off = tx.frequency - self.center
+            off = tx.frequency - lo
             if abs(off) > fs / 2:
                 continue
             on = tx.on(t)

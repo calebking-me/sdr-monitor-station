@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -21,7 +22,7 @@ WINDOW_MODES = ("normal", "borderless", "fullscreen")
 
 @dataclass
 class ViewSettings:
-    theme: str = "dark"                 # dark | light
+    theme: str = "dark"                 # dark | light | contrast (high contrast)
     layout: str = "vertical"            # vertical (spectrum above channels) | horizontal
     window_mode: str = "normal"         # normal | borderless | fullscreen
     always_on_top: bool = False
@@ -46,10 +47,14 @@ class ViewSettings:
     geometry: str = ""                  # base64 QMainWindow.saveGeometry()
     splitter: str = ""                  # base64 QSplitter.saveState()
     tab: int = 0
+    text_scale: float = 1.0             # 0.8 .. 2.0 x the system font size
+    language: str = ""                  # "" = the system language (translations in sdrscanner/i18n)
+    smeter: bool = False                # show S-units on the channel strips
+    smeter_s9: float = -50.0            # dBFS that reads S9 (calibrate against a known signal)
 
     def validate(self) -> "ViewSettings":
         d = ViewSettings()
-        if self.theme not in ("dark", "light"):
+        if self.theme not in ("dark", "light", "contrast"):
             self.theme = d.theme
         if self.layout not in ("vertical", "horizontal"):
             self.layout = d.layout
@@ -81,7 +86,15 @@ class ViewSettings:
             self.show_panel = True
         self.geometry = self.geometry if isinstance(self.geometry, str) and len(self.geometry) < 4096 else ""
         self.splitter = self.splitter if isinstance(self.splitter, str) and len(self.splitter) < 4096 else ""
-        self.tab = self.tab if isinstance(self.tab, int) and 0 <= self.tab < 10 else 0
+        self.tab = self.tab if isinstance(self.tab, int) and 0 <= self.tab < 30 else 0
+        try:
+            self.text_scale = min(2.0, max(0.8, float(self.text_scale)))
+            self.smeter_s9 = min(0.0, max(-140.0, float(self.smeter_s9)))
+        except (TypeError, ValueError):
+            self.text_scale, self.smeter_s9 = d.text_scale, d.smeter_s9
+        self.smeter = bool(self.smeter)
+        self.language = self.language if isinstance(self.language, str) and \
+            re.fullmatch(r"[a-z]{0,3}(_[A-Z]{2})?", self.language) else ""
         return self
 
     @classmethod

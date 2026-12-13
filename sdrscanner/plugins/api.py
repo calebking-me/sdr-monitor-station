@@ -30,7 +30,10 @@ packaged and distributed on its own. The built-in plugins are written that way.
 
 API versions: 1 (SDR Scanner 0.4.0); 2 (0.5.0) adds ChannelBlock.deviation_hz,
 uncertainty marks in records, the word_wrap setting, csv_safe / parse_ranges / spans
-and Plugin.self_test.
+and Plugin.self_test; 3 (0.8.0) adds IQ input (INPUT_IQ, Plugin.iq_rate,
+ChannelBlock.iq_center), host.position() for the map, host.follow() /
+host.end_follow() for trunking, Plugin.events + on_event() for receiving the
+program's events (activity, decodes, alerts...), and Plugin.permissions.
 A plugin sets `api_version` to the version it needs; newer than this program's
 API_VERSION and it isn't loaded.
 """
@@ -47,7 +50,7 @@ import numpy as np
 
 from ..activity import csv_safe as _csv_safe
 
-API_VERSION = 2
+API_VERSION = 3
 AUDIO_RATE = 48_000
 
 # What a plugin is given for each block (Plugin.input):
@@ -55,6 +58,21 @@ INPUT_AUDIO = "audio"                  # demodulated audio before the squelch, f
 INPUT_DISCRIMINATOR = "discriminator"  # FM discriminator output, 1.0 = the channel's nominal deviation
 #                                        (2.5 kHz for a 12.5 kHz channel, 5 kHz for 25 kHz); no
 #                                        de-emphasis or audio filtering - for data modes
+INPUT_IQ = "iq"                        # complex IQ around the channel (API 3): samples are complex64 at
+#                                        block.rate, centred on block.iq_center. Plugin.iq_rate sets the
+#                                        rate wanted (the nearest the capture allows is given); 0 = the
+#                                        whole capture, unfiltered (e.g. ADS-B needs 2 MS/s)
+INPUTS = (INPUT_AUDIO, INPUT_DISCRIMINATOR, INPUT_IQ)
+
+# Bus topics a plugin may subscribe to with Plugin.events (see sdrscanner.events).
+EVENT_TOPICS = ("activity", "open", "decode", "alert", "position", "message", "status")
+# What a plugin may declare it does, shown to the user before it is turned on (Plugin.permissions).
+PERMISSIONS = {
+    "network": "connects to other computers or the internet",
+    "files": "reads or writes files outside its data folder",
+    "process": "starts other programs",
+    "listen": "accepts network connections",
+}
 
 ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 MAX_TEXT_SETTING = 500
@@ -131,6 +149,7 @@ class ChannelBlock:
     #                                squelch_open: without the hang time and the tone squelch)
     deviation_hz: float = 2_500.0  # FM channels: the frequency deviation that 1.0 stands for in
     #                                discriminator samples (2.5 kHz on 12.5 kHz channels, 5 kHz on 25 kHz)
+    iq_center: float = 0.0         # INPUT_IQ: the RF frequency at 0 Hz in the IQ samples
 
 
 class PluginHost:
@@ -159,6 +178,26 @@ class PluginHost:
         """A folder for the plugin's files (inside the recordings folder)."""
         raise NotImplementedError
 
+    # API 3
+    def position(self, report: dict) -> None:
+        """A position for the map: {"id", "lat", "lon"} and optionally "label", "kind" (aircraft,
+        vessel, station, balloon...), "alt_m", "heading", "speed_kn", "info"."""
+        raise NotImplementedError
+
+    def follow(self, frequency: float, mode: str = "FM", bandwidth: float = 12_500.0, label: str = "",
+               record: bool = False, audio_device: str = "", hold: float = 2.0,
+               decoders: Sequence[str] = (), talkgroup: Optional[int] = None,
+               source: Optional[int] = None) -> str:
+        """Ask the program to receive a frequency for a while, as a temporary channel (trunking:
+        follow a voice grant). Returns an id for end_follow ("" if refused). The channel is heard
+        like any other and ends by itself `hold` seconds after its signal goes, or when end_follow
+        is called. With `talkgroup`, the user's talkgroup list decides the name, priority, recording,
+        output device and whether the call is followed at all (locked-out talkgroups are not)."""
+        raise NotImplementedError
+
+    def end_follow(self, follow_id: str) -> None:
+        raise NotImplementedError
+
 
 class Plugin:
     """Base class of every plugin. Override what you need."""
@@ -174,6 +213,9 @@ class Plugin:
     settings: tuple = ()           # Setting(...) entries
     columns: tuple = ()            # ((key, title), ...): a table tab showing published records
     replaces_audio: bool = False   # it may play audio for its channels (host.play) instead of theirs
+    iq_rate: float = 48_000.0      # INPUT_IQ: sample rate wanted (0 = the whole capture)
+    events: tuple = ()             # bus topics delivered to on_event() (see EVENT_TOPICS); API 3
+    permissions: tuple = ()        # what it does beyond decoding (see PERMISSIONS); shown to the user
 
     def __init__(self, host: PluginHost):
         self.host = host
@@ -193,6 +235,9 @@ class Plugin:
 
     def stop(self) -> None:
         """When the plugin is turned off or the program closes."""
+
+    def on_event(self, topic: str, payload: dict) -> None:
+        """An event from the program, for each topic in `events` (API 3)."""
 
     # Called on the GUI thread:
     def create_panel(self, parent=None) -> Optional[Any]:
@@ -272,11 +317,22 @@ def valid_plugin_class(cls: type) -> Optional[str]:
         return f"invalid id {cls.id!r} (lower case letters, digits and _, 2-32 characters)"
     if not isinstance(cls.name, str) or not cls.name.strip():
         return "no name"
-    if cls.input not in (INPUT_AUDIO, INPUT_DISCRIMINATOR):
-        return f"unknown input {cls.input!r}"
     api = getattr(cls, "api_version", 1)
     if not isinstance(api, int) or isinstance(api, bool) or api < 1:
         return f"invalid api_version {api!r}"
+    if cls.input not in INPUTS:
+        return f"unknown input {cls.input!r}"
+    if cls.input == INPUT_IQ and api < 3:
+        return "INPUT_IQ needs api_version 3"
+    rate = getattr(cls, "iq_rate", 48_000.0)
+    if not isinstance(rate, (int, float)) or isinstance(rate, bool) or not 0 <= rate <= 100e6:
+        return f"invalid iq_rate {rate!r}"
+    for t in getattr(cls, "events", ()) or ():
+        if t not in EVENT_TOPICS:
+            return f"unknown event topic {t!r}"
+    for perm in getattr(cls, "permissions", ()) or ():
+        if perm not in PERMISSIONS:
+            return f"unknown permission {perm!r}"
     if api > API_VERSION:
         return f"needs plugin API version {api}; this version of SDR Scanner has {API_VERSION} (update it)"
     for s in cls.settings:
