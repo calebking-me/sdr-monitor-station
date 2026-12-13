@@ -11,17 +11,25 @@ from .ais import AisPlugin
 from .aprs import AprsPlugin
 from .atis import AtisPlugin
 from .cw import CwPlugin
+from .digivoice import DigitalVoicePlugin
 from .dmr import DmrPlugin
 from .dsc import DscPlugin
+from .flex import FlexPlugin
+from .ism import IsmPlugin
 from .pocsag import PocsagPlugin
+from .psk_id import PskIdPlugin
+from .rds import RdsPlugin
 from .sigavg import SignalAveragePlugin
 from .snr import SnrPlugin
 from .tones import TonesPlugin
 from .transcribe import TranscribePlugin
 
 BUILTIN_PLUGINS = [PocsagPlugin, CwPlugin, DmrPlugin, AcarsPlugin, AtisPlugin, SnrPlugin, TranscribePlugin,
-                   SignalAveragePlugin, AprsPlugin, AisPlugin, AdsbPlugin, DscPlugin, TonesPlugin]
+                   SignalAveragePlugin, AprsPlugin, AisPlugin, AdsbPlugin, DscPlugin, TonesPlugin, RdsPlugin,
+                   DigitalVoicePlugin, PskIdPlugin, FlexPlugin, IsmPlugin]
 
 __all__ = ["BUILTIN_PLUGINS", "AcarsPlugin", "AtisPlugin", "CwPlugin", "DmrPlugin", "PocsagPlugin", "SnrPlugin", "TranscribePlugin",
            "SignalAveragePlugin", "AprsPlugin", "AisPlugin", "AdsbPlugin", "DscPlugin",
-           "TonesPlugin"]
+           "TonesPlugin", "RdsPlugin",
+           "DigitalVoicePlugin", "PskIdPlugin", "FlexPlugin",
+           "IsmPlugin"]
