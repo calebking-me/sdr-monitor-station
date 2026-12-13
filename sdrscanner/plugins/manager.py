@@ -140,6 +140,7 @@ class PluginStore:
                     "enabled": entry.get("enabled") if isinstance(entry.get("enabled"), bool) else None,
                     "settings": {k: v for k, v in (settings.items() if isinstance(settings, dict) else [])
                                  if isinstance(k, str) and isinstance(v, (str, int, float, bool))},
+                    "isolated": entry.get("isolated") is True,
                 }
 
     def save(self) -> None:
@@ -166,6 +167,13 @@ class PluginStore:
 
     def set_settings(self, pid: str, values: dict) -> None:
         self.data.setdefault(pid, {"enabled": None, "settings": {}})["settings"] = dict(values)
+        self.save()
+
+    def isolated(self, pid: str) -> bool:
+        return self.data.get(pid, {}).get("isolated") is True
+
+    def set_isolated(self, pid: str, on: bool) -> None:
+        self.data.setdefault(pid, {"enabled": None, "settings": {}})["isolated"] = bool(on)
         self.save()
 
 
@@ -508,7 +516,13 @@ class PluginManager:
     def _start(self, lp: LoadedPlugin) -> None:
         try:
             host = _Host(self, lp)
-            inst = lp.cls(host)
+            if self.store.isolated(lp.id) and not lp.builtin and not lp.source.startswith("package "):
+                from .isolated import IsolatedProxy
+                values = {s.key: host.setting(s.key) for s in lp.cls.settings}
+                folder = self.recordings_dir() / "plugin-data" / lp.id
+                inst = IsolatedProxy(host, lp.cls, lp.source, values, str(folder))
+            else:
+                inst = lp.cls(host)
         except Exception as e:
             lp.error = f"failed to start: {type(e).__name__}: {e}"
             self._message(f"Plugin {lp.name} {lp.error}")
@@ -540,6 +554,58 @@ class PluginManager:
                 self._audio.pop(cid, None)
         self._attached.pop(lp.id, None)
 
+    def set_isolated(self, pid: str, on: bool) -> Optional[str]:
+        """Run a plugin-folder plugin in its own process (or not). Returns a problem text or None."""
+        lp = self.loaded.get(pid)
+        if lp is None:
+            return "no such plugin"
+        from .isolated import can_isolate
+        why = can_isolate(lp.source) if on else None
+        if why:
+            return why
+        self.store.set_isolated(pid, on)
+        if lp.enabled:
+            self._stop(lp)
+            self._start(lp)
+        return None
+
+    def reload(self, pid: str) -> Optional[str]:
+        """Load a plugin-folder plugin's file again (after editing it). Returns a problem text or None."""
+        lp = self.loaded.get(pid)
+        if lp is None or lp.builtin or lp.source.startswith("package "):
+            return "only plugins from the plugin folder can be reloaded"
+        was = lp.enabled
+        if was:
+            self._stop(lp)
+        path = Path(lp.source)
+        # Cached bytecode can look current after a quick edit of the same size: drop it.
+        cache = (path if path.is_dir() else path.parent) / "__pycache__"
+        stem = None if path.is_dir() else path.stem
+        if cache.is_dir():
+            for pyc in cache.glob("*.pyc"):
+                if stem is None or pyc.name.startswith(stem + "."):
+                    try:
+                        pyc.unlink()
+                    except OSError:
+                        pass
+        before = len(self.problems)
+        classes = [c for c, _ in self._load_source(path) if getattr(c, "id", None) == pid]
+        if len(self.problems) > before or not classes:
+            problem = self.problems[-1].error if len(self.problems) > before else f"'{pid}' is no longer in the file"
+            if was:
+                self._start(lp)                       # keep the old version running
+            return problem
+        problem = valid_plugin_class(classes[0])
+        if problem:
+            if was:
+                self._start(lp)
+            return problem
+        lp.cls, lp.error = classes[0], ""
+        self._errors.pop(pid, None)
+        if was:
+            self._start(lp)
+        return None
+
     def wait_idle(self, pid: str, timeout: float = 10.0) -> bool:
         """Wait until a plugin has processed everything queued for it so far (tests, self-test)."""
         lp = self.loaded.get(pid)
@@ -551,7 +617,9 @@ class PluginManager:
             q.put(done, timeout=timeout)
         except queue.Full:
             return False
-        return done.wait(timeout)
+        ok = done.wait(timeout)
+        sync = getattr(lp.instance, "sync", None)
+        return ok and (sync(timeout) if callable(sync) else True)
 
     def shutdown(self) -> None:
         if self._bus_sub is not None:
