@@ -50,7 +50,16 @@ CENTER_TOLERANCE_HZ = 500.0     # a chunk tuned this close to a scan set's centr
 PREBUFFER_MAX_S = 1.5           # audio kept while a tone-squelched channel's tone is being decoded
 WRONG_TONE_MEMORY_S = 20.0      # forget a wrong-tone carrier after this long at the latest
 LISTEN_ID = "__listen__"        # id of the temporary click-to-listen channel
+FOLLOW_PREFIX = "follow:"       # ids of temporary trunking "follow" channels
+FOLLOW_GRACE_S = 1.5            # a follow channel may stay silent this long before its first transmission
 PRIORITY_LOOK_S = 0.25          # how long a priority check listens (plus the tone decode if needed)
+
+
+def chunk_size(fs: float) -> int:
+    """Samples per read: CHUNK_SAMPLES, or about 55 ms for slow sources (KiwiSDR, narrow servers)."""
+    if fs <= 0 or fs >= 500_000:
+        return CHUNK_SAMPLES
+    return max(4096, int(fs * 0.055) // 256 * 256)
 
 
 @dataclass
@@ -123,7 +132,7 @@ class _OpenEvent:
 
 
 class Engine:
-    def __init__(self, config: AppConfig):
+    def __init__(self, config: AppConfig, bus: Optional[EventBus] = None, name: str = ""):
         self.config = config
         self._lock = threading.Lock()
         self._running = False
@@ -175,6 +184,10 @@ class Engine:
         self._prio_sets: set[int] = set()
         # Click-to-listen: a temporary channel received with the others (set from the GUI thread).
         self._listen: Optional[ChannelConfig] = None
+        # Trunking (#18): temporary channels following voice grants (requests from the GUI thread).
+        self._follow_cmds: deque = deque()
+        self._follow_chans: dict[str, dict] = {}          # channel id -> {"cfg", "id", "last", "hold"}
+        self.follow_ended: deque = deque(maxlen=500)       # (follow id, reason), taken by the follow router
         self.scan_hold = False
         self._iq_request: Optional[str] = None      # path to start, "" to stop
         self._iq_rec: Optional[IqRecorder] = None
@@ -189,7 +202,8 @@ class Engine:
         self._iq_taps: dict[tuple[str, float], IqTap] = {}  # (channel id, wanted rate) -> tap
         self._iq_end: dict[str, int] = {}                  # channel id -> stream position IQ was fed to
         # Everything that happens, for loggers, the web API, metrics and service plugins.
-        self.bus = EventBus()
+        self.bus = bus if bus is not None else EventBus()
+        self.name = name                                   # "" for the main receiver, "Receiver 2"...
         self._nb = NoiseBlanker()
         self._iqfix = IqCorrector()
         self._status_t = 0.0
@@ -261,6 +275,10 @@ class Engine:
             self.audio = None
         self._source_ok = False
         self._scan_on = False
+        for info in self._follow_chans.values():
+            self.follow_ended.append((info["id"], "stopped"))
+        self._follow_chans.clear()
+        self._follow_cmds.clear()
 
     def channels_changed(self) -> None:
         self._dirty.set()
@@ -284,6 +302,48 @@ class Engine:
             cfg.id = LISTEN_ID
         self._listen = cfg
         self._dirty.set()
+
+    def follow_start(self, follow_id: str, cfg: ChannelConfig, hold: float = 2.0) -> None:
+        """Receive `cfg` as a temporary channel until it has been quiet for `hold` s (trunking)."""
+        cfg.id = FOLLOW_PREFIX + follow_id
+        self._follow_cmds.append(("start", follow_id, cfg, max(0.2, min(float(hold), 60.0))))
+
+    def follow_end(self, follow_id: str) -> None:
+        self._follow_cmds.append(("end", follow_id))
+
+    def following(self) -> list[dict]:
+        """The follow channels being received now (any thread; a snapshot)."""
+        return [{"id": f["id"], "name": f["cfg"].name, "frequency": f["cfg"].frequency}
+                for f in list(self._follow_chans.values())]
+
+    def _apply_follow_cmds(self) -> bool:
+        changed = False
+        while self._follow_cmds:
+            cmd = self._follow_cmds.popleft()
+            if cmd[0] == "start":
+                _, fid, cfg, hold = cmd
+                self._follow_chans[cfg.id] = {"cfg": cfg, "id": fid, "hold": hold,
+                                              "last": time.time() + FOLLOW_GRACE_S}
+                changed = True
+            else:
+                info = self._follow_chans.pop(FOLLOW_PREFIX + cmd[1], None)
+                if info is not None:
+                    self.follow_ended.append((info["id"], "ended"))
+                    changed = True
+        return changed
+
+    def _expire_follows(self) -> bool:
+        now = time.time()
+        gone = []
+        for cid, info in self._follow_chans.items():
+            if cid in self._open_events:
+                info["last"] = now
+            elif now - info["last"] > info["hold"]:
+                gone.append(cid)
+        for cid in gone:
+            info = self._follow_chans.pop(cid)
+            self.follow_ended.append((info["id"], "quiet"))
+        return bool(gone)
 
     @property
     def listening(self) -> bool:
@@ -314,6 +374,8 @@ class Engine:
         self._iq_request = ""
 
     def _message(self, text: str) -> None:
+        if self.name:
+            text = f"{self.name}: {text}"
         stamp = datetime.now().strftime("%H:%M:%S")
         self._messages.append(f"[{stamp}] {text}")
         self.bus.publish("message", {"text": text})
@@ -471,7 +533,7 @@ class Engine:
                         discard -= max(1, got)
                         pos += got
                         continue
-                    x = src.read(CHUNK_SAMPLES)
+                    x = src.read(chunk_size(src.sample_rate))
                 except EndOfStream:
                     self._message("IQ file playback finished")
                     self._running = False
@@ -561,6 +623,8 @@ class Engine:
             if self._dirty.is_set():
                 self._dirty.clear()
                 replan = rebuild = True
+            if self._follow_cmds and self._apply_follow_cmds():
+                rebuild = True
             if self._scan_rebuild:               # moved to another set (even one at the same tuning)
                 self._scan_rebuild = False
                 rebuild = True
@@ -592,6 +656,8 @@ class Engine:
                 self._scan_after_chunk(chz, chunk, any_open, tone_wait)
             self._publish_status()
             self._finish_pending()
+            if self._follow_chans and self._expire_follows():
+                self._scan_rebuild = True
 
             dt = time.perf_counter() - t0
             load = dt / (len(chunk.samples) / chunk.fs)
@@ -642,7 +708,9 @@ class Engine:
 
     def _with_listen(self, chans: list) -> list:
         listen = self._listen
-        return chans + [listen] if listen is not None else chans
+        extra = [listen] if listen is not None else []
+        extra += [f["cfg"] for f in self._follow_chans.values()]
+        return chans + extra if extra else chans
 
     def _rebuild_scan(self, chz: Channelizer, old: Optional[ChannelBank], chunk: Chunk,
                       sp: ScanPlan, enabled: list, expect: Optional[int] = None) -> ChannelBank:
@@ -723,6 +791,12 @@ class Engine:
         listen = self._listen
         if listen is not None:
             status[LISTEN_ID] = ChannelStatus() if LISTEN_ID in live else ChannelStatus(state="out_of_band")
+        for cid in list(self._follow_chans):
+            if cid in live:
+                status[cid] = ChannelStatus()
+            else:                                    # outside the band received now: can't follow it
+                info = self._follow_chans.pop(cid)
+                self.follow_ended.append((info["id"], "out_of_band"))
         with self._lock:
             self._status = status
         if self.audio:
@@ -730,6 +804,7 @@ class Engine:
             keep = {ch.audio_device for ch in enabled}
             if listen is not None:
                 keep.add(listen.audio_device)
+            keep.update(f["cfg"].audio_device for f in self._follow_chans.values())
             self.audio.close_unused(keep)
 
     # ----------------------------------------------------------------- scanning
@@ -740,7 +815,7 @@ class Engine:
         dt = len(chunk.samples) / chunk.fs
         self._stream_t += dt
         listening = self._listen is not None
-        ctl.hold = self.scan_hold or listening          # listening pauses the scan
+        ctl.hold = self.scan_hold or listening or bool(self._follow_chans)   # listening / following pause it
         if self._look is not None and (listening or self._scan_cmds or self._tune_failed):
             self._abort_look(chz)
         failed = self._tune_failed

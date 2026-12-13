@@ -53,6 +53,7 @@ TRACK_ERRORS = 8
 TRACK_WINDOW = 12        # samples either side of an expected burst position searched for its sync
 MAX_MISSES = 8           # burst positions in a row with nothing recognised: the signal is lost
 CALL_TIMEOUT = 1.0       # s without voice on a slot ends its call
+GRANT_REPEAT_S = 3.0     # a grant repeated within this long is the same call
 CALL_REFRESH = 1.0       # s between updates of a call's duration
 AUDIO_HOLD = 1.5         # s the channel's audio stays replaced after the last DMR burst
 MAX_DECODERS = 4         # decoder programs running at once
@@ -241,7 +242,11 @@ class Receiver:
             if st is None:
                 return False                  # not a burst after all
             cc, data_type = st >> 4, st & 0xF
-            if data_type in (C.DT_VOICE_LC_HEADER, C.DT_TERMINATOR):
+            if data_type == C.DT_CSBK:
+                info, _ = C.bptc_decode(C.burst_info_bits(burst))
+                raw = C.csbk_check(info) if info is not None else None
+                lc = C.parse_csbk(raw) if raw is not None else None
+            elif data_type in (C.DT_VOICE_LC_HEADER, C.DT_TERMINATOR):
                 info, _ = C.bptc_decode(C.burst_info_bits(burst))
                 if info is not None:
                     mask = C.HEADER_MASK if data_type == C.DT_VOICE_LC_HEADER else C.TERMINATOR_MASK
@@ -346,6 +351,9 @@ class _Chan:
     end_time: float = 0.0                           # time of the sample after the last one pushed
     next_start: Optional[int] = None                # expected ChannelBlock.start of the next block
     held: Optional[ChannelBlock] = None             # last block skipped with the squelch closed
+    grants: dict = field(default_factory=dict)      # (lpcn, lsn, dst, src) -> monotonic time last seen
+    follows: dict = field(default_factory=dict)     # follow id -> (frequency, monotonic time)
+    vendor_seen: bool = False
 
     def time_of(self, pos: int) -> float:
         return float(self.end_time - (self.receiver.end - pos) / AUDIO_RATE)
@@ -455,6 +463,22 @@ class _Decoder:
                 pass
 
 
+def parse_channel_plan(text: str) -> dict[int, float]:
+    """'1=451.0125, 2=451.5125' -> {1: 451012500.0, 2: 451512500.0} (MHz; bad entries skipped)."""
+    out: dict[int, float] = {}
+    for part in str(text or "").replace(";", ",").split(","):
+        k, sep, v = part.partition("=")
+        if not sep:
+            continue
+        try:
+            lcn, mhz = int(k.strip()), float(v.strip())
+        except ValueError:
+            continue
+        if 0 <= lcn < 4096 and 0.1 <= mhz <= 6000:
+            out[lcn] = round(mhz * 1e6)
+    return dict(list(out.items())[:512])
+
+
 class DmrPlugin(Plugin):
     id = "dmr"
     name = "DMR"
@@ -485,6 +509,11 @@ class DmrPlugin(Plugin):
                 choices=(("1", "Mono"), ("2", "Stereo (mixed to mono)"))),
         Setting("ignore_squelch", "Decode while the squelch is closed", "bool", False,
                 "Normally only blocks with the squelch open are decoded"),
+        Setting("follow", "Follow Tier III voice grants (trunking)", "bool", False,
+                "On a DMR Tier III control channel, receive each voice call on its traffic channel as a "
+                "temporary channel (needs the channel plan below; see Radio > Talkgroups & trunking)"),
+        Setting("channel_plan", "Trunking channel plan", "text", "",
+                "Logical channel numbers and their frequencies in MHz, e.g. 1=451.0125, 2=451.5125"),
         word_wrap_setting(False),
     )
 
@@ -504,6 +533,8 @@ class DmrPlugin(Plugin):
     # ------------------------------------------------------------ settings
     def settings_changed(self) -> None:
         self._ids = parse_ids(self.host.setting("alert_ids"))
+        self._follow = bool(self.host.setting("follow"))
+        self._plan = parse_channel_plan(self.host.setting("channel_plan"))
         self._mute = bool(self.host.setting("mute"))
         self._close_decoders()
 
@@ -616,6 +647,47 @@ class DmrPlugin(Plugin):
             self._end(ch, call)
         elif b.data_type == C.DT_PI_HEADER and call is not None:
             call.encrypted, call.dirty = True, True
+        elif b.data_type == C.DT_CSBK and b.lc is not None:
+            self._csbk(ch, b, t)
+
+    # ------------------------------------------------------------ trunking (Tier III grants)
+    def _csbk(self, ch: _Chan, b: Burst, t: float) -> None:
+        c = b.lc
+        if c.get("vendor") and not ch.vendor_seen:
+            ch.vendor_seen = True
+            self.host.message(f"{ch.name}: {c['vendor']} control signalling seen (not decoded; only standard "
+                              "Tier III grants are followed)")
+        if "grant" not in c:
+            return
+        now = time.monotonic()
+        key = (c["lpcn"], c["lsn"], c["dst"], c["src"])
+        if now - ch.grants.get(key, -1e9) < GRANT_REPEAT_S:
+            ch.grants[key] = now                       # grants repeat while the call runs
+            return
+        ch.grants[key] = now
+        for k in [k for k, v in ch.grants.items() if now - v > 60]:
+            del ch.grants[k]
+        freq = self._plan.get(c["lpcn"])
+        self.host.publish({
+            "_key": f"{self._keys}:g{len(ch.grants)}:{now}", "time": datetime.fromtimestamp(t).strftime("%H:%M:%S"),
+            "channel": ch.name, "frequency": round(ch.freq / 1e6, 5), "slot": str(c["lsn"] + 1),
+            "cc": "" if b.cc is None else b.cc, "type": f"grant: {c['grant']}" + (" EMERGENCY" if c["emergency"]
+                                                                                  else ""),
+            "to": c["dst"], "from": c["src"], "talkgroup": c["dst"] if c["group"] else None, "alias": "",
+            "duration": "", "status": (f"channel {c['lpcn']} = {freq / 1e6:.5f} MHz" if freq
+                                       else f"channel {c['lpcn']} (not in the channel plan)"),
+            "alert": any(lo <= v <= hi for v in (c["dst"], c["src"]) for lo, hi in self._ids)})
+        if not (self._follow and freq and "voice" in c["grant"]):
+            return
+        if any(f == freq for f, _ in ch.follows.values()):
+            return                                     # already receiving that channel
+        label = (f"TG {c['dst']}" if c["group"] else f"ID {c['dst']}") + f" ← {c['src']}"
+        fid = self.host.follow(freq, "FM", 12_500.0, label=label, hold=2.0, decoders=["dmr"],
+                               talkgroup=c["dst"] if c["group"] else None, source=c["src"])
+        if fid:
+            ch.follows[fid] = (freq, now)
+        for k in [k for k, (_, at) in ch.follows.items() if now - at > 600]:
+            del ch.follows[k]
 
     def _new_call(self, ch: _Chan, key: str, slot: Optional[int], t: float) -> _Call:
         self._calls += 1

@@ -102,6 +102,17 @@ def plugin_search_dirs() -> list[Path]:
     return out
 
 
+def _id_or_none(v):
+    """A talkgroup / radio id (0..2**32) or None."""
+    if isinstance(v, bool):
+        return None
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        return None
+    return v if 0 <= v < 2 ** 32 else None
+
+
 class PluginStore:
     """Per-user on/off state and settings of every plugin (plugins.json)."""
 
@@ -219,9 +230,10 @@ class _Host(PluginHost):
         self._m._position(self._lp, report)
 
     def follow(self, frequency: float, mode: str = "FM", bandwidth: float = 12_500.0, label: str = "",
-               record: bool = False, audio_device: str = "", hold: float = 2.0, decoders=()) -> str:
+               record: bool = False, audio_device: str = "", hold: float = 2.0, decoders=(),
+               talkgroup=None, source=None) -> str:
         return self._m._follow(self._lp, frequency, mode, bandwidth, label, record, audio_device, hold,
-                               decoders)
+                               decoders, talkgroup, source)
 
     def end_follow(self, follow_id: str) -> None:
         self._m._end_follow(str(follow_id))
@@ -335,7 +347,8 @@ class PluginManager:
             return [dict(v) for v in self.positions.values()]
 
     # ------------------------------------------------------------------ follow (trunking)
-    def _follow(self, lp, frequency, mode, bandwidth, label, record, audio_device, hold, decoders) -> str:
+    def _follow(self, lp, frequency, mode, bandwidth, label, record, audio_device, hold, decoders,
+                talkgroup=None, source=None) -> str:
         try:
             freq = float(frequency)
             bw = float(bandwidth)
@@ -352,7 +365,8 @@ class PluginManager:
             "id": fid, "plugin": lp.id, "frequency": freq, "mode": mode, "bandwidth": bw,
             "label": str(label)[:64] or f"{lp.name} {freq / 1e6:.4f}", "record": bool(record),
             "audio_device": str(audio_device)[:256], "hold": min(max(float(hold), 0.0), 60.0),
-            "decoders": [d for d in (decoders or ()) if isinstance(d, str)][:4]}))
+            "decoders": [d for d in (decoders or ()) if isinstance(d, str)][:4],
+            "talkgroup": _id_or_none(talkgroup), "source": _id_or_none(source)}))
         return fid
 
     def _end_follow(self, fid: str) -> None:

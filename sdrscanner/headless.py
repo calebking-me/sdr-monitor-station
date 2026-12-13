@@ -57,11 +57,22 @@ def run(profile: Optional[str] = None, port: Optional[int] = None, allow_remote:
     streams.configure(prefs.streams)
     engine.streams = streams
 
+    from .receivers import ReceiverPool
+    from .trunking import FollowRouter
+    pool = ReceiverPool(engine, cfg, plugins)
+    pool.sync()
+    router = FollowRouter(plugins, lambda: pool.engines, lambda: cfg, lambda t: print(t, flush=True))
     lock = threading.Lock()
 
     def apply(action: str, args: dict) -> None:
         with lock:
             apply_to_engine(engine, cfg, action, args)
+            if action == "channel":
+                pool.sync()
+            elif action == "start":
+                pool.start()
+            elif action == "stop":
+                pool.stop()
 
     services = Services(engine, lambda: cfg, plugins, report=lambda t: print(t, flush=True), apply=apply)
     services.open_log(Path(cfg.effective_recordings_dir()))
@@ -90,19 +101,23 @@ def run(profile: Optional[str] = None, port: Optional[int] = None, allow_remote:
         except (ValueError, OSError):        # not the main thread (tests)
             pass
     engine.start()
+    pool.start()
     end = time.time() + seconds if seconds > 0 else None
     try:
         while not stop.is_set() and (end is None or time.time() < end):
             services.tick()
-            for line in engine.poll().messages:
-                print(line, flush=True)
+            router.tick()
+            for snap in [engine.poll()] + pool.poll_extra():
+                for line in snap.messages:
+                    print(line, flush=True)
             for text in plugins.take_messages():
                 print(text, flush=True)
             for src, text in plugins.take_alerts():
                 print(f"ALERT {src}: {text}", flush=True)
-            stop.wait(0.2)
+            stop.wait(0.1)
     finally:
         engine.stop()
+        pool.stop()
         streams.stop()
         plugins.shutdown()
         services.close()

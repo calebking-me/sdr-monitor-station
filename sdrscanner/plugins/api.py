@@ -186,10 +186,13 @@ class PluginHost:
 
     def follow(self, frequency: float, mode: str = "FM", bandwidth: float = 12_500.0, label: str = "",
                record: bool = False, audio_device: str = "", hold: float = 2.0,
-               decoders: Sequence[str] = ()) -> str:
+               decoders: Sequence[str] = (), talkgroup: Optional[int] = None,
+               source: Optional[int] = None) -> str:
         """Ask the program to receive a frequency for a while, as a temporary channel (trunking:
-        follow a voice grant). Returns an id for end_follow. The channel is heard like any other
-        and ends by itself `hold` seconds after its signal goes, or when end_follow is called."""
+        follow a voice grant). Returns an id for end_follow ("" if refused). The channel is heard
+        like any other and ends by itself `hold` seconds after its signal goes, or when end_follow
+        is called. With `talkgroup`, the user's talkgroup list decides the name, priority, recording,
+        output device and whether the call is followed at all (locked-out talkgroups are not)."""
         raise NotImplementedError
 
     def end_follow(self, follow_id: str) -> None:

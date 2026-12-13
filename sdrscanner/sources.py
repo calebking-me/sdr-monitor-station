@@ -15,7 +15,7 @@ import numpy as np
 
 from .config import (
     DIRECT_SAMPLING_BELOW, MAX_FILE_RATE, MAX_FREQ, MIN_FILE_RATE, MIN_FREQ, SOURCE_FILE, SOURCE_RTLSDR,
-    SOURCE_RTLTCP, RadioConfig, parse_float,
+    SOURCE_KIWI, SOURCE_RTLTCP, SOURCE_SOAPY, SOURCE_SPYSERVER, RadioConfig, parse_float,
 )
 from .dsp import u8_to_complex
 
@@ -527,6 +527,13 @@ def make_source(cfg: RadioConfig) -> IQSource:
         return RtlTcpSource(cfg)
     if cfg.source == SOURCE_FILE:
         return FileSource(cfg)
+    from . import sources_net
+    if cfg.source == SOURCE_SOAPY:
+        return sources_net.SoapySource(cfg)
+    if cfg.source == SOURCE_SPYSERVER:
+        return sources_net.SpyServerSource(cfg)
+    if cfg.source == SOURCE_KIWI:
+        return sources_net.KiwiSource(cfg)
     raise ValueError(f"Unknown source type {cfg.source!r}")
 
 

@@ -117,7 +117,7 @@ def test_iq_plugin_and_events_through_the_engine(monkeypatch):
     eng.start()
     try:
         end = time.time() + 30
-        while time.time() < end and src.stream_time < 1.6:
+        while time.time() < end and src.stream_time < 2.2:
             time.sleep(0.05)
     finally:
         eng.stop()
@@ -139,7 +139,8 @@ def test_iq_plugin_and_events_through_the_engine(monkeypatch):
     topics = [t for t, _ in EventProbe.got]
     assert "open" in topics and "activity" in topics
     act = next(p for t, p in EventProbe.got if t == "activity")
-    assert act["name"] == "Probe" and 0.6 < act["duration"] < 1.3
+    # 0.9 s burst + the 0.5 s squelch hang, closed by the signal (the run lasts past it).
+    assert act["name"] == "Probe" and 0.8 < act["duration"] < 1.6
     pos = pm.positions_snapshot()
     assert pos and pos[0]["lat"] == 51.5 and pos[0]["plugin"] == "event_probe"
 

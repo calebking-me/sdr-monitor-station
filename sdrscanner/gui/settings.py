@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 
 from ..config import (
     MAX_PRIORITY_INTERVAL, MAX_SCAN_BUSY, MAX_SCAN_DWELL, MAX_SCAN_LISTEN, MAX_SCAN_SETTLE_MS, MIN_SCAN_LISTEN, RTL_SAMPLE_RATES,
-    SOURCE_FILE, SOURCE_RTLSDR, SOURCE_RTLTCP, AppConfig,
+    SOURCE_FILE, SOURCE_KIWI, SOURCE_RTLSDR, SOURCE_RTLTCP, SOURCE_SOAPY, SOURCE_SPYSERVER, AppConfig,
 )
 from ..sources import inspect_iq_file, list_rtlsdr_devices
 
@@ -27,6 +27,9 @@ class SettingsDialog(QDialog):
         self.source.addItem("RTL-SDR (USB)", SOURCE_RTLSDR)
         self.source.addItem("rtl_tcp server", SOURCE_RTLTCP)
         self.source.addItem("IQ file playback", SOURCE_FILE)
+        self.source.addItem("SoapySDR device (Airspy, HackRF, SDRplay...)", SOURCE_SOAPY)
+        self.source.addItem("SpyServer", SOURCE_SPYSERVER)
+        self.source.addItem("KiwiSDR (HF, one channel at a time)", SOURCE_KIWI)
         self.source.setCurrentIndex(max(0, self.source.findData(r.source)))
 
         # --- RTL-SDR page
@@ -80,8 +83,46 @@ class SettingsDialog(QDialog):
         f.addRow("", self.file_loop)
         f.addRow(self.file_info)
 
+        # --- SoapySDR page
+        soapy_page = QWidget()
+        self.soapy_args = QLineEdit(r.soapy_args)
+        self.soapy_args.setPlaceholderText("driver=airspy   (empty = first device found)")
+        self.soapy_rate = QDoubleSpinBox(decimals=3, minimum=0, maximum=61.44, suffix=" MS/s")
+        self.soapy_rate.setSpecialValueText("as the tuner sample rate")
+        self.soapy_rate.setValue(r.soapy_rate / 1e6)
+        self.soapy_list = QLabel("")
+        self.soapy_list.setTextFormat(Qt.PlainText)
+        self.soapy_list.setWordWrap(True)
+        find = QPushButton("Detect devices")
+        find.clicked.connect(self._scan_soapy)
+        f = QFormLayout(soapy_page)
+        f.addRow("Device arguments", self.soapy_args)
+        f.addRow("Sample rate", self.soapy_rate)
+        f.addRow(find, self.soapy_list)
+
+        # --- SpyServer / KiwiSDR pages (host and port; default ports 5555 / 8073)
+        def server_page(default_port: int, note: str):
+            page = QWidget()
+            host = QLineEdit(r.tcp_host if r.source in (SOURCE_SPYSERVER, SOURCE_KIWI) else "")
+            port = QSpinBox(minimum=1, maximum=65535)
+            port.setValue(r.tcp_port if r.source in (SOURCE_SPYSERVER, SOURCE_KIWI) and r.tcp_port != 1234
+                          else default_port)
+            label = QLabel(note)
+            label.setWordWrap(True)
+            ff = QFormLayout(page)
+            ff.addRow("Host", host)
+            ff.addRow("Port", port)
+            ff.addRow(label)
+            return page, host, port
+        spy_page, self.spy_host, self.spy_port = server_page(
+            5555, "Receives the server's IQ stream. If another client controls the server, this one "
+                  "receives wherever it is tuned.")
+        kiwi_page, self.kiwi_host, self.kiwi_port = server_page(
+            8073, "Public KiwiSDRs only (no password). A KiwiSDR gives 12 kHz of IQ, so it receives one "
+                  "channel at a time; turn on scanning for several. Please respect the owner's time limits.")
+
         self.pages = QStackedWidget()
-        for p in (rtl_page, tcp_page, file_page):
+        for p in (rtl_page, tcp_page, file_page, soapy_page, spy_page, kiwi_page):
             self.pages.addWidget(p)
         self.source.currentIndexChanged.connect(self._on_source)
 
@@ -260,6 +301,14 @@ class SettingsDialog(QDialog):
         except Exception as e:
             self.device_list.setText(f"librtlsdr not available: {e}")
 
+    def _scan_soapy(self) -> None:
+        try:
+            from ..sources_net import list_soapy_devices
+            devs = list_soapy_devices()
+            self.soapy_list.setText("\n".join(devs) if devs else "No SoapySDR devices found.")
+        except Exception as e:
+            self.soapy_list.setText(f"SoapySDR is not installed: {e}")
+
     def _browse(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, "Open IQ recording", self.file_path.text(),
@@ -286,12 +335,19 @@ class SettingsDialog(QDialog):
     def apply(self) -> bool:
         """Write the dialog values back. Returns True if a restart is needed."""
         r = self.cfg.radio
-        before = (r.source, r.device_index, r.tcp_host, r.tcp_port, r.file_path,
+        before = (r.source, r.device_index, r.tcp_host, r.tcp_port, r.file_path, r.soapy_args, r.soapy_rate,
                   r.file_center, r.file_rate, r.sample_rate, r.file_loop, r.direct_sampling, r.upconverter_hz)
         r.source = self.source.currentData()
         r.device_index = self.device_index.value()
-        r.tcp_host = self.host.text().strip() or "127.0.0.1"
-        r.tcp_port = self.port.value()
+        if r.source == SOURCE_SPYSERVER:
+            r.tcp_host, r.tcp_port = self.spy_host.text().strip() or "127.0.0.1", self.spy_port.value()
+        elif r.source == SOURCE_KIWI:
+            r.tcp_host, r.tcp_port = self.kiwi_host.text().strip() or "127.0.0.1", self.kiwi_port.value()
+        else:
+            r.tcp_host = self.host.text().strip() or "127.0.0.1"
+            r.tcp_port = self.port.value()
+        r.soapy_args = " ".join(self.soapy_args.text().split())[:256]
+        r.soapy_rate = self.soapy_rate.value() * 1e6
         r.file_path = self.file_path.text().strip()
         r.file_center = self.file_center.value() * 1e6
         r.file_rate = self.file_rate.value() * 1e6
@@ -320,6 +376,6 @@ class SettingsDialog(QDialog):
         r.dc_correction = self.dcfix.isChecked()
         r.iq_correction = self.iqfix.isChecked()
         self.cfg.noise_blanker = self.nb.value()
-        after = (r.source, r.device_index, r.tcp_host, r.tcp_port, r.file_path,
+        after = (r.source, r.device_index, r.tcp_host, r.tcp_port, r.file_path, r.soapy_args, r.soapy_rate,
                  r.file_center, r.file_rate, r.sample_rate, r.file_loop, r.direct_sampling, r.upconverter_hz)
         return before != after

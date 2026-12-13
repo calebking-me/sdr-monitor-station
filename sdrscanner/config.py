@@ -48,7 +48,10 @@ MAX_NOTCHES = 4
 SOURCE_RTLSDR = "rtlsdr"
 SOURCE_RTLTCP = "rtl_tcp"
 SOURCE_FILE = "file"
-SOURCE_TYPES = (SOURCE_RTLSDR, SOURCE_RTLTCP, SOURCE_FILE)
+SOURCE_SOAPY = "soapy"            # any SoapySDR device (Airspy, HackRF, SDRplay, LimeSDR, SoapyRemote...)
+SOURCE_SPYSERVER = "spyserver"    # an Airspy / RTL-SDR shared with SpyServer
+SOURCE_KIWI = "kiwisdr"           # a KiwiSDR (HF, 12 kHz IQ: one channel at a time)
+SOURCE_TYPES = (SOURCE_RTLSDR, SOURCE_RTLTCP, SOURCE_FILE, SOURCE_SOAPY, SOURCE_SPYSERVER, SOURCE_KIWI)
 
 # Sample rates the RTL2832U handles reliably (Hz).
 RTL_SAMPLE_RATES = (
@@ -411,6 +414,8 @@ class RadioConfig:
     bias_tee: bool = False                # 4.5 V on the antenna input (RTL-SDR Blog dongles)
     dc_correction: bool = False           # remove the DC spike at the centre of the capture
     iq_correction: bool = False           # correct I/Q gain and phase imbalance (mirror images)
+    soapy_args: str = ""                  # SoapySDR device arguments, e.g. "driver=airspy"
+    soapy_rate: float = 0.0               # SoapySDR sample rate (0 = the sample rate above)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], warnings: Optional[list[str]] = None) -> "RadioConfig":
@@ -446,6 +451,8 @@ class RadioConfig:
         rc.bias_tee = fx.boolean(d.get("bias_tee", False), False, "bias tee")
         rc.dc_correction = fx.boolean(d.get("dc_correction", False), False, "DC correction")
         rc.iq_correction = fx.boolean(d.get("iq_correction", False), False, "IQ correction")
+        rc.soapy_args = clean_text(d.get("soapy_args", ""), 256)
+        rc.soapy_rate = fx.num(d.get("soapy_rate", 0.0), 0.0, 0.0, 61.44e6, "SoapySDR sample rate")
         return rc
 
 
@@ -497,6 +504,11 @@ class AppConfig:
     spurs: list[list[float]] = field(default_factory=list)   # receiver spurs: [Hz, width Hz] (blanked)
     search: "SearchSettings" = field(default_factory=lambda: _search_settings())
     schedule: list = field(default_factory=list)            # schedule.Rule (time-of-day automation)
+    talkgroups: Any = field(default_factory=lambda: _talkgroup_db())     # trunking.TalkgroupDB (#20)
+    trunking: Any = field(default_factory=lambda: _trunk_settings())     # trunking.TrunkSettings (#18)
+    receivers: list[RadioConfig] = field(default_factory=list)          # extra receivers (#11)
+    # Extra receivers: the channel ids this config's engine receives (not saved; None = all).
+    receiver_filter: Optional[set] = field(default=None, repr=False, compare=False)
     # Problems found while loading (not saved).
     load_warnings: list[str] = field(default_factory=list, repr=False, compare=False)
     # Channels locked out until the program closes (not saved).
@@ -522,6 +534,9 @@ class AppConfig:
             "spurs": [list(sp) for sp in self.spurs],
             "search": self.search.to_dict(),
             "schedule": _rules_to_dicts(self.schedule),
+            "talkgroups": self.talkgroups.to_list(),
+            "trunking": self.trunking.to_dict(),
+            "receivers": [asdict(r) for r in self.receivers],
         }
 
     @classmethod
@@ -567,6 +582,12 @@ class AppConfig:
         cfg.search = _search_settings(d.get("search"), fx.warn)
         from .schedule import clean_rules
         cfg.schedule = clean_rules(d.get("schedule"), fx.warn)
+        from .trunking import TalkgroupDB, TrunkSettings
+        cfg.talkgroups = TalkgroupDB.from_list(d.get("talkgroups"), fx.warn)
+        cfg.trunking = TrunkSettings.from_dict(d.get("trunking"))
+        recv = d.get("receivers", [])
+        cfg.receivers = [RadioConfig.from_dict(r, warnings) for r in (recv if isinstance(recv, list) else [])
+                         if isinstance(r, dict)][:MAX_RECEIVERS - 1]
         cfg.groups = _load_groups(d.get("groups", []), {c.id for c in channels}, warnings)
         active = clean_text(d.get("active_group", ""), MAX_GROUP_NAME)
         g = cfg.group(active) if active else None
@@ -597,6 +618,8 @@ class AppConfig:
         """Channels that are received right now: enabled, not locked out, and in the active list."""
         ids = self.active_ids()
         out = self.session_lockouts
+        if self.receiver_filter is not None:
+            ids = self.receiver_filter if ids is None else ids & self.receiver_filter
         return [c for c in self.channels if c.enabled and not c.lockout and c.id not in out
                 and (ids is None or c.id in ids)]
 
@@ -717,6 +740,19 @@ def user_config_dir() -> Path:
 
 def last_profile_path() -> Path:
     return user_config_dir() / "last_profile.json"
+
+
+MAX_RECEIVERS = 4                 # the main receiver plus up to 3 extra dongles / servers
+
+
+def _talkgroup_db():
+    from .trunking import TalkgroupDB
+    return TalkgroupDB()
+
+
+def _trunk_settings():
+    from .trunking import TrunkSettings
+    return TrunkSettings()
 
 
 def guess_mode(freq_hz: float) -> str:

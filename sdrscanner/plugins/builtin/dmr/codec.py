@@ -306,6 +306,59 @@ def full_lc_encode(lc: bytes, mask: bytes) -> list[int]:
     return bytes_to_bits(bytes(lc[:9]) + parity)
 
 
+# ---------------------------------------------------------------------------- CSBK (control signalling)
+# ETSI TS 102 361-2 / -4: a CSBK is 10 bytes (LB, PF, CSBKO, FID, 8 data bytes) plus a CRC-CCITT
+# masked with A5A5, sent BPTC(196,96)-coded in a data burst of type CSBK.
+CSBK_CRC_MASK = 0xA5A5
+CSBKO_PV_GRANT, CSBKO_TV_GRANT, CSBKO_BTV_GRANT, CSBKO_PD_GRANT, CSBKO_TD_GRANT = 48, 49, 50, 51, 52
+GRANT_NAMES = {CSBKO_PV_GRANT: "private voice", CSBKO_TV_GRANT: "talkgroup voice",
+               CSBKO_BTV_GRANT: "broadcast voice", CSBKO_PD_GRANT: "private data", CSBKO_TD_GRANT: "talkgroup data"}
+FID_MOTOROLA = 0x10           # Capacity Plus / Connect Plus (proprietary; only recognised, not decoded)
+
+
+def crc_ccitt(data: bytes) -> int:
+    """CRC-CCITT (x^16 + x^12 + x^5 + 1), initial value 0, inverted (DMR CSBK / data header CRC)."""
+    crc = 0
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc ^ 0xFFFF
+
+
+def csbk_encode(csbk10: bytes) -> list[int]:
+    crc = crc_ccitt(csbk10) ^ CSBK_CRC_MASK
+    return bytes_to_bits(bytes(csbk10[:10]) + crc.to_bytes(2, "big"))
+
+
+def csbk_check(info96: Sequence[int]) -> Optional[bytes]:
+    data = bits_to_bytes(info96)
+    if (crc_ccitt(data[:10]) ^ CSBK_CRC_MASK) != int.from_bytes(data[10:12], "big"):
+        return None
+    return data[:10]
+
+
+def make_grant(lpcn: int, lsn: int, target: int, source: int, opcode: int = CSBKO_TV_GRANT,
+               emergency: bool = False) -> bytes:
+    """A Tier III channel grant: logical physical channel number (12 bits), logical slot (0/1)."""
+    word = ((lpcn & 0xFFF) << 4) | ((lsn & 1) << 3) | (int(emergency) << 1)
+    return bytes((0x80 | (opcode & 0x3F), 0)) + word.to_bytes(2, "big") + (target & 0xFFFFFF).to_bytes(3, "big") \
+        + (source & 0xFFFFFF).to_bytes(3, "big")
+
+
+def parse_csbk(c: bytes) -> dict:
+    opcode, fid = c[0] & 0x3F, c[1]
+    out = {"csbk": opcode, "fid": fid, "last": bool(c[0] & 0x80)}
+    if fid == 0 and opcode in GRANT_NAMES:
+        word = int.from_bytes(c[2:4], "big")
+        out.update(grant=GRANT_NAMES[opcode], group=opcode in (CSBKO_TV_GRANT, CSBKO_BTV_GRANT, CSBKO_TD_GRANT),
+                   lpcn=word >> 4, lsn=(word >> 3) & 1, emergency=bool(word & 2),
+                   dst=int.from_bytes(c[4:7], "big"), src=int.from_bytes(c[7:10], "big"))
+    elif fid == FID_MOTOROLA:
+        out["vendor"] = "Motorola (Capacity Plus / Connect Plus)"
+    return out
+
+
 # ---------------------------------------------------------------------------- link control
 
 def make_lc(dst: int, src: int, group: bool = True, fid: int = 0, options: int = 0) -> bytes:

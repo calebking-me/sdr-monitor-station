@@ -108,6 +108,11 @@ class MainWindow(QMainWindow):
         self.engine = Engine(config)
         self.engine.plugins = self.plugins
         self.plugins.attach_bus(self.engine.bus)
+        from ..receivers import ReceiverPool
+        from ..trunking import FollowRouter
+        self.pool = ReceiverPool(self.engine, config, self.plugins)
+        self.router = FollowRouter(self.plugins, lambda: self.pool.engines, lambda: self.config,
+                                   lambda text: self.engine._message(text))
         # Per-user preferences (recording, replay, streams...): never from profiles; not in tests.
         from ..prefs import UserPrefs
         from ..streaming import StreamHub
@@ -333,6 +338,10 @@ class MainWindow(QMainWindow):
                       tip="Receive, scan or switch channel lists at set times of day"))
         m.addAction(A("Spurs (birdies)…", self.open_spurs,
                       tip="Frequencies the receiver itself generates: notched out and ignored by search"))
+        m.addAction(A("Extra receivers…", self.open_receivers,
+                      tip="Use more dongles or SDR servers at the same time; channels are shared out by frequency"))
+        m.addAction(A("Talkgroups && trunking…", self.open_talkgroups,
+                      tip="Talkgroup names, priorities, recording and lock-outs; following trunked calls"))
         m.addSeparator()
         for a in (self.act_scan, self.act_hold, self.act_scan_prev, self.act_scan_next):
             m.addAction(a)
@@ -805,7 +814,7 @@ class MainWindow(QMainWindow):
         s.contextRequested.connect(self._strip_menu)
 
     def _channels_changed(self) -> None:
-        self.engine.channels_changed()
+        self.pool.sync(self.config)
         self.spectrum.set_channels(self.config.monitored_channels())
         self._update_plan_preview()
 
@@ -1267,7 +1276,7 @@ class MainWindow(QMainWindow):
             else:
                 self.config.session_lockouts.discard(cid)
         self.channel_list.refresh_all()
-        self.engine.channels_changed()
+        self.pool.sync(self.config)
         self._update_plan_preview()
 
     def mute_for(self, ids: list[str], seconds: float) -> None:
@@ -1506,7 +1515,7 @@ class MainWindow(QMainWindow):
     # ================================================================ scanning
     def set_scan_enabled(self, on: bool) -> None:
         self.config.scan.enabled = bool(on)
-        self.engine.channels_changed()
+        self.pool.sync(self.config)
         self._update_plan_preview()
 
     def set_scan_hold(self, on: bool) -> None:
@@ -1574,9 +1583,12 @@ class MainWindow(QMainWindow):
     def toggle_running(self) -> None:
         if self.engine.running:
             self.engine.stop()
+            self.pool.stop()
             self.act_iq.setChecked(False)
         else:
+            self.pool.sync(self.config)
             self.engine.start()
+            self.pool.start()
         self._sync_run_state()
 
     def _sync_run_state(self) -> None:
@@ -1622,6 +1634,13 @@ class MainWindow(QMainWindow):
 
     def _tick(self) -> None:
         snap = self.engine.poll()
+        self.router.tick()
+        for extra in self.pool.poll_extra():           # extra receivers (#11): their channels and events
+            for cid, st in extra.channels.items():
+                if st.state not in ("not_in_list", "disabled", "locked_out") or cid not in snap.channels:
+                    snap.channels[cid] = st
+            snap.events += extra.events
+            snap.messages += extra.messages
         if self._was_running and not snap.running:
             self.engine.stop()               # ended by itself (file finished, error): release devices
             self.act_iq.setChecked(False)
@@ -1848,6 +1867,27 @@ class MainWindow(QMainWindow):
             self._notify("Save replay", f"Could not save:\n{e}", QMessageBox.Warning)
 
     # ---------------------------------------------------------------- schedule (#17)
+    def open_receivers(self) -> None:
+        from .trunking import ReceiversDialog
+        dlg = ReceiversDialog(self.config.receivers, self)
+        if dlg.exec():
+            self.config.receivers = dlg.result_receivers()
+            self.pool.sync(self.config)
+            self._update_plan_preview()
+
+    def open_talkgroups(self) -> None:
+        from .trunking import TalkgroupDialog
+        dlg = TalkgroupDialog(self.config.talkgroups, self.config.trunking, self)
+        if dlg.exec():
+            # Keep counts of calls heard while the dialog was open.
+            new = dlg.result_db()
+            for tg, t in self.config.talkgroups.by_tg.items():
+                if tg in new.by_tg:
+                    new.by_tg[tg].count = max(new.by_tg[tg].count, t.count)
+                    new.by_tg[tg].last_seen = max(new.by_tg[tg].last_seen, t.last_seen)
+            self.config.talkgroups = new
+            self.config.trunking = dlg.result_settings()
+
     def open_schedule(self) -> None:
         from .schedule import ScheduleDialog
         dlg = ScheduleDialog(self.config.schedule, [g.name for g in self.config.groups], self)
@@ -1901,7 +1941,7 @@ class MainWindow(QMainWindow):
             elif not on and pid in ch.decoders:
                 ch.decoders.remove(pid)
         self.channel_list.refresh_all()
-        self.engine.channels_changed()
+        self.pool.sync(self.config)
 
     def open_plugins(self) -> None:
         dlg = PluginsDialog(self.plugins, self.open_plugin_folder, self)
@@ -1921,7 +1961,7 @@ class MainWindow(QMainWindow):
     def _plugins_changed(self) -> None:
         self._sync_plugin_tabs()
         self.channel_list.refresh_all()
-        self.engine.channels_changed()
+        self.pool.sync(self.config)
 
     def open_calibration(self) -> None:
         from .calibration import CalibrationDialog
@@ -1930,7 +1970,7 @@ class MainWindow(QMainWindow):
     def open_spurs(self) -> None:
         from .calibration import SpurDialog
         if SpurDialog(self.config, self.spectrum, self).exec():
-            self.engine.channels_changed()             # rebuild the channel filters with the notches
+            self.pool.sync(self.config)             # rebuild the channel filters with the notches
 
     def open_plugin_folder(self) -> None:
         folder = self.plugins.user_dir or user_plugin_dir()
@@ -2109,10 +2149,24 @@ class MainWindow(QMainWindow):
     def _replace_config(self, cfg: AppConfig) -> None:
         was_running = self.engine.running
         self.engine.stop()
+        self.pool.stop()
         self.config = cfg
-        self.engine = Engine(cfg)
+        old = self.engine
+        # The new engine keeps the event bus (plugins, database, web API and alerts listen to it)
+        # and the per-user preferences, replay buffer and streams.
+        self.engine = Engine(cfg, bus=old.bus)
         self.engine.plugins = self.plugins
+        self.engine.prefs = old.prefs
+        self.engine.replay = old.replay
+        self.engine.streams = old.streams
+        self.engine.source_factory = old.source_factory
         self.engine.spectrum_fft = self.view.fft_size
+        old._decodes.close()
+        old.bus.unsubscribe(old._decodes)
+        self.services.engine = self.engine
+        from ..receivers import ReceiverPool
+        self.pool = ReceiverPool(self.engine, cfg, self.plugins)
+        self.pool.sync(cfg)
         self.timeline_minutes.setValue(cfg.timeline_minutes)
         self._last_band = None
         self._last_scan = None
@@ -2162,6 +2216,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, ev) -> None:
         self.engine.stop()
+        self.pool.stop()
         self.streams.stop()
         self.plugins.shutdown()
         self.services.close()
