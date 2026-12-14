@@ -9,14 +9,14 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMessageBox, QPushButton, QSpinBox, QTableWidget,
-    QTableWidgetItem, QVBoxLayout,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
+    QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from ..config import (
-    MAX_RECEIVERS, RTL_SAMPLE_RATES, SOURCE_RTLSDR, SOURCE_RTLTCP, SOURCE_SOAPY, SOURCE_SPYSERVER, RadioConfig,
+    MAX_RECEIVERS, RECEIVER_ROLES, RTL_SAMPLE_RATES, SOURCE_RTLSDR, SOURCE_RTLTCP, SOURCE_SOAPY, SOURCE_SPYSERVER, RadioConfig,
 )
-from ..trunking import TalkgroupDB, Talkgroup, TrunkSettings
+from ..trunking import SiteDB, Talkgroup, TalkgroupDB, TrunkSettings
 
 RECEIVER_SOURCES = ((SOURCE_RTLSDR, "RTL-SDR (USB)"), (SOURCE_RTLTCP, "rtl_tcp server"),
                     (SOURCE_SOAPY, "SoapySDR device"), (SOURCE_SPYSERVER, "SpyServer"))
@@ -49,7 +49,13 @@ class ReceiversDialog(QDialog):
         self.agc = QCheckBox("Automatic gain")
         self.gain = QDoubleSpinBox(decimals=1, minimum=0, maximum=60, suffix=" dB")
         self.ppm = QSpinBox(minimum=-500, maximum=500, suffix=" ppm")
+        self.role = QComboBox()
+        for key, label in RECEIVER_ROLES.items():
+            self.role.addItem(label, key)
+        self.role.setToolTip("Follow trunked voice calls: this receiver takes no channels; it retunes to each "
+                             "call a trunking decoder (P25, DMR Tier III) asks to follow, wherever it is")
         form = QFormLayout()
+        form.addRow("Use for", self.role)
         form.addRow("Source", self.source)
         form.addRow("Device index", self.device)
         form.addRow("Host", self.host)
@@ -61,7 +67,9 @@ class ReceiversDialog(QDialog):
         form.addRow("Correction", self.ppm)
         note = QLabel("Each extra receiver takes the band with the most channels it can cover; the main "
                       "receiver keeps the rest (and scans them if scanning is on). Trunked calls go to whichever "
-                      "receiver covers them. Up to 3 extra receivers; each needs its own CPU time.")
+                      "receiver covers them; a receiver used to follow trunked voice calls retunes to each call "
+                      "that no other receiver covers (one dongle on the control channel, one on the voice). "
+                      "Up to 3 extra receivers; each needs its own CPU time.")
         note.setWordWrap(True)
         left = QVBoxLayout()
         left.addWidget(self.list)
@@ -90,8 +98,8 @@ class ReceiversDialog(QDialog):
 
     def _sync(self) -> None:
         on = self._current >= 0
-        for w in (self.source, self.device, self.host, self.port, self.args, self.rate, self.agc, self.gain,
-                  self.ppm):
+        for w in (self.role, self.source, self.device, self.host, self.port, self.args, self.rate, self.agc,
+                  self.gain, self.ppm):
             w.setEnabled(on)
 
     def _store(self) -> None:
@@ -107,6 +115,7 @@ class ReceiversDialog(QDialog):
         r.agc = self.agc.isChecked()
         r.gain_db = self.gain.value()
         r.ppm = self.ppm.value()
+        r.role = self.role.currentData()
 
     def _show(self, i: int) -> None:
         self._store()
@@ -124,6 +133,7 @@ class ReceiversDialog(QDialog):
         self.agc.setChecked(r.agc)
         self.gain.setValue(r.gain_db)
         self.ppm.setValue(r.ppm)
+        self.role.setCurrentIndex(max(0, self.role.findData(r.role)))
 
     def _add(self) -> None:
         if len(self.items) >= MAX_RECEIVERS - 1:
@@ -149,16 +159,85 @@ class ReceiversDialog(QDialog):
         return self.items
 
 
-COLS = ("Talkgroup", "Name", "Tag", "Priority", "Record", "Alert", "Lock out", "Receiver", "Output device",
-        "Heard", "Last heard")
+COLS = ("Talkgroup", "Name", "Tag", "Category", "Priority", "Record", "Alert", "Lock out", "Encrypted", "Receiver",
+        "Output device", "Heard", "Last heard")
+SITE_COLS = ("System", "System ID", "RFSS", "Site", "Name", "County", "Control channels (MHz)", "Frequencies")
+C_PRIO, C_REC, C_ALERT, C_LOCK, C_ENC, C_RX, C_DEV, C_HEARD, C_LAST = 4, 5, 6, 7, 8, 9, 10, 11, 12
+
+
+class PasteDialog(QDialog):
+    """Paste text copied from a RadioReference page (or load a file)."""
+
+    def __init__(self, title: str, help_text: str, parent=None, system_fields: bool = False):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(760, 480)
+        lay = QVBoxLayout(self)
+        note = QLabel(help_text)
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        self.system = QLineEdit()
+        self.system.setPlaceholderText("e.g. TACN")
+        self.sysid = QLineEdit()
+        self.sysid.setPlaceholderText("hex, e.g. 2A5 (optional)")
+        if system_fields:
+            f = QFormLayout()
+            f.addRow("System name", self.system)
+            f.addRow("System ID", self.sysid)
+            lay.addLayout(f)
+        self.text = QPlainTextEdit()
+        self.text.setPlaceholderText("Paste here (Ctrl+V)")
+        lay.addWidget(self.text, 1)
+        load = QPushButton("Load from a file…")
+        load.clicked.connect(self._load)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        row = QHBoxLayout()
+        row.addWidget(load)
+        row.addStretch(1)
+        row.addWidget(buttons)
+        lay.addLayout(row)
+
+    def _load(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Load", "", "CSV or text (*.csv *.txt *.tsv);;All files (*)")
+        if not path:
+            return
+        try:
+            p = Path(path)
+            if p.stat().st_size > 8 * 1024 * 1024:
+                raise OSError("file too large")
+            self.text.setPlainText(p.read_text(encoding="utf-8-sig", errors="replace"))
+        except OSError as e:
+            QMessageBox.warning(self, "Load", f"Could not read the file:\n{e}")
+
+    def sysid_value(self):
+        t = self.sysid.text().strip().lower().removeprefix("0x")
+        try:
+            v = int(t, 16)
+            return v if 0 < v <= 0xFFF else None
+        except ValueError:
+            return None
+
+
+def _report(parent, title: str, text: str, problems: list[str]) -> None:
+    box = QMessageBox(QMessageBox.Information, title, text + (f"\n{len(problems)} line(s) skipped."
+                                                             if problems else ""), QMessageBox.Ok, parent)
+    box.setTextFormat(Qt.PlainText)
+    if problems:
+        box.setDetailedText("\n".join(problems))
+    box.exec()
 
 
 class TalkgroupDialog(QDialog):
-    def __init__(self, db: TalkgroupDB, settings: TrunkSettings, parent=None):
+    def __init__(self, db: TalkgroupDB, settings: TrunkSettings, parent=None, sites: SiteDB | None = None):
         super().__init__(parent)
-        self.setWindowTitle("Talkgroups and trunking")
-        self.resize(980, 620)
+        self.setWindowTitle("Talkgroups, sites and trunking")
+        self.resize(1040, 660)
         self.groups = {t.tg: dataclasses.replace(t) for t in db.by_tg.values()}
+        self.sites = [dataclasses.replace(x, freqs=list(x.freqs), control=list(x.control))
+                      for x in (sites.sites if sites is not None else [])]
+        self.new_channels: list[tuple[str, float]] = []      # (name, Hz) control channels to add
         self.table = QTableWidget(0, len(COLS))
         self.table.setHorizontalHeaderLabels(COLS)
         self.table.verticalHeader().setVisible(False)
@@ -169,10 +248,16 @@ class TalkgroupDialog(QDialog):
         self.search = QLineEdit()
         self.search.setPlaceholderText("Filter")
         self.search.textChanged.connect(self._fill)
+        paste = QPushButton("Paste from RadioReference…")
+        paste.setToolTip("Copy the talkgroup table from a RadioReference system page and paste it")
+        paste.clicked.connect(self._paste)
         imp = QPushButton("Import CSV…")
-        imp.setToolTip("RadioReference talkgroup export (Decimal, Alpha Tag, Description, Tag...) or a simple "
-                       "talkgroup,name list")
+        imp.setToolTip("RadioReference talkgroup export (Decimal, Hex, Alpha Tag, Mode, Description, Tag...) or "
+                       "a simple talkgroup,name list")
         imp.clicked.connect(self._import)
+        lock_enc = QPushButton("Lock out encrypted")
+        lock_enc.setToolTip("Lock out every talkgroup RadioReference lists as encrypted (mode DE, TE...)")
+        lock_enc.clicked.connect(self._lock_encrypted)
         add = QPushButton("Add")
         add.clicked.connect(self._add)
         rm = QPushButton("Remove selected")
@@ -180,12 +265,48 @@ class TalkgroupDialog(QDialog):
         top = QHBoxLayout()
         top.addWidget(self.search, 1)
         top.addWidget(self.only_unknown)
+        top.addWidget(paste)
         top.addWidget(imp)
+        top.addWidget(lock_enc)
         top.addWidget(add)
         top.addWidget(rm)
+        tg_page = QWidget()
+        tl = QVBoxLayout(tg_page)
+        tl.addLayout(top)
+        tl.addWidget(self.table, 1)
+
+        # Sites
+        self.site_table = QTableWidget(0, len(SITE_COLS))
+        self.site_table.setHorizontalHeaderLabels(SITE_COLS)
+        self.site_table.verticalHeader().setVisible(False)
+        self.site_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.site_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.site_table.horizontalHeader().setStretchLastSection(True)
+        sp = QPushButton("Paste sites from RadioReference…")
+        sp.clicked.connect(self._paste_sites)
+        sc = QPushButton("Add control channels of selected sites")
+        sc.setToolTip("Adds a channel for each control channel, decoded by the P25 trunking plugin")
+        sc.clicked.connect(self._add_control)
+        sr = QPushButton("Remove selected")
+        sr.clicked.connect(self._remove_sites)
+        row = QHBoxLayout()
+        row.addWidget(sp)
+        row.addWidget(sc)
+        row.addStretch(1)
+        row.addWidget(sr)
+        site_page = QWidget()
+        sl = QVBoxLayout(site_page)
+        snote = QLabel("Sites name the site a control channel belongs to in the P25 call log, and give you its "
+                       "control channels. On RadioReference, open the system (e.g. TACN), select the site table "
+                       "(RFSS, Site, Name, County, Freqs) and copy it; control channels are marked 'c'.")
+        snote.setWordWrap(True)
+        sl.addWidget(snote)
+        sl.addLayout(row)
+        sl.addWidget(self.site_table, 1)
+
         s = settings
         box = QGroupBox("Trunking")
-        self.follow = QCheckBox("Follow voice grants (decoders that report them, e.g. DMR Tier III)")
+        self.follow = QCheckBox("Follow voice grants (decoders that report them: P25, DMR Tier III)")
         self.follow.setChecked(s.follow)
         self.sq = QDoubleSpinBox(decimals=0, minimum=-120, maximum=0, suffix=" dBFS")
         self.sq.setValue(s.follow_squelch_db)
@@ -207,17 +328,21 @@ class TalkgroupDialog(QDialog):
         f.addRow("", self.log_unknown)
         f.addRow("", self.follow_unknown)
         f.addRow("", self.rec_unknown)
+        tabs = QTabWidget()
+        tabs.addTab(tg_page, "Talkgroups")
+        tabs.addTab(site_page, "Sites")
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         lay = QVBoxLayout(self)
-        lay.addLayout(top)
-        lay.addWidget(self.table, 1)
+        lay.addWidget(tabs, 1)
         lay.addWidget(box)
         lay.addWidget(buttons)
         self._rows: list[int] = []
         self._fill()
+        self._fill_sites()
 
+    # ------------------------------------------------------------ talkgroups
     def _fill(self) -> None:
         self._read_table()
         flt = self.search.text().strip().lower()
@@ -225,7 +350,7 @@ class TalkgroupDialog(QDialog):
         for t in sorted(self.groups.values(), key=lambda t: t.tg):
             if self.only_unknown.isChecked() and not t.unknown:
                 continue
-            if flt and flt not in f"{t.tg} {t.name} {t.tag}".lower():
+            if flt and flt not in f"{t.tg} {t.name} {t.tag} {t.category}".lower():
                 continue
             rows.append(t)
         rows = rows[:5000]
@@ -237,16 +362,17 @@ class TalkgroupDialog(QDialog):
             self.table.setItem(i, 0, tg)
             self.table.setItem(i, 1, QTableWidgetItem(t.name))
             self.table.setItem(i, 2, QTableWidgetItem(t.tag))
-            self.table.setItem(i, 3, QTableWidgetItem(str(t.priority)))
-            for col, val in ((4, t.record), (5, t.alert), (6, t.lockout)):
+            self.table.setItem(i, 3, QTableWidgetItem(t.category))
+            self.table.setItem(i, C_PRIO, QTableWidgetItem(str(t.priority)))
+            for col, val in ((C_REC, t.record), (C_ALERT, t.alert), (C_LOCK, t.lockout), (C_ENC, t.encrypted)):
                 it = QTableWidgetItem()
                 it.setFlags((it.flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsEditable)
                 it.setCheckState(Qt.Checked if val else Qt.Unchecked)
                 self.table.setItem(i, col, it)
-            self.table.setItem(i, 7, QTableWidgetItem(str(t.receiver) if t.receiver else "any"))
-            self.table.setItem(i, 8, QTableWidgetItem(t.audio_device))
-            for col, text in ((9, str(t.count) if t.count else ""),
-                              (10, datetime.fromtimestamp(t.last_seen).strftime("%Y-%m-%d %H:%M")
+            self.table.setItem(i, C_RX, QTableWidgetItem(str(t.receiver) if t.receiver else "any"))
+            self.table.setItem(i, C_DEV, QTableWidgetItem(t.audio_device))
+            for col, text in ((C_HEARD, str(t.count) if t.count else ""),
+                              (C_LAST, datetime.fromtimestamp(t.last_seen).strftime("%Y-%m-%d %H:%M")
                                if t.last_seen else "")):
                 it = QTableWidgetItem(text)
                 it.setFlags(it.flags() & ~Qt.ItemIsEditable)
@@ -261,16 +387,26 @@ class TalkgroupDialog(QDialog):
             if name != t.name:
                 t.name, t.unknown = name, False
             t.tag = self.table.item(i, 2).text().strip()[:32]
+            t.category = self.table.item(i, 3).text().strip()[:64]
             try:
-                t.priority = min(10, max(1, int(self.table.item(i, 3).text())))
+                t.priority = min(10, max(1, int(self.table.item(i, C_PRIO).text())))
             except ValueError:
                 pass
-            t.record = self.table.item(i, 4).checkState() == Qt.Checked
-            t.alert = self.table.item(i, 5).checkState() == Qt.Checked
-            t.lockout = self.table.item(i, 6).checkState() == Qt.Checked
-            rv = self.table.item(i, 7).text().strip().lower()
+            t.record = self.table.item(i, C_REC).checkState() == Qt.Checked
+            t.alert = self.table.item(i, C_ALERT).checkState() == Qt.Checked
+            t.lockout = self.table.item(i, C_LOCK).checkState() == Qt.Checked
+            t.encrypted = self.table.item(i, C_ENC).checkState() == Qt.Checked
+            rv = self.table.item(i, C_RX).text().strip().lower()
             t.receiver = int(rv) if rv.isdigit() and 1 <= int(rv) <= MAX_RECEIVERS else 0
-            t.audio_device = self.table.item(i, 8).text().strip()[:256]
+            t.audio_device = self.table.item(i, C_DEV).text().strip()[:256]
+
+    def _merge(self, text: str, title: str) -> None:
+        self._read_table()
+        db = TalkgroupDB(list(self.groups.values()))
+        n, problems = db.import_csv(text)
+        self.groups = db.by_tg
+        self._fill()
+        _report(self, title, f"Imported {n} talkgroup(s).", problems)
 
     def _import(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Import talkgroups", "", "CSV files (*.csv *.txt);;All files (*)")
@@ -284,18 +420,26 @@ class TalkgroupDialog(QDialog):
         except OSError as e:
             QMessageBox.warning(self, "Import talkgroups", f"Could not read the file:\n{e}")
             return
+        self._merge(text, "Import talkgroups")
+
+    def _paste(self) -> None:
+        dlg = PasteDialog("Talkgroups from RadioReference",
+                          "On RadioReference, open the system's page, select the talkgroup table including its "
+                          "header row (DEC, HEX, Mode, Alpha Tag, Description, Tag) and copy it. Category "
+                          "headings are kept. Mode DE / TE marks encrypted talkgroups.", self)
+        if dlg.exec() and dlg.text.toPlainText().strip():
+            self._merge(dlg.text.toPlainText(), "Talkgroups from RadioReference")
+
+    def _lock_encrypted(self) -> None:
         self._read_table()
-        db = TalkgroupDB(list(self.groups.values()))
-        n, problems = db.import_csv(text)
-        self.groups = db.by_tg
+        n = 0
+        for t in self.groups.values():
+            if t.encrypted and not t.lockout:
+                t.lockout = True
+                n += 1
+        self._rows = []
         self._fill()
-        box = QMessageBox(QMessageBox.Information, "Import talkgroups",
-                          f"Imported {n} talkgroup(s)." + (f"\n{len(problems)} line(s) skipped." if problems else ""),
-                          QMessageBox.Ok, self)
-        box.setTextFormat(Qt.PlainText)
-        if problems:
-            box.setDetailedText("\n".join(problems))
-        box.exec()
+        QMessageBox.information(self, "Lock out encrypted", f"Locked out {n} talkgroup(s).")
 
     def _add(self) -> None:
         self._read_table()
@@ -310,13 +454,65 @@ class TalkgroupDialog(QDialog):
                 self.groups.pop(self._rows[r], None)
         self._fill()
 
+    # ------------------------------------------------------------ sites
+    def _fill_sites(self) -> None:
+        t = self.site_table
+        t.setRowCount(len(self.sites))
+        for i, x in enumerate(self.sites):
+            vals = (x.system, "" if x.sysid is None else f"{x.sysid:03X}", "" if x.rfss is None else str(x.rfss),
+                    str(x.site), x.name, x.county, ", ".join(f"{f / 1e6:.5f}" for f in x.control),
+                    ", ".join(f"{f / 1e6:.5f}" for f in x.freqs))
+            for c, v in enumerate(vals):
+                t.setItem(i, c, QTableWidgetItem(v))
+
+    def _paste_sites(self) -> None:
+        dlg = PasteDialog("Sites from RadioReference",
+                          "On RadioReference, open the system's page and copy the site table (RFSS, Site, Name, "
+                          "County, Freqs). Frequencies ending in 'c' (or 'a', alternate) are control channels. "
+                          "Sites of the same system name are replaced.", self, system_fields=True)
+        if not dlg.exec() or not dlg.text.toPlainText().strip():
+            return
+        db = SiteDB(self.sites)
+        n, problems = db.import_text(dlg.text.toPlainText(), dlg.system.text().strip(), dlg.sysid_value())
+        self.sites = db.sites
+        self._fill_sites()
+        _report(self, "Sites from RadioReference", f"Imported {n} site(s).", problems)
+
+    def _selected_sites(self) -> list:
+        rows = sorted({i.row() for i in self.site_table.selectedIndexes()})
+        return [self.sites[r] for r in rows if r < len(self.sites)]
+
+    def _add_control(self) -> None:
+        chosen = self._selected_sites()
+        if not chosen:
+            QMessageBox.information(self, "Control channels", "Select one or more sites first.")
+            return
+        n = 0
+        for x in chosen:
+            for k, f in enumerate(x.control or x.freqs[:1]):
+                name = f"{x.system + ' ' if x.system else ''}{x.name or x.site} CC" + (f" {k + 1}" if k else "")
+                if all(abs(f - g) > 1 for _, g in self.new_channels):
+                    self.new_channels.append((name[:64], float(f)))
+                    n += 1
+        QMessageBox.information(self, "Control channels",
+                                f"{n} control channel(s) will be added as channels (decoded by the P25 trunking "
+                                "plugin) when you press OK.")
+
+    def _remove_sites(self) -> None:
+        drop = {id(x) for x in self._selected_sites()}
+        self.sites = [x for x in self.sites if id(x) not in drop]
+        self._fill_sites()
+
+    # ------------------------------------------------------------ results
     def result_db(self) -> TalkgroupDB:
         self._read_table()
         return TalkgroupDB(list(self.groups.values()))
+
+    def result_sites(self) -> SiteDB:
+        return SiteDB(self.sites)
 
     def result_settings(self) -> TrunkSettings:
         return TrunkSettings(follow=self.follow.isChecked(), follow_squelch_db=self.sq.value(),
                              max_follows=self.maxf.value(), hold_s=self.hold.value(),
                              log_unknown=self.log_unknown.isChecked(), follow_unknown=self.follow_unknown.isChecked(),
                              record_unknown=self.rec_unknown.isChecked())
-

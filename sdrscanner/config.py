@@ -393,6 +393,10 @@ class ChannelGroup:
     ids: list[str] = field(default_factory=list)
 
 
+RECEIVER_ROLES = {"channels": "Receive channels from the list",
+                  "voice": "Follow trunked voice calls (retunes for each call)"}
+
+
 @dataclass
 class RadioConfig:
     source: str = SOURCE_RTLSDR
@@ -416,6 +420,8 @@ class RadioConfig:
     iq_correction: bool = False           # correct I/Q gain and phase imbalance (mirror images)
     soapy_args: str = ""                  # SoapySDR device arguments, e.g. "driver=airspy"
     soapy_rate: float = 0.0               # SoapySDR sample rate (0 = the sample rate above)
+    role: str = "channels"                # extra receivers: "channels" (share the channel list) or
+    #                                       "voice" (retune to follow trunked voice calls)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], warnings: Optional[list[str]] = None) -> "RadioConfig":
@@ -453,6 +459,8 @@ class RadioConfig:
         rc.iq_correction = fx.boolean(d.get("iq_correction", False), False, "IQ correction")
         rc.soapy_args = clean_text(d.get("soapy_args", ""), 256)
         rc.soapy_rate = fx.num(d.get("soapy_rate", 0.0), 0.0, 0.0, 61.44e6, "SoapySDR sample rate")
+        role = str(d.get("role", "channels"))
+        rc.role = role if role in RECEIVER_ROLES else "channels"
         return rc
 
 
@@ -506,6 +514,7 @@ class AppConfig:
     schedule: list = field(default_factory=list)            # schedule.Rule (time-of-day automation)
     talkgroups: Any = field(default_factory=lambda: _talkgroup_db())     # trunking.TalkgroupDB (#20)
     trunking: Any = field(default_factory=lambda: _trunk_settings())     # trunking.TrunkSettings (#18)
+    sites: Any = field(default_factory=lambda: _site_db())               # trunking.SiteDB (RadioReference)
     receivers: list[RadioConfig] = field(default_factory=list)          # extra receivers (#11)
     bookmarks: list = field(default_factory=list)                       # [[Hz, name, mode]] (#47)
     # Extra receivers: the channel ids this config's engine receives (not saved; None = all).
@@ -537,6 +546,7 @@ class AppConfig:
             "schedule": _rules_to_dicts(self.schedule),
             "talkgroups": self.talkgroups.to_list(),
             "trunking": self.trunking.to_dict(),
+            "sites": self.sites.to_list(),
             "receivers": [asdict(r) for r in self.receivers],
             "bookmarks": [list(b) for b in self.bookmarks],
         }
@@ -584,8 +594,9 @@ class AppConfig:
         cfg.search = _search_settings(d.get("search"), fx.warn)
         from .schedule import clean_rules
         cfg.schedule = clean_rules(d.get("schedule"), fx.warn)
-        from .trunking import TalkgroupDB, TrunkSettings
+        from .trunking import SiteDB, TalkgroupDB, TrunkSettings
         cfg.talkgroups = TalkgroupDB.from_list(d.get("talkgroups"), fx.warn)
+        cfg.sites = SiteDB.from_list(d.get("sites"))
         cfg.trunking = TrunkSettings.from_dict(d.get("trunking"))
         cfg.bookmarks = clean_bookmarks(d.get("bookmarks"))
         recv = d.get("receivers", [])
@@ -770,6 +781,11 @@ MAX_RECEIVERS = 4                 # the main receiver plus up to 3 extra dongles
 def _talkgroup_db():
     from .trunking import TalkgroupDB
     return TalkgroupDB()
+
+
+def _site_db():
+    from .trunking import SiteDB
+    return SiteDB()
 
 
 def _trunk_settings():

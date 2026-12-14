@@ -16,6 +16,7 @@ from .dmr import DmrPlugin
 from .dsc import DscPlugin
 from .flex import FlexPlugin
 from .ism import IsmPlugin
+from .p25 import P25Plugin
 from .pocsag import PocsagPlugin
 from .psk_id import PskIdPlugin
 from .rds import RdsPlugin
@@ -26,10 +27,10 @@ from .transcribe import TranscribePlugin
 
 BUILTIN_PLUGINS = [PocsagPlugin, CwPlugin, DmrPlugin, AcarsPlugin, AtisPlugin, SnrPlugin, TranscribePlugin,
                    SignalAveragePlugin, AprsPlugin, AisPlugin, AdsbPlugin, DscPlugin, TonesPlugin, RdsPlugin,
-                   DigitalVoicePlugin, PskIdPlugin, FlexPlugin, IsmPlugin]
+                   DigitalVoicePlugin, PskIdPlugin, FlexPlugin, IsmPlugin, P25Plugin]
 
 __all__ = ["BUILTIN_PLUGINS", "AcarsPlugin", "AtisPlugin", "CwPlugin", "DmrPlugin", "PocsagPlugin", "SnrPlugin", "TranscribePlugin",
            "SignalAveragePlugin", "AprsPlugin", "AisPlugin", "AdsbPlugin", "DscPlugin",
            "TonesPlugin", "RdsPlugin",
            "DigitalVoicePlugin", "PskIdPlugin", "FlexPlugin",
-           "IsmPlugin"]
+           "IsmPlugin", "P25Plugin"]
