@@ -17,8 +17,9 @@ os.environ["APPDATA"] = _cfg_dir
 def pytest_unconfigure(config):
     """End the process once pytest has reported, without Python's interpreter teardown.
 
-    Destroying the remaining Qt / pyqtgraph objects during interpreter shutdown crashes now and then
-    (an access violation after every test has passed), which fails CI runs for nothing. All results
+    Destroying the remaining Qt / pyqtgraph objects during interpreter shutdown, or unloading Qt's DLLs on
+    Windows, crashes now and then (an access violation after every test has passed), which fails CI runs
+    for nothing. All results
     are written by now; flush and leave with pytest's own exit status.
     """
     if "PySide6.QtCore" not in sys.modules or os.environ.get("SDRSCANNER_TEST_TEARDOWN"):
@@ -26,6 +27,12 @@ def pytest_unconfigure(config):
     status = int(getattr(config, "_sdr_exitstatus", 0))
     sys.stdout.flush()
     sys.stderr.flush()
+    if os.name == "nt":
+        # os._exit still runs the DLLs' unload code on Windows (ExitProcess), which is where Qt crashes;
+        # TerminateProcess doesn't.
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.TerminateProcess(k32.GetCurrentProcess(), status)
     os._exit(status)
 
 
