@@ -31,7 +31,10 @@ def pytest_unconfigure(config):
         # os._exit still runs the DLLs' unload code on Windows (ExitProcess), which is where Qt crashes;
         # TerminateProcess doesn't.
         import ctypes
+        from ctypes import wintypes
         k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
         k32.TerminateProcess(k32.GetCurrentProcess(), status)
     os._exit(status)
 
