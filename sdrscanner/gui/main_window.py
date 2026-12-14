@@ -109,10 +109,11 @@ class MainWindow(QMainWindow):
         self.engine.plugins = self.plugins
         self.plugins.attach_bus(self.engine.bus)
         from ..receivers import ReceiverPool
-        from ..trunking import FollowRouter
+        from ..trunking import FollowRouter, make_lookup
         self.pool = ReceiverPool(self.engine, config, self.plugins)
         self.router = FollowRouter(self.plugins, lambda: self.pool.engines, lambda: self.config,
                                    lambda text: self.engine._message(text))
+        self.plugins.lookup_fn = make_lookup(lambda: self.config)
         # Per-user preferences (recording, replay, streams...): never from profiles; not in tests.
         from ..prefs import UserPrefs
         from ..streaming import StreamHub
@@ -1433,6 +1434,15 @@ class MainWindow(QMainWindow):
             if strip is not None and strip.noise_db is not None:
                 strip.auto_squelch(fresh=True)
 
+    def _add_control_channels(self, chans: list[tuple[str, float]]) -> None:
+        """Control channels chosen in the Sites tab: channels decoded by the P25 trunking plugin."""
+        have = {round(c.frequency) for c in self.config.channels}
+        new = [ChannelConfig(name=name, frequency=freq, mode="FM", bandwidth=12_500.0, squelch_db=-50.0,
+                             deemphasis_us=0.0, mute=True, decoders=["p25"])
+               for name, freq in chans if round(freq) not in have]
+        if new:
+            self.add_channels(new)
+
     def add_channels(self, channels: list[ChannelConfig], replace: bool = False, list_name: str = "",
                      monitor: bool = False, memberships: dict | None = None) -> int:
         """Add (or replace with) a batch of channels, e.g. from CSV import or a preset."""
@@ -2010,8 +2020,11 @@ class MainWindow(QMainWindow):
 
     def open_talkgroups(self) -> None:
         from .trunking import TalkgroupDialog
-        dlg = TalkgroupDialog(self.config.talkgroups, self.config.trunking, self)
+        dlg = TalkgroupDialog(self.config.talkgroups, self.config.trunking, self, sites=self.config.sites)
         if dlg.exec():
+            self.config.sites = dlg.result_sites()
+            if dlg.new_channels:
+                self._add_control_channels(dlg.new_channels)
             # Keep counts of calls heard while the dialog was open.
             new = dlg.result_db()
             for tg, t in self.config.talkgroups.by_tg.items():

@@ -58,10 +58,11 @@ def run(profile: Optional[str] = None, port: Optional[int] = None, allow_remote:
     engine.streams = streams
 
     from .receivers import ReceiverPool
-    from .trunking import FollowRouter
+    from .trunking import FollowRouter, make_lookup
     pool = ReceiverPool(engine, cfg, plugins)
     pool.sync()
     router = FollowRouter(plugins, lambda: pool.engines, lambda: cfg, lambda t: print(t, flush=True))
+    plugins.lookup_fn = make_lookup(lambda: cfg)
     lock = threading.Lock()
 
     def apply(action: str, args: dict) -> None:

@@ -92,7 +92,7 @@ def test_oversized_sigmf_metadata(tmp_path):
 def test_no_shell_or_eval_in_sources():
     """Static check: the code base never shells out or evaluates strings.
 
-    The only program it starts is the DMR plugin's optional voice decoder: a command the user enters in
+    The only programs it starts are the DMR and P25 plugins' optional voice decoders, entered by the user in
     their own plugin settings (never taken from a profile; see test_plugins.py). Only that module may use
     subprocess, and nothing may use a shell.
     """
@@ -102,7 +102,7 @@ def test_no_shell_or_eval_in_sources():
     # Bare builtins only: Qt's dialog.exec() / app.exec() are fine.
     bad = re.compile(r"\b(os\.system|os\.popen|pickle|shell=True|yaml\.load\()|(?<![.\w])(eval|exec)\(")
     starts_programs = re.compile(r"\bsubprocess\b")
-    allowed = {root / "plugins" / "builtin" / "dmr" / "plugin.py"}
+    allowed = {root / "plugins" / "builtin" / "dmr" / "plugin.py", root / "plugins" / "builtin" / "p25" / "voice.py"}
     hits = [f"{p.name}:{i}" for p in root.rglob("*.py")
             for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
             if bad.search(line) or (starts_programs.search(line) and p not in allowed)]

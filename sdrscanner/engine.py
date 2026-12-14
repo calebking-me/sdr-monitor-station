@@ -188,6 +188,8 @@ class Engine:
         self._follow_cmds: deque = deque()
         self._follow_chans: dict[str, dict] = {}          # channel id -> {"cfg", "id", "last", "hold"}
         self.follow_ended: deque = deque(maxlen=500)       # (follow id, reason), taken by the follow router
+        # A receiver for trunked voice calls: it retunes to cover its follow channels (set by ReceiverPool).
+        self.follow_tune = False
         self.scan_hold = False
         self._iq_request: Optional[str] = None      # path to start, "" to stop
         self._iq_rec: Optional[IqRecorder] = None
@@ -453,6 +455,14 @@ class Engine:
         monitored = self.config.monitored_channels()       # enabled and in the active list
         if not tunable:
             return plan_center(monitored, fs, fixed_center=current_center)
+        if self.follow_tune and self._follow_chans:
+            # Follow the calls: stay where they all fit, else tune to the newest one.
+            follows = [f["cfg"] for f in self._follow_chans.values()]
+            here = plan_center(follows, fs, fixed_center=current_center)
+            if not here.out_of_band and not here.dc_conflict:
+                return here
+            newest = max(self._follow_chans.values(), key=lambda f: f["last"])["cfg"]
+            return plan_center([newest], fs, True)
         # Scanning always places its tunings automatically, also when one tuning covers everything.
         return plan_center(monitored, fs, r.auto_center or self.config.scan.enabled, r.manual_center)
 
@@ -794,6 +804,8 @@ class Engine:
         for cid in list(self._follow_chans):
             if cid in live:
                 status[cid] = ChannelStatus()
+            elif self.follow_tune and self._source_tunable:
+                status[cid] = ChannelStatus(state="out_of_band")     # retuning to it
             else:                                    # outside the band received now: can't follow it
                 info = self._follow_chans.pop(cid)
                 self.follow_ended.append((info["id"], "out_of_band"))

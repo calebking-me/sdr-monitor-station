@@ -79,6 +79,20 @@ steps between sets of channels and stops wherever something is heard.
 - **Update check.** Optionally checks GitHub for a newer release at start-up
   (off with one click; nothing about you or your computer is sent).
 
+### New in 0.9
+
+- **P25 trunking.** A new *P25 trunking* decoder reads P25 control channels
+  (Phase 1 and Phase 2 systems; C4FM, CQPSK and simulcast) and follows the calls:
+  a second dongle set to *follow trunked voice calls* retunes to each call while
+  the first stays on the control channel. Voice is played through your own
+  **DSD-FME** program. There's a call log in the plugin's tab, a daily **CSV call
+  log**, and **encrypted calls muted or ignored** (your choice). See
+  [P25 trunking](#p25-trunking).
+- **RadioReference.** Paste talkgroups and sites copied from a RadioReference
+  system page (Radio > Talkgroups & trunking): names, categories, encrypted
+  talkgroups (with one-click lock-out), site names in the call log, and the
+  sites' control channels added as channels.
+
 ### New in 0.8
 
 - **Cleaner audio.** Per-channel noise reduction (audio and IF), automatic and
@@ -108,7 +122,7 @@ steps between sets of channels and stops wherever something is heard.
   SoapySDR is installed), SpyServer, KiwiSDR, and **several receivers at once**
   (Radio > Extra receivers): channels are shared out by frequency.
 - **Trunking.** DMR Tier III voice grants are followed on temporary channels
-  (DMR decoder settings: follow + channel plan); a **talkgroup list** with names,
+  (DMR decoder settings: follow + channel plan) — and P25 from 0.9; a **talkgroup list** with names,
   priorities, recording, output device, receiver and lock-out, CSV import
   (RadioReference exports), and unknown talkgroups logged
   (Radio > Talkgroups & trunking).
@@ -127,8 +141,8 @@ steps between sets of channels and stops wherever something is heard.
   process, and plugins' declared permissions shown before you turn them on.
 - **Builds** for Linux (AppImage) and macOS from CI, besides Windows.
 
-What the new decoders don't do: P25, NXDN, dPMR, TETRA and VDL2 are identified,
-not decoded (no voice, no messages); FLEX page contents and specific ISM sensor
+What the new decoders don't do: NXDN, dPMR, TETRA and VDL2 are identified,
+not decoded (no voice, no messages; P25 is decoded by *P25 trunking*, below); FLEX page contents and specific ISM sensor
 formats are not decoded yet; Capacity Plus is recognised but not followed.
 Nothing is ever decrypted, and the program never transmits.
 
@@ -717,6 +731,80 @@ and `-o -` for that ([dsd-neo options](https://github.com/arancormonk/dsd-neo/bl
 This hasn't been tested here. Only enter programs you trust: the command is
 kept in your own settings and never comes from a profile.
 
+#### P25 trunking
+
+Decodes a **P25 control channel** and follows its calls. It works on Phase 1
+and Phase 2 systems (Phase 2 voice channels are TDMA; their control channels
+are Phase 1), and on C4FM, CQPSK and **simulcast (LSM)** transmitters: the
+receiver measures the phase change of each symbol instead of using an FM
+discriminator, so the amplitude dips of linear modulation that make simulcast
+hard for C4FM receivers don't upset it.
+
+What it decodes from the control channel: the band plans (channel numbers to
+frequencies), the system (WACN, system ID), the RFSS and site, adjacent sites,
+Motorola patches (supergroups) and every voice grant and grant update: group and
+private calls with talkgroup, radio ID, frequency, TDMA slot, and the
+**encrypted** and **emergency** flags. The link control sent on voice channels
+(TDULC) is decoded too.
+
+**Calls** are listed in the plugin's tab as they happen (time, site,
+talkgroup and its name, radio ID, frequency, slot, flags, status, duration):
+filter the table with the box above it, and *Export CSV…* saves what's shown.
+With *Write a CSV call log* (on by default) each call is also appended to
+`p25-calls-YYYY-MM-DD.csv` when it ends, in the *p25* folder of the recordings
+folder or a folder you choose: start, end, seconds, system, site, talkgroup,
+name, radio ID, frequency, slot, group/private, encrypted, emergency, status.
+
+**Following calls.** Each call is received on its voice channel as a temporary
+channel. A receiver that already covers the frequency takes it; otherwise a
+receiver set to **follow trunked voice calls** retunes to it. A typical set-up
+uses two dongles: the main one on the control channel, the second (Radio >
+Extra receivers > Add, *Use for: Follow trunked voice calls*) following the
+calls. With more call than voice receivers, the talkgroup list decides: a call
+with a better priority (1 = highest) takes a receiver from one with a worse
+one; locked-out talkgroups are never followed. On Phase 2 both slots of a
+carrier are received together, and you hear only the call you want.
+
+**Voice** uses the IMBE (Phase 1) and AMBE+2 (Phase 2) codecs, which are
+proprietary, so this program doesn't include them: set **DSD-FME program** to
+your own `dsd-fme` executable (e.g. `C:\dsd-fme\dsd-fme.exe`). One copy runs
+per followed channel (up to 6). The plugin sends it a clean copy of the symbols
+it recovered (over a local TCP connection, as `-i tcp:127.0.0.1:<port>`) and
+gets the voice back over local UDP (`-o udp:127.0.0.1:<port>`), with `-f1` for
+Phase 1 or `-f2` plus the system's WACN / system ID / NAC (`-X`) for Phase 2,
+which uses them to undo the TDMA scrambling (not encryption). Extra options can
+be added. Without a decoder program calls are logged and followed but silent.
+
+**Encrypted calls** can't be heard, and nothing is ever decrypted. Choose:
+*Mute* (followed and logged, no audio: you see who is talking) or *Ignore*
+(logged only, not followed, which keeps your voice receiver for calls you can
+hear). Talkgroups RadioReference lists as encrypted can also be locked out in
+one click (Radio > Talkgroups & trunking > *Lock out encrypted*).
+
+**Set-up, step by step** (TACN, TN Homeland Security District 7, or any P25
+system):
+
+1. On the system's RadioReference page, copy the **talkgroup** table (with its
+   header row) and paste it in Radio > Talkgroups & trunking > *Paste from
+   RadioReference…*. Set priorities, lock out what you don't want.
+2. Copy the **site** table and paste it in the *Sites* tab (*Paste sites from
+   RadioReference…*, with the system's name and system ID). Select your nearest
+   site and press *Add control channels of selected sites*: a channel is added
+   for each control channel, decoded by *P25 trunking*.
+3. Radio > Extra receivers > *Add*, *Use for: Follow trunked voice calls* (the
+   second dongle's device index).
+4. In Plugins → Plugins…, select *P25 trunking* and press *Settings…*: set the
+   DSD-FME program and how encrypted calls are handled.
+5. Start. The status messages show the system and site once the control
+   channel is decoded; calls appear in the *P25 trunking* tab.
+
+If nothing decodes, try *Control channel modulation* (auto switches every few
+seconds), check the frequency and PPM correction, and give the control channel
+a strong signal. The decoder was checked on off-air TACN recordings (simulcast
+CQPSK: link control, adjacent sites, grant updates, Phase 2 TDMA voice channel
+sync) and on synthetic control channels; DSD-FME itself couldn't be run in
+testing here, so the voice path was tested against a stand-in program.
+
 #### ACARS
 
 Decodes **ACARS** (ARINC 618), the short text messages airliners and ground
@@ -1090,11 +1178,13 @@ people, so they are treated as untrusted input:
   own folder, never the current directory.
 - **No code execution from data.** The program never runs shell commands and
   never evaluates or unpickles data (the only pickled data is what passes between
-  the program and a plugin you chose to run in its own process). The one program it can start is the DMR
-  voice decoder you enter yourself, run without a shell.
+  the program and a plugin you chose to run in its own process). The only programs it can start are the
+  DMR and P25 voice decoders you enter yourself, run without a shell. The P25 decoder program talks to
+  this program over two sockets bound to 127.0.0.1 (a random port each), which accept connections and
+  datagrams from this computer only; no keys or other secrets are ever passed to it.
 - **Plugins** are code, and run with your rights. They are only loaded from your
   own plugin folder, and new ones start turned off. Plugin settings (including
-  the DMR decoder command) live in your user settings, never in profiles. A
+  the DMR and P25 decoder programs) live in your user settings, never in profiles. A
   profile can only list which decoders a channel uses. Plugin settings are
   checked against each setting's type and limits, and plugin records are shown
   as plain text.

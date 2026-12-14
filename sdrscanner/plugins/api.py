@@ -32,7 +32,8 @@ API versions: 1 (SDR Scanner 0.4.0); 2 (0.5.0) adds ChannelBlock.deviation_hz,
 uncertainty marks in records, the word_wrap setting, csv_safe / parse_ranges / spans
 and Plugin.self_test; 3 (0.8.0) adds IQ input (INPUT_IQ, Plugin.iq_rate,
 ChannelBlock.iq_center), host.position() for the map, host.follow() /
-host.end_follow() for trunking, Plugin.events + on_event() for receiving the
+host.end_follow() for trunking (and, from 0.9.0, host.lookup() for
+the user's talkgroup and site lists), Plugin.events + on_event() for receiving the
 program's events (activity, decodes, alerts...), and Plugin.permissions.
 A plugin sets `api_version` to the version it needs; newer than this program's
 API_VERSION and it isn't loaded.
@@ -197,6 +198,13 @@ class PluginHost:
 
     def end_follow(self, follow_id: str) -> None:
         raise NotImplementedError
+
+    # API 3, program 0.9.0 (check with getattr: older programs don't have it)
+    def lookup(self, kind: str, key: Any) -> Optional[dict]:
+        """The user's trunking data (Radio > Talkgroups & trunking). kind "talkgroup", key = number ->
+        {"name", "tag", "priority", "lockout", "encrypted"}; kind "site", key = (system id, RFSS, site) ->
+        {"name", "county", "system"}. None when not known."""
+        return None
 
 
 class Plugin:

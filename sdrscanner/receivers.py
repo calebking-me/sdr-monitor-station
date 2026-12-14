@@ -30,7 +30,7 @@ def assign(channels: list, spans_hz: list[float]) -> list[set]:
                 j += 1
             if j - i + 1 > best_n:
                 best, best_n = (i, j), j - i + 1
-        if best_n == 0:
+        if best_n == 0 or span <= 0:
             out.append(set())
             continue
         i, j = best
@@ -74,6 +74,7 @@ class ReceiverPool:
                 e.plugins = self.plugins
                 e.prefs = self.main.prefs
                 e.source_factory = self.main.source_factory
+                e.follow_tune = r.role == "voice"
                 self.extra.append(e)
             self._sigs = sigs
             if running:
@@ -84,7 +85,8 @@ class ReceiverPool:
             self.main.channels_changed()
             return
         monitored = dataclasses.replace(cfg, receiver_filter=None).monitored_channels()
-        spans = [r.sample_rate * USABLE_FRACTION for r in cfg.receivers]
+        # Receivers that follow trunked voice calls take no channels: they retune for each call.
+        spans = [0.0 if r.role == "voice" else r.sample_rate * USABLE_FRACTION for r in cfg.receivers]
         groups = assign(monitored, spans)
         taken = set().union(*groups) if groups else set()
         for e, ids in zip(self.extra, groups):

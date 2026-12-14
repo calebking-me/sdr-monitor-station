@@ -17,6 +17,7 @@ from __future__ import annotations
 import csv
 import io
 import math
+import re
 import time
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Optional
@@ -41,6 +42,8 @@ class Talkgroup:
     audio_device: str = ""        # "" = default output
     receiver: int = 0             # 0 = any receiver, n = only receiver n (1 = the main one)
     unknown: bool = False         # added automatically when first heard
+    encrypted: bool = False       # RadioReference mode "E" (DE, TE...): usually encrypted
+    category: str = ""            # RadioReference category heading
     first_seen: float = 0.0
     last_seen: float = 0.0
     count: int = 0
@@ -59,7 +62,8 @@ class Talkgroup:
         t.name = _text(d.get("name", ""))
         t.tag = _text(d.get("tag", ""), 32)
         t.priority = _int(d.get("priority", 5), 5, 1, 10)
-        for k in ("record", "alert", "lockout", "unknown"):
+        t.category = _text(d.get("category", ""))
+        for k in ("record", "alert", "lockout", "unknown", "encrypted"):
             setattr(t, k, d.get(k) is True)
         t.audio_device = _text(d.get("audio_device", ""), 256)
         t.receiver = _int(d.get("receiver", 0), 0, 0, 8)
@@ -156,7 +160,10 @@ class TalkgroupDB:
         if len(text) > MAX_CSV_BYTES:
             return 0, ["file too large"]
         problems: list[str] = []
-        rows = list(csv.reader(io.StringIO(text)))
+        first = next((ln for ln in text.splitlines() if ln.strip()), "")
+        delim = "\t" if "\t" in first else ","          # text copied from a RadioReference page is tab-separated
+        rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+        rows = [r for r in rows if any(c.strip() for c in r)]
         if not rows:
             return 0, ["empty file"]
         head = [h.strip().lower() for h in rows[0]]
@@ -167,7 +174,9 @@ class TalkgroupDB:
                     return head.index(n)
             return None
         c_tg = col("decimal", "dec", "tgid", "talkgroup", "tg", "id")
-        has_head = c_tg is not None
+        c_hex = col("hex")
+        has_head = c_tg is not None or c_hex is not None
+        c_mode = c_cat = None
         if not has_head:
             c_tg, c_name, c_desc, c_tag, c_prio = 0, 1, None, None, None
             c_rec = c_lock = c_alert = None
@@ -180,6 +189,8 @@ class TalkgroupDB:
             c_rec = col("record")
             c_lock = col("lockout", "skip")
             c_alert = col("alert")
+            c_mode = col("mode")
+            c_cat = col("category")
             body = rows[1:]
 
         def cell(row, i):
@@ -188,14 +199,24 @@ class TalkgroupDB:
         def yes(v: str) -> bool:
             return v.strip().lower() in ("1", "y", "yes", "true", "x", "on")
         n = 0
+        category = ""
         for lineno, row in enumerate(body, start=2 if has_head else 1):
             if not row or not "".join(row).strip():
                 continue
             try:
-                tg = int(cell(row, c_tg))
+                if c_tg is not None and cell(row, c_tg):
+                    tg = int(cell(row, c_tg))
+                else:
+                    tg = int(cell(row, c_hex), 16)
                 if not 0 <= tg < 2 ** 32:
                     raise ValueError
             except ValueError:
+                cells = [c.strip() for c in row if c.strip()]
+                if len(cells) == 1 and not cells[0][:1].isdigit():
+                    category = _text(cells[0])        # a RadioReference category heading
+                    continue
+                if [c.lower() for c in cells] == head_cells(head):
+                    continue                           # the header repeated (pasted twice)
                 problems.append(f"line {lineno}: no talkgroup number")
                 continue
             if len(self.by_tg) >= MAX_TALKGROUPS and tg not in self.by_tg:
@@ -215,10 +236,206 @@ class TalkgroupDB:
                 t.lockout = yes(cell(row, c_lock))
             if c_alert is not None:
                 t.alert = yes(cell(row, c_alert))
+            if c_mode is not None:
+                t.encrypted = "E" in cell(row, c_mode)     # RadioReference: DE, TE = encrypted
+            if c_cat is not None and cell(row, c_cat):
+                t.category = _text(cell(row, c_cat))
+            elif category:
+                t.category = category
             t.unknown = False
             self.by_tg[tg] = t
             n += 1
         return n, problems[:50]
+
+
+def head_cells(head: list[str]) -> list[str]:
+    return [h for h in head if h]
+
+
+# ---------------------------------------------------------------------------- sites (RadioReference)
+
+MAX_SITES = 2000
+_FREQ_RE = re.compile(r"^(\d{2,4}\.\d{2,6})([ca]?)$", re.I)
+_NUM_RE = re.compile(r"^(\d{1,4})(?:\s*\(([0-9a-f]{1,3})\))?$", re.I)
+_ID_RE = re.compile(r"^(\d{1,3})-(\d{1,4})$")
+
+
+@dataclass
+class Site:
+    site: int
+    rfss: Optional[int] = None
+    name: str = ""
+    county: str = ""
+    system: str = ""               # the system's name, e.g. "TACN"
+    sysid: Optional[int] = None    # P25 system ID (hex on RadioReference)
+    freqs: list = None             # Hz
+    control: list = None           # Hz: control channels (RadioReference marks them "c", alternates "a")
+
+    def __post_init__(self):
+        self.freqs = list(self.freqs or [])
+        self.control = list(self.control or [])
+
+    @classmethod
+    def from_dict(cls, d: Any) -> Optional["Site"]:
+        if not isinstance(d, dict):
+            return None
+        site = _int(d.get("site"), -1, -1, 9999)
+        if site < 0:
+            return None
+        rfss = d.get("rfss")
+        sysid = d.get("sysid")
+        freqs = [float(f) for f in (d.get("freqs") or [])[:64] if _okfreq(f)]
+        control = [float(f) for f in (d.get("control") or [])[:16] if _okfreq(f)]
+        return cls(site, None if rfss is None else _int(rfss, 0, 0, 255), _text(d.get("name", "")),
+                   _text(d.get("county", "")), _text(d.get("system", "")),
+                   None if sysid is None else _int(sysid, 0, 0, 0xFFF), freqs, control)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def label(self) -> str:
+        num = f"{self.rfss}-{self.site}" if self.rfss is not None else str(self.site)
+        return f"{self.system + ' ' if self.system else ''}{num} {self.name}".strip()
+
+
+def _okfreq(f) -> bool:
+    try:
+        return 25e6 <= float(f) <= 6e9
+    except (TypeError, ValueError):
+        return False
+
+
+class SiteDB:
+    def __init__(self, sites: Optional[list[Site]] = None):
+        self.sites: list[Site] = list(sites or [])
+
+    @classmethod
+    def from_list(cls, raw: Any) -> "SiteDB":
+        items = raw if isinstance(raw, list) else []
+        return cls([s for s in (Site.from_dict(x) for x in items[:MAX_SITES]) if s is not None])
+
+    def to_list(self) -> list[dict]:
+        return [s.to_dict() for s in self.sites]
+
+    def lookup(self, sysid: Optional[int], rfss: Optional[int], site: int) -> Optional[Site]:
+        best = None
+        for s in self.sites:
+            if s.site != site or (s.rfss is not None and rfss is not None and s.rfss != rfss):
+                continue
+            if s.sysid is not None and sysid is not None and s.sysid != sysid:
+                continue
+            if best is None or (s.sysid is not None and best.sysid is None):
+                best = s
+        return best
+
+    def by_frequency(self, freq: float) -> Optional[Site]:
+        for s in self.sites:
+            if any(abs(f - freq) < 500 for f in s.control + s.freqs):
+                return s
+        return None
+
+    def import_text(self, text: str, system: str = "", sysid: Optional[int] = None,
+                    replace: bool = True) -> tuple[int, list[str]]:
+        """Sites from a RadioReference system page (copied table text or CSV). Returns (count, problems).
+
+        Each site row: RFSS, site number (decimal, optionally "(hex)"), name, county, then its
+        frequencies; control channels end in "c" (alternates in "a"). Rows holding only
+        frequencies continue the previous site.
+        """
+        if len(text) > MAX_CSV_BYTES:
+            return 0, ["text too large"]
+        system = _text(system)
+        found: list[Site] = []
+        problems: list[str] = []
+        cur: Optional[Site] = None
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if not line.strip():
+                continue
+            if "\t" in line:
+                cells = line.split("\t")
+            elif "," in line:
+                cells = next(csv.reader([line]))
+            else:
+                cells = re.split(r"\s{2,}", line)
+            cells = [c.strip() for c in cells if c.strip()]
+            # Frequencies may share a cell, separated by spaces.
+            toks: list[str] = []
+            for c in cells:
+                parts = c.split()
+                if parts and all(_FREQ_RE.match(p) for p in parts):
+                    toks += parts
+                else:
+                    toks.append(c)
+            freqs, ctl, words, nums = [], [], [], []
+            for t in toks:
+                m = _FREQ_RE.match(t)
+                if m:
+                    hz = round(float(m.group(1)) * 1e6)
+                    if _okfreq(hz):
+                        freqs.append(hz)
+                        if m.group(2):
+                            ctl.append(hz)
+                        continue
+                m = _NUM_RE.match(t)
+                if m and not freqs:
+                    nums.append(int(m.group(1)))
+                    continue
+                m = _ID_RE.match(t)
+                if m and not freqs:
+                    nums += [int(m.group(1)), int(m.group(2))]
+                    continue
+                if not freqs:
+                    words.append(t)
+            if not freqs:
+                continue                                  # a header or a note
+            if not nums:
+                if cur is None:
+                    problems.append(f"line {lineno}: frequencies without a site")
+                    continue
+                cur.freqs += [f for f in freqs if f not in cur.freqs]
+                cur.control += [f for f in ctl if f not in cur.control]
+                continue
+            rfss, site = (nums[0], nums[1]) if len(nums) >= 2 else (None, nums[0])
+            cur = Site(site, rfss, _text(words[0]) if words else "", _text(words[1]) if len(words) > 1 else "",
+                       system, sysid, freqs, ctl)
+            found.append(cur)
+        if replace and system:
+            self.sites = [s for s in self.sites if s.system != system]
+        for s in found:
+            if len(self.sites) >= MAX_SITES:
+                problems.append(f"more than {MAX_SITES} sites; the rest were skipped")
+                break
+            self.sites = [x for x in self.sites if not (x.system == s.system and x.rfss == s.rfss
+                                                         and x.site == s.site)]
+            self.sites.append(s)
+        return len(found), problems[:50]
+
+
+def make_lookup(config_fn: Callable) -> Callable[[str, Any], Optional[dict]]:
+    """The function behind PluginHost.lookup(): the user's talkgroups and sites (any thread)."""
+    def lookup(kind: str, key: Any) -> Optional[dict]:
+        cfg = config_fn()
+        if kind == "talkgroup":
+            try:
+                t = cfg.talkgroups.get(int(key))
+            except (TypeError, ValueError):
+                return None
+            if t is None or t.unknown:
+                return None
+            return {"name": t.name, "tag": t.tag, "category": t.category, "priority": t.priority,
+                    "lockout": t.lockout, "encrypted": t.encrypted}
+        if kind == "site":
+            try:
+                sysid, rfss, site = key
+                found = cfg.sites.lookup(None if sysid is None else int(sysid),
+                                         None if rfss is None else int(rfss), int(site))
+            except (TypeError, ValueError):
+                return None
+            if found is None:
+                return None
+            return {"name": found.name, "county": found.county, "system": found.system}
+        return None
+    return lookup
 
 
 class FollowRouter:
@@ -254,7 +471,6 @@ class FollowRouter:
             self._start(req, engines)
 
     def _start(self, req: dict, engines: list) -> None:
-        from .config import ChannelConfig
         cfg = self.config_fn()
         ts: TrunkSettings = cfg.trunking
         db: TalkgroupDB = cfg.talkgroups
@@ -273,17 +489,34 @@ class FollowRouter:
         if tg is not None and tg.unknown and not ts.follow_unknown:
             return refuse("")
         freq = req["frequency"]
-        cands = []
-        for i, eng in enumerate(engines):
-            if not eng.running or eng.sample_rate <= 0:
-                continue
-            if tg is not None and tg.receiver and tg.receiver != i + 1:
-                continue
-            if abs(freq - eng.center) <= eng.sample_rate * 0.45:
-                cands.append(i)
-        if not cands:
-            return refuse(f"Not following {req['label']} at {freq / 1e6:.4f} MHz: no receiver covers it now")
         prio = tg.priority if tg is not None else 5
+        usable = [i for i, eng in enumerate(engines)
+                  if eng.running and eng.sample_rate > 0 and not (tg is not None and tg.receiver
+                                                                  and tg.receiver != i + 1)]
+        cands = [i for i in usable if abs(freq - engines[i].center) <= engines[i].sample_rate * 0.45]
+        # Receivers covering it already; those that keep their tuning first.
+        cands.sort(key=lambda i: bool(getattr(engines[i], "follow_tune", False)))
+        if not cands:
+            # A receiver set to follow trunked voice calls retunes: an idle one, or one whose calls all
+            # matter less than this one (they end).
+            tuners = [i for i in usable if getattr(engines[i], "follow_tune", False)]
+            if not tuners:
+                return refuse(f"Not following {req['label']} at {freq / 1e6:.4f} MHz: no receiver covers it "
+                              "(set an extra receiver to follow trunked voice calls)")
+            load = {i: [(f, a) for f, a in self.active.items() if a["engine"] == i] for i in tuners}
+            idle = [i for i in tuners if not load[i]]
+            if idle:
+                idx = idle[0]
+            else:
+                loser = [i for i in tuners if all(a["priority"] > prio for _, a in load[i])]
+                if not loser:
+                    return refuse("")                # every voice receiver has a call that matters as much
+                idx = max(loser, key=lambda i: min(a["priority"] for _, a in load[i]))
+                for f, _ in load[idx]:
+                    self.active.pop(f, None)
+                    engines[idx].follow_end(f)
+                    self.plugins.follow_ended(f)
+            return self._go(req, tg, ts, engines, idx, prio)
         idx = cands[0]
         busy = [(f, a) for f, a in self.active.items() if a["engine"] == idx]
         if len(busy) >= ts.max_follows:
@@ -293,6 +526,11 @@ class FollowRouter:
             self.active.pop(worst_id, None)
             engines[idx].follow_end(worst_id)
             self.plugins.follow_ended(worst_id)
+        self._go(req, tg, ts, engines, idx, prio)
+
+    def _go(self, req: dict, tg, ts: "TrunkSettings", engines: list, idx: int, prio: int) -> None:
+        from .config import ChannelConfig
+        fid, freq = req["id"], req["frequency"]
         name = tg.label() if tg is not None else req["label"]
         record = req.get("record") or (tg is not None and (tg.record or (tg.unknown and ts.record_unknown)))
         ch = ChannelConfig(name=name[:64], frequency=freq, mode=req["mode"], bandwidth=req["bandwidth"],

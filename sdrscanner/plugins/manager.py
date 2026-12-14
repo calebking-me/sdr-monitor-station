@@ -246,6 +246,16 @@ class _Host(PluginHost):
     def end_follow(self, follow_id: str) -> None:
         self._m._end_follow(str(follow_id))
 
+    def lookup(self, kind: str, key: Any) -> Optional[dict]:
+        fn = self._m.lookup_fn
+        if fn is None:
+            return None
+        try:
+            r = fn(str(kind), key)
+        except Exception:
+            return None
+        return dict(r) if isinstance(r, dict) else None
+
     def message(self, text: str) -> None:
         self._m._message(f"{self._lp.name}: {str(text)[:2000]}")
 
@@ -292,6 +302,7 @@ class PluginManager:
         self._follow_req: deque = deque(maxlen=64)  # ("start", dict) / ("end", id), taken by the engine
         self._follow_n = 0
         self._follows: dict[str, str] = {}          # follow id -> plugin id
+        self.lookup_fn: Optional[Callable[[str, Any], Optional[dict]]] = None   # trunking data (talkgroups, sites)
 
     # ------------------------------------------------------------------ events
     def attach_bus(self, bus) -> None:
