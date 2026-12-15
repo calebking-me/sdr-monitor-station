@@ -315,8 +315,15 @@ class Engine:
 
     def following(self) -> list[dict]:
         """The follow channels being received now (any thread; a snapshot)."""
-        return [{"id": f["id"], "name": f["cfg"].name, "frequency": f["cfg"].frequency}
-                for f in list(self._follow_chans.values())]
+        for _ in range(5):                 # the DSP thread may change the dict while it is copied
+            try:
+                items = list(self._follow_chans.values())
+                break
+            except RuntimeError:
+                continue
+        else:
+            items = []
+        return [{"id": f["id"], "name": f["cfg"].name, "frequency": f["cfg"].frequency} for f in items]
 
     def _apply_follow_cmds(self) -> bool:
         changed = False

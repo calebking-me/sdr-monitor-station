@@ -79,6 +79,20 @@ steps between sets of channels and stops wherever something is heard.
 - **Update check.** Optionally checks GitHub for a newer release at start-up
   (off with one click; nothing about you or your computer is sent).
 
+### New in 0.9.1
+
+- **Lighter on the CPU.** Decoders that take raw IQ (P25 trunking) cost about a
+  sixth of what they did: two P25 channels went from ~94% to ~15% DSP load. Auto
+  notch and IF noise reduction are about a third cheaper, the wideband FFTs run on
+  several cores, and the spectrum/waterfall redraws use about a third less of the
+  GUI thread, which also leaves more time for the DSP thread. Results are unchanged.
+- **P25 fixes.** A new call is no longer dropped when its voice channel still
+  sends the previous call's end frames; a call that turns encrypted mid-call is
+  muted or dropped as set; Phase 2 voice waits for the system IDs it needs; a call
+  whose receiver was taken is picked up again; DSD-FME is reused between calls.
+- **Smoother decoded voice** (P25 and DMR decoder programs): no more tiny steps at
+  every 20 ms packet, and a rare crash of the receiver thread is fixed.
+
 ### New in 0.9
 
 - **P25 trunking.** A new *P25 trunking* decoder reads P25 control channels
