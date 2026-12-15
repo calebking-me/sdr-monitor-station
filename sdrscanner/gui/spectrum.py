@@ -8,7 +8,7 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPen
-from PySide6.QtWidgets import QApplication, QMenu, QSplitter, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QGraphicsItem, QMenu, QSplitter, QVBoxLayout, QWidget
 
 from ..config import clean_color
 from . import theme
@@ -33,6 +33,7 @@ class ChannelBands(pg.GraphicsObject):
         self.idle_alpha, self.open_alpha = idle_alpha, open_alpha
         self._bands: list[tuple[float, float, str, bool]] = []     # (lo MHz, hi MHz, colour, active)
         self._xr = (0.0, 0.0)
+        self._styles: list = []                     # (lo, hi, fill colour, edge pen) per band
         self.setZValue(-10)
 
     def set_bands(self, bands) -> None:
@@ -40,6 +41,19 @@ class ChannelBands(pg.GraphicsObject):
         self._bands = list(bands)
         if self._bands:
             self._xr = (min(b[0] for b in self._bands), max(b[1] for b in self._bands))
+        # Colours and pens are made here, not in every paint (the spectrum repaints ~20 times a second).
+        light = theme.name() == "light"
+        self._styles = []
+        for lo, hi, color, active in self._bands:
+            base = QColor(color)
+            fill = QColor(base)
+            fill.setAlpha(self.open_alpha if active else self.idle_alpha + (15 if light else 0))
+            edge = QColor(base.darker(140) if light else base)
+            edge.setAlpha(255 if active else 140)
+            pen = QPen(edge)
+            pen.setCosmetic(True)
+            pen.setWidthF(2.0 if active else 1.0)
+            self._styles.append((lo, hi, fill, pen))
         self.update()
 
     def viewRangeChanged(self) -> None:
@@ -60,17 +74,8 @@ class ChannelBands(pg.GraphicsObject):
         if vr is None:
             return
         top, h = vr.top(), vr.height()
-        light = theme.name() == "light"
-        for lo, hi, color, active in self._bands:
-            base = QColor(color)
-            fill = QColor(base)
-            fill.setAlpha(self.open_alpha if active else self.idle_alpha + (15 if light else 0))
+        for lo, hi, fill, pen in self._styles:
             p.fillRect(QRectF(lo, top, hi - lo, h), fill)
-            edge = QColor(base.darker(140) if light else base)
-            edge.setAlpha(255 if active else 140)
-            pen = QPen(edge)
-            pen.setCosmetic(True)
-            pen.setWidthF(2.0 if active else 1.0)
             p.setPen(pen)
             p.drawLine(QPointF(lo, top), QPointF(lo, top + h))
             p.drawLine(QPointF(hi, top), QPointF(hi, top + h))
@@ -162,6 +167,12 @@ class SpectrumView(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.split)
         self.set_parts(view.show_spectrum, view.show_waterfall)
+        # The axes (with the grid, which spans the plot) are redrawn from a cached image unless they
+        # changed. Without it every repaint replays the grid's drawing, ~15 ms of the GUI thread
+        # holding Python's lock - time the DSP thread can't run.
+        for plot in (self.spec_plot, self.wf_plot):
+            for name in ("left", "bottom"):
+                plot.getAxis(name).setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
         self.apply_theme()
 
     # ---------------------------------------------------------------- appearance

@@ -27,7 +27,7 @@ from functools import lru_cache
 from typing import Optional
 
 import numpy as np
-from scipy import ndimage, signal
+from scipy import signal
 
 RATE = 48_000
 MAX_NOTCHES = 4
@@ -159,20 +159,50 @@ class _Stft:
     def run(self, x: np.ndarray, frame_fn) -> np.ndarray:
         n, hop, win = self.n, self.hop, self.win
         self.inbuf = np.concatenate((self.inbuf, x))
-        produced = []
-        while len(self.inbuf) >= n:
-            frame = self.inbuf[:n] * win
-            spec = np.fft.fft(frame) if self.complex else np.fft.rfft(frame)
-            spec = frame_fn(spec)
-            y = (np.fft.ifft(spec) if self.complex else np.fft.irfft(spec, n)) * win
-            produced.append(self.tail + y[:hop])
-            self.tail = y[hop:].copy()
-            self.inbuf = self.inbuf[hop:]
-        if produced:
-            self.outbuf = np.concatenate((self.outbuf, *produced))
+        m = (len(self.inbuf) - n) // hop + 1 if len(self.inbuf) >= n else 0
+        if m > 0:
+            # Every frame of this block in one batched transform each way; frame_fn (stateful,
+            # frame by frame) still sees the frames in order.
+            frames = np.lib.stride_tricks.sliding_window_view(self.inbuf, n)[::hop][:m] * win
+            specs = np.fft.fft(frames, axis=1) if self.complex else np.fft.rfft(frames, axis=1)
+            for i in range(m):
+                specs[i] = frame_fn(specs[i])
+            ys = (np.fft.ifft(specs, axis=1) if self.complex else np.fft.irfft(specs, n, axis=1)) * win
+            produced = ys[:, :hop].copy()
+            produced[0] += self.tail
+            produced[1:] += ys[:-1, hop:]
+            self.tail = ys[-1, hop:].copy()
+            self.inbuf = self.inbuf[m * hop:]
+            self.outbuf = np.concatenate((self.outbuf, produced.ravel()))
         out = self.outbuf[:len(x)]
         self.outbuf = self.outbuf[len(x):]
         return out
+
+
+def _median(v: np.ndarray) -> float:
+    """np.median of a 1-D array without its overhead (same value)."""
+    k = len(v) // 2
+    if len(v) % 2:
+        return float(np.partition(v, k)[k])
+    part = np.partition(v, (k - 1, k))
+    return float((part[k - 1] + part[k]) / 2)
+
+
+@lru_cache(maxsize=8)
+def _shift_index(n: int, shift: int) -> np.ndarray:
+    """Indices that give np.roll(v, shift) for a length-n vector."""
+    idx = (np.arange(n) - shift) % n
+    idx.setflags(write=False)
+    return idx
+
+
+@lru_cache(maxsize=8)
+def _window_index(n: int, size: int) -> np.ndarray:
+    """(n, size) indices of the circular window around each element (ndimage mode='wrap')."""
+    half = size // 2
+    idx = (np.arange(n)[:, None] + np.arange(-half, size - half)[None, :]) % n
+    idx.setflags(write=False)
+    return idx
 
 
 class _NoiseTracker:
@@ -190,6 +220,7 @@ class _NoiseTracker:
         self.mins: list[np.ndarray] = []
         self.bias, self.smooth = bias, smooth
         self.noise = np.full(bins, EPS)
+        self._done_min: Optional[np.ndarray] = None   # minimum over self.mins (changes every SUB frames)
 
     def update(self, p: np.ndarray) -> np.ndarray:
         self.ps = p.copy() if self.ps is None else self.smooth * self.ps + (1 - self.smooth) * p
@@ -198,9 +229,10 @@ class _NoiseTracker:
         if self.count >= self.SUB:
             self.mins.append(self.cur)
             self.mins = self.mins[-self.SUBS:]
+            self._done_min = np.min(self.mins, axis=0)
             self.cur = np.full_like(self.cur, np.inf)
             self.count = 0
-        m = self.cur if not self.mins else np.minimum(np.min(self.mins, axis=0), self.cur)
+        m = self.cur if self._done_min is None else np.minimum(self._done_min, self.cur)
         self.noise = np.where(np.isfinite(m), m, self.ps) * self.bias
         return self.noise
 
@@ -228,6 +260,8 @@ class SpectralProcessor:
         self.hist = np.zeros((self.NOTCH_HISTORY, nb))
         self.hist_n = 0
         self.notch_gain = np.ones(nb)
+        self._sum: Optional[np.ndarray] = None       # running sum / sum of squares of self.hist
+        self._sumsq: Optional[np.ndarray] = None
         self.strength = 0.0
         self.notch = False
 
@@ -256,20 +290,31 @@ class SpectralProcessor:
 
     def _notch_gain(self, p: np.ndarray) -> np.ndarray:
         h = self.hist
-        h[self.hist_n % len(h)] = p
+        slot = self.hist_n % len(h)
+        old = h[slot].copy()
+        h[slot] = p
         self.hist_n += 1
+        # Running sums of the history (recomputed exactly once per cycle, so rounding can't build up).
+        if self.hist_n % len(h) == 0 or self._sum is None:
+            self._sum, self._sumsq = h.sum(axis=0), np.square(h).sum(axis=0)
+        else:
+            self._sum += p - old
+            self._sumsq += p * p - old * old
         if self.hist_n < len(h):
             return self.notch_gain
-        mean = h.mean(axis=0) + EPS
-        cv = h.std(axis=0) / mean                              # steadiness
+        nb = len(p)
+        mean = self._sum / len(h)
+        var = np.maximum(self._sumsq / len(h) - mean * mean, 0.0)
+        mean = mean + EPS
+        cv = np.sqrt(var) / mean                               # steadiness
         db = 10 * np.log10(mean)
-        neigh = np.maximum(np.roll(db, 3), np.roll(db, -3))
+        neigh = np.maximum(db[_shift_index(nb, 3)], db[_shift_index(nb, -3)])
         peak = db - neigh
-        floor = np.median(db)
+        floor = _median(db)
         tonal = (cv < 0.35) & (peak > 8) & (db > floor + 15)
         tonal[:3] = False                                      # leave DC/sub-audio alone
         want = np.where(tonal, 0.01, 1.0)
-        want = np.minimum(want, np.minimum(np.roll(want, 1), np.roll(want, -1)))   # catch leakage
+        want = np.minimum(want, np.minimum(want[_shift_index(nb, 1)], want[_shift_index(nb, -1)]))  # leakage
         self.notch_gain += 0.3 * (want - self.notch_gain)
         return self.notch_gain
 
@@ -298,7 +343,7 @@ class IfNoiseReduction:
         # Judge the floor across ~1.7 kHz of neighbours: a carrier is steady, so per-bin minimum
         # statistics would call it noise and remove it (fatal for AM); a median across frequency
         # ignores anything narrow. Decide on smoothed power so noise bins don't flicker open.
-        floor = ndimage.median_filter(noise, size=9, mode="wrap")
+        floor = np.partition(noise[_window_index(len(noise), 9)], 4, axis=1)[:, 4]   # median of 9, wrapping
         snr = self.tracker.ps / (floor + EPS)
         floor = 10 ** (-(4 + 16 * self.strength) / 20)
         want = np.clip((snr - 1.5) / 3.0, floor, 1.0)
