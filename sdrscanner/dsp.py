@@ -15,6 +15,7 @@ which matters for presets such as the 40 CB channels.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
 from functools import lru_cache
 from fractions import Fraction
@@ -31,6 +32,8 @@ from .config import (  # noqa: F401  (CTCSS_TONES re-exported)
 )
 
 AUDIO_RATE = 48_000
+# Threads for the wideband FFTs (batched over a chunk's frames): a couple of cores help, more don't.
+FFT_WORKERS = max(1, min(4, (os.cpu_count() or 1)))
 HEADROOM = 0.5         # full deviation / 100% AM -> -6 dBFS audio, leaves room for mixing
 
 
@@ -91,15 +94,20 @@ class Channelizer:
         return abs(freq_hz - self.center) <= self.max_offset()
 
     def frames(self, x: np.ndarray):
-        """Yield (frame_index, X) for every complete frame available."""
+        """Yield (frame_index, X) for every complete frame available.
+
+        All of a chunk's frames are transformed in one batched FFT, spread over a few cores
+        (the FFT library runs its own threads, outside Python's lock).
+        """
         buf = np.concatenate((self._buf, x.astype(np.complex64, copy=False)))
-        pos = 0
-        while pos + self.n <= len(buf):
-            X = sfft.fft(buf[pos:pos + self.n])
-            yield self._frame_index, X
-            self._frame_index += 1
-            pos += self.hop
-        self._buf = buf[pos:].copy()
+        m = (len(buf) - self.n) // self.hop + 1 if len(buf) >= self.n else 0
+        if m:
+            windows = np.lib.stride_tricks.sliding_window_view(buf, self.n)[::self.hop][:m]
+            spectra = sfft.fft(windows, axis=1, workers=FFT_WORKERS if m > 1 else 1)
+            for k in range(m):
+                yield self._frame_index, spectra[k]
+                self._frame_index += 1
+        self._buf = buf[m * self.hop:].copy()
 
 
 def channel_cutoff(bandwidth: float, mode: str = MODE_FM) -> float:
@@ -830,6 +838,12 @@ class IqTap:
     output rate is the nearest at or above `want_rate`. State carries over between chunks,
     so the output is continuous. want_rate <= 0 (or >= the capture rate) passes the whole
     capture through untouched.
+
+    Only the samples that are kept are computed (a polyphase decimator): mixing then
+    filtering with h[k] equals filtering with h[k]·e^(-j·w·k) and mixing the output, so the
+    mixer runs at the output rate and the filter only where an output sample is due.
+    That is the same result as filtering every input sample and keeping one in `decim`,
+    for a fraction of the work (1/50 at 2.4 MS/s -> 48 kHz).
     """
 
     def __init__(self, fs: float, center: float, freq: float, want_rate: float):
@@ -844,17 +858,32 @@ class IqTap:
         if not self.whole:
             ntaps = min(511, 8 * self.decim + 1) | 1
             self.h = signal.firwin(ntaps, 0.42 * self.rate, fs=self.fs).astype(np.float32)
-            self.zi = np.zeros(ntaps - 1, dtype=np.complex64)
+            self.step = -2 * np.pi * self.offset / self.fs        # mixer phase step per input sample
+            k = np.arange(ntaps)
+            # Reversed so that a window of the input (oldest first) dotted with it is the filter output.
+            self.hc = (self.h * np.exp(-1j * self.step * k)).astype(np.complex64)[::-1].copy()
+            self.hist = np.zeros(ntaps - 1, dtype=np.complex64)   # the previous chunk's last samples
 
     def process(self, x: np.ndarray) -> np.ndarray:
         if self.whole:
             return x
         n = len(x)
-        step = -2 * np.pi * self.offset / self.fs
-        ph = self.phase + step * np.arange(n)
-        self.phase = float((self.phase + step * n) % (2 * np.pi))
-        mixed = x * np.exp(1j * ph).astype(np.complex64)
-        y, self.zi = signal.lfilter(self.h, 1.0, mixed, zi=self.zi)
-        out = y[self.skip::self.decim]
+        x = np.asarray(x, dtype=np.complex64)
+        buf = np.concatenate((self.hist, x))
+        ntaps = len(self.hc)
+        if n:
+            self.hist = buf[-(ntaps - 1):] if ntaps > 1 else buf[:0]
+        idx = np.arange(self.skip, n, self.decim)                 # kept samples (chunk positions)
+        if len(idx):
+            # Window ending at input sample i: buf[i : i + ntaps] (buf starts ntaps - 1 samples early).
+            win = np.lib.stride_tricks.as_strided(buf[idx[0]:], shape=(len(idx), ntaps),
+                                                  strides=(buf.strides[0] * self.decim, buf.strides[0]),
+                                                  writeable=False)
+            y = win.dot(self.hc)                                   # (faster than @ on a strided view)
+            ph = self.phase + self.step * idx
+            out = (y * np.exp(1j * ph)).astype(np.complex64)
+        else:
+            out = np.zeros(0, dtype=np.complex64)
+        self.phase = float((self.phase + self.step * n) % (2 * np.pi))
         self.skip = (self.skip - n) % self.decim
-        return out.astype(np.complex64)
+        return out

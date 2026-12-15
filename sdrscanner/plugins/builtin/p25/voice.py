@@ -54,10 +54,12 @@ class VoiceDecoder:
                  on_audio: Callable[[np.ndarray], None], on_message: Callable[[str], None] = lambda s: None):
         self.phase = phase
         self.p2 = p2
+        self.key: Optional[tuple] = None      # what it was started with (the plugin reuses idle ones)
         self.on_audio = on_audio              # float32, shape (n,) mono or (n, 2) stereo at 8 kHz
         self.on_message = on_message
         self.closing = False
         self.connected = False
+        self.failed = False                   # it never connected: treated as stopped
         self.started = time.monotonic()
         self.q: queue.Queue = queue.Queue(maxsize=50)
         self._lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -84,7 +86,7 @@ class VoiceDecoder:
 
     @property
     def alive(self) -> bool:
-        return self.proc.poll() is None and not self.closing
+        return self.proc.poll() is None and not self.closing and not self.failed
 
     def feed(self, x: np.ndarray) -> None:
         pcm = np.clip(np.asarray(x, np.float32) * 32767.0, -32767, 32767).astype("<i2")
@@ -100,6 +102,7 @@ class VoiceDecoder:
                 conn, addr = self._lsock.accept()
             except socket.timeout:
                 if time.monotonic() > deadline or self.proc.poll() is not None:
+                    self.failed = True
                     if not self.closing:
                         self.on_message("the voice decoder program did not connect; check its path and that it "
                                         "is DSD-FME (or supports -i tcp:host:port)")

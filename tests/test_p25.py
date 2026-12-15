@@ -449,3 +449,119 @@ def test_call_granted_before_the_band_plan_is_followed_once_it_arrives(tmp_path)
     _feed_iq(p, modulate(np.array(dib), snr_db=25, offset_hz=100.0))
     assert len(host.follows) == 1 and host.follows[0]["freq"] == BASE_TDMA + 49 * SPACING
     assert host.final()[-1]["status"] == "following"
+
+
+# ---------------------------------------------------------------------------- 0.9.1 fixes
+def _p1_call(tmp_path, **settings):
+    host = _Host(data_dir=tmp_path, csv=False, **settings)
+    p = P25Plugin(host)
+    _feed_iq(p, _cc_signal([M.tsbk_grant(0x1005, 700, 9)]))       # Phase 1 channel (iden 1)
+    assert host.follows
+    return host, p
+
+
+def test_leftover_terminators_do_not_end_a_new_call(tmp_path):
+    host, p = _p1_call(tmp_path)
+    p._voice_frame("p25-1", "tdu", {"nac": NAC})                    # the previous call's hang
+    p._voice_frame("p25-1", "lc", {"nac": NAC, "lc": bytes([0x4F]) + bytes(8)})    # call termination LC
+    assert not host.ended and "p25-1" in p._follows
+    p._voice_frame("p25-1", "voice", {"nac": NAC, "duid": P.DUID_LDU1})
+    p._voice_frame("p25-1", "tdu", {"nac": NAC})                    # now it's this call's end
+    assert host.ended == ["p25-1"]
+
+
+def test_call_turning_encrypted_mid_call(tmp_path):
+    host, p = _p1_call(tmp_path, encrypted="mute")
+    site = next(iter(p._sites.values()))
+    call = site.calls[(True, 700)]
+    p._set_encrypted(site, call, True)
+    assert call.status == "encrypted (muted)" and p._follows["p25-1"].muted
+    host, p = _p1_call(tmp_path, encrypted="ignore")
+    site = next(iter(p._sites.values()))
+    call = site.calls[(True, 700)]
+    p._set_encrypted(site, call, True)
+    assert call.status == "encrypted (ignored)" and host.ended == ["p25-1"] and not p._follows
+
+
+def test_phase2_decoder_waits_for_the_system_ids(tmp_path, monkeypatch):
+    started = []
+
+    class FakeDecoder:
+        def __init__(self, exe, args, phase, p2, on_audio, msg):
+            started.append(p2)
+            self.alive, self.closing, self.key, self.on_audio = True, False, None, on_audio
+
+        def feed(self, x):
+            pass
+
+        def close(self):
+            self.alive = False
+    import sdrscanner.plugins.builtin.p25.plugin as PL
+    monkeypatch.setattr(PL, "VoiceDecoder", FakeDecoder)
+    exe = tmp_path / "dsd-fme"
+    exe.write_text("")
+    host = _Host(data_dir=tmp_path, csv=False, decoder=str(exe))
+    p = P25Plugin(host)
+    _feed_iq(p, _cc_signal([M.tsbk_grant(0x2062, 17500, 1)]))
+    f = p._follows["p25-1"]
+    site = p._sites[f.site_cid]
+    wacn = site.wacn
+    site.wacn = None
+    assert p._decoder_for(f) is None and not started                  # no WACN yet: don't start blind
+    site.wacn = wacn
+    d1 = p._decoder_for(f)
+    assert d1 is not None and started == [(0xBEE00, 0x2A5, NAC)]
+    # The call ends: its decoder waits for the next call instead of being restarted.
+    p._end_call(site, site.calls[(True, 17500)], time.time())
+    assert p._idle and p._idle[0][2] is d1
+    _feed_iq(p, _cc_signal([M.tsbk_grant(0x2064, 17402, 2)]))
+    f2 = p._follows[sorted(p._follows)[-1]]
+    assert p._decoder_for(f2) is d1 and len(started) == 1 and not p._idle
+
+
+def test_call_is_followed_again_when_its_follow_ended_early(tmp_path):
+    host, p = _p1_call(tmp_path)
+    p.channel_removed("follow:p25-1")                               # e.g. a more important call took it
+    site = next(iter(p._sites.values()))
+    call = site.calls[(True, 700)]
+    assert not call.fid and call.status == "following"
+    call.unfollowed_at -= 3.0
+    p._grant(site, {"group": True, "talkgroup": 700, "channel": 0x1005, "source": 9}, time.time())
+    assert len(host.follows) == 2 and call.fid == "p25-2"
+
+
+def test_plugin_audio_resampled_smoothly_across_packets():
+    """Decoder voice comes in 20 ms packets at 8 kHz; resampling each on its own put a step at every
+    packet boundary (a 50 Hz buzz)."""
+    from sdrscanner.plugins.manager import PluginManager, PluginStore
+    pm = PluginManager(PluginStore(persist=False))
+    x = np.sin(2 * np.pi * 440 * np.arange(16_000) / 8000).astype(np.float32)
+    for i in range(0, len(x), 160):
+        pm._play("c", x[i:i + 160], 8000)
+    y = np.concatenate(list(pm._audio["c"]))
+    assert abs(len(y) - 96_000) <= 6
+    assert np.max(np.abs(y - np.sin(2 * np.pi * 440 * np.arange(len(y)) / 48_000))) < 0.03
+
+
+def test_plugin_audio_is_safe_between_threads():
+    import threading
+    from sdrscanner.plugins.manager import PluginManager, PluginStore
+    pm = PluginManager(PluginStore(persist=False))
+    errors, stop = [], threading.Event()
+
+    def produce():
+        try:
+            while not stop.is_set():
+                pm._play("c", np.zeros(160, np.float32), 8000)
+        except Exception as e:                      # "deque mutated during iteration" before the lock
+            errors.append(e)
+    t = threading.Thread(target=produce)
+    t.start()
+    try:
+        end = time.time() + 1.0
+        while time.time() < end:
+            pm.take_audio("c", 768)
+    finally:
+        stop.set()
+        t.join()
+    assert not errors
