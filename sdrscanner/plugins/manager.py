@@ -292,6 +292,9 @@ class PluginManager:
         self._attached: dict[str, set[str]] = {}    # plugin id -> channel ids it has been fed
         self._pos: dict[str, int] = {}              # channel id -> stream position after its last block
         self._primed: set[str] = set()              # channels whose plugin audio is playing (not buffering)
+        # Plugin audio arrives on plugin (or decoder) threads and is taken on the DSP thread.
+        self._audio_lock = threading.Lock()
+        self._resample: dict[str, tuple[int, float, float]] = {}   # channel -> (rate, last sample, position)
         self._errors: dict[str, int] = {}
         self.bus = None                             # events.EventBus, set by attach_bus
         self._bus_sub = None
@@ -562,7 +565,9 @@ class PluginManager:
         for cid, owner in list(self._audio_owner.items()):
             if owner == lp.id:
                 self._audio_owner.pop(cid, None)
-                self._audio.pop(cid, None)
+                with self._audio_lock:
+                    self._audio.pop(cid, None)
+                    self._resample.pop(cid, None)
         self._attached.pop(lp.id, None)
 
     def set_isolated(self, pid: str, on: bool) -> Optional[str]:
@@ -840,14 +845,33 @@ class PluginManager:
     # ------------------------------------------------------------------ audio from plugins
     def _play(self, channel_id: str, samples: np.ndarray, rate: int) -> None:
         x = np.asarray(samples, dtype=np.float32).reshape(-1)
-        if rate != AUDIO_RATE and len(x):
-            n = int(round(len(x) * AUDIO_RATE / rate))
-            x = np.interp(np.arange(n) * (rate / AUDIO_RATE), np.arange(len(x)), x).astype(np.float32)
-        buf = self._audio.setdefault(channel_id, deque())
-        buf.append(x)
-        total = sum(len(a) for a in buf)
-        while total > MAX_AUDIO_S * AUDIO_RATE and len(buf) > 1:
-            total -= len(buf.popleft())
+        rate = int(rate)
+        with self._audio_lock:
+            if rate != AUDIO_RATE and len(x):
+                x = self._to_audio_rate(channel_id, x, rate)
+            else:
+                self._resample.pop(channel_id, None)
+            buf = self._audio.setdefault(channel_id, deque())
+            buf.append(x)
+            total = sum(len(a) for a in buf)
+            while total > MAX_AUDIO_S * AUDIO_RATE and len(buf) > 1:
+                total -= len(buf.popleft())
+
+    def _to_audio_rate(self, channel_id: str, x: np.ndarray, rate: int) -> np.ndarray:
+        """Linear-interpolation resampling to 48 kHz that runs on across blocks (a decoder sends small
+        packets: resampling each on its own held the last sample at every packet boundary)."""
+        prev_rate, last, pos = self._resample.get(channel_id, (rate, float(x[0]), 0.0))
+        if prev_rate != rate:
+            last, pos = float(x[0]), 0.0
+        step = rate / AUDIO_RATE
+        # Output times u in input samples of this block (u = -1 is the previous block's last sample).
+        count = int(np.floor((len(x) - 1 - pos) / step)) + 1 if pos <= len(x) - 1 else 0
+        u = pos + np.arange(count) * step
+        src = np.concatenate(([last], x))
+        y = np.interp(u + 1.0, np.arange(len(src)), src).astype(np.float32)
+        nxt = (u[-1] + step - len(x)) if count else pos - len(x)
+        self._resample[channel_id] = (rate, float(x[-1]), float(nxt))
+        return y
 
     def replaces_audio(self, cfg) -> bool:
         """True when a plugin supplies this channel's audio right now (DSP thread)."""
@@ -860,8 +884,9 @@ class PluginManager:
                 except Exception:
                     break
         if cfg.id in self._audio or cfg.id in self._primed:
-            self._audio.pop(cfg.id, None)          # audio that arrived too late to be played
-            self._primed.discard(cfg.id)
+            with self._audio_lock:
+                self._audio.pop(cfg.id, None)          # audio that arrived too late to be played
+                self._primed.discard(cfg.id)
         return False
 
     def take_audio(self, channel_id: str, n: int) -> Optional[np.ndarray]:
@@ -870,28 +895,29 @@ class PluginManager:
         Playback starts once PRIME_S is buffered and pauses (buffering again) when the buffer runs dry,
         so audio that arrives in bursts still plays smoothly.
         """
-        buf = self._audio.get(channel_id)
-        if not buf:
-            self._primed.discard(channel_id)
-            return None
-        if channel_id not in self._primed:
-            if sum(len(a) for a in buf) < PRIME_S * AUDIO_RATE:
+        with self._audio_lock:
+            buf = self._audio.get(channel_id)
+            if not buf:
+                self._primed.discard(channel_id)
                 return None
-            self._primed.add(channel_id)
-        out = np.zeros(n, dtype=np.float32)
-        got = 0
-        while got < n and buf:
-            a = buf[0]
-            k = min(n - got, len(a))
-            out[got:got + k] = a[:k]
-            got += k
-            if k == len(a):
-                buf.popleft()
-            else:
-                buf[0] = a[k:]
-        if got < n:
-            self._primed.discard(channel_id)
-        return out
+            if channel_id not in self._primed:
+                if sum(len(a) for a in buf) < PRIME_S * AUDIO_RATE:
+                    return None
+                self._primed.add(channel_id)
+            out = np.zeros(n, dtype=np.float32)
+            got = 0
+            while got < n and buf:
+                a = buf[0]
+                k = min(n - got, len(a))
+                out[got:got + k] = a[:k]
+                got += k
+                if k == len(a):
+                    buf.popleft()
+                else:
+                    buf[0] = a[k:]
+            if got < n:
+                self._primed.discard(channel_id)
+            return out
 
 
 def _plain(value, depth: int = 0):

@@ -47,6 +47,10 @@ MODULATION_SWITCH_S = 2.5          # no frame sync for this long: try the other 
 DECODER_RETRY_S = 20.0
 MAX_DECODERS = 6
 VOICE_HOLD_S = 1.0                 # voice channel quiet this long: the follow ends (the call may go on)
+REFOLLOW_S = 2.0                   # a call whose follow ended is followed again after this (if still granted)
+IDLE_DECODER_S = 60.0              # an idle decoder program is kept this long for the next call
+MAX_IDLE_DECODERS = 2
+FOLLOWING = ("following", "encrypted (muted)")
 CSV_FIELDS = ("start", "end", "seconds", "system", "site", "talkgroup", "talkgroup_name", "source",
               "frequency_mhz", "slot", "type", "encrypted", "emergency", "status")
 
@@ -71,6 +75,7 @@ class _Call:
     name: str = ""
     ended: bool = False
     shown: float = 0.0
+    unfollowed_at: float = 0.0        # when its follow ended while the call went on
 
 
 @dataclass
@@ -118,6 +123,16 @@ class _Follow:
     resample: Optional["_Resampler"] = None
     channel_id: str = ""
     created: float = field(default_factory=time.time)
+    voice_seen: bool = False          # voice frames received (end-of-call frames count only after them)
+
+
+def _discard(_audio) -> None:
+    pass
+
+
+def _close_later(dec: VoiceDecoder) -> None:
+    """Close a decoder program without waiting for it here (closing can take a moment)."""
+    threading.Thread(target=dec.close, name="p25-voice-close", daemon=True).start()
 
 
 class _Resampler:
@@ -202,6 +217,7 @@ class P25Plugin(Plugin):
         self._no_decoder_said = False
         self._csv_failed = False
         self._ranges: list = []
+        self._idle: list[tuple[tuple, float, VoiceDecoder]] = []      # (key, since, decoder) kept for reuse
         self.settings_changed()
 
     # ------------------------------------------------------------ settings
@@ -209,8 +225,11 @@ class P25Plugin(Plugin):
         self._ranges = parse_ranges(self.host.setting("alert_tgs"))
         for f in list(self._follows.values()):
             if f.decoder is not None:
-                f.decoder.close()
+                _close_later(f.decoder)
                 f.decoder = None
+        idle, self._idle = self._idle, []
+        for _key, _t, dec in idle:
+            _close_later(dec)
         for s in self._sites.values():
             self._apply_modulation(s, reset=True)
 
@@ -264,6 +283,13 @@ class P25Plugin(Plugin):
         if channel_id.startswith(FOLLOW_PREFIX):
             f = self._follows.get(channel_id[len(FOLLOW_PREFIX):])
             if f is not None:
+                # The program ended the follow (quiet for a while, or its receiver went to a more
+                # important call). Calls still granted are followed again (see _grant).
+                site = self._sites.get(f.site_cid)
+                for key in list(f.calls):
+                    call = site.calls.get(key) if site is not None else None
+                    if call is not None and call.fid == f.fid:
+                        call.unfollowed_at = time.time()
                 self._drop_follow(f, ended=True)
             return
         s = self._sites.pop(channel_id, None)
@@ -276,6 +302,9 @@ class P25Plugin(Plugin):
             self.channel_removed(cid)
         for f in list(self._follows.values()):
             self._drop_follow(f, ended=False)
+        idle, self._idle = self._idle, []
+        for _key, _t, dec in idle:
+            _close_later(dec)
 
     # ------------------------------------------------------------ control channel messages
     def _control_frame(self, cid: str, kind: str, info: dict) -> None:
@@ -369,10 +398,14 @@ class P25Plugin(Plugin):
             if g.get("source"):
                 call.source = g["source"]
             if g.get("encrypted") is not None and bool(g["encrypted"]) != call.encrypted:
-                call.encrypted = bool(g["encrypted"])
-                self._update_follow_audio(call)
+                self._set_encrypted(s, call, bool(g["encrypted"]))
             if g.get("emergency"):
                 call.emergency = True
+            if not call.fid and call.unfollowed_at and call.status in FOLLOWING and call.freq is not None \
+                    and now - call.unfollowed_at >= REFOLLOW_S:
+                call.unfollowed_at = 0.0                   # its follow ended but the call goes on
+                call.status = self._maybe_follow(s, call, self._lookup("talkgroup", tg) if group else None)
+                call.shown = 0.0
             self._show(s, call, now)
             return
         if call is not None and not call.ended:
@@ -428,6 +461,26 @@ class P25Plugin(Plugin):
         call.fid = fid
         self._update_follow_audio(call)
         return "encrypted (muted)" if call.encrypted else "following"
+
+    def _set_encrypted(self, s: _Site, call: _Call, encrypted: bool) -> None:
+        """The call's encryption flag changed (a grant update, or the voice channel's link control)."""
+        call.encrypted = encrypted
+        call.shown = 0.0
+        if encrypted and call.fid and self.host.setting("encrypted") == "ignore":
+            f = self._follows.get(call.fid)
+            call.status = "encrypted (ignored)"
+            if f is not None:
+                f.calls.pop(call.key, None)
+                call.fid = ""
+                if not f.calls:
+                    self.host.end_follow(f.fid)
+                    self._drop_follow(f, ended=True)
+                else:
+                    self._update_follow_audio(next(iter(c for c in s.calls.values() if c.fid == f.fid), call))
+            return
+        if call.status in FOLLOWING:
+            call.status = "encrypted (muted)" if encrypted else "following"
+        self._update_follow_audio(call)
 
     def _update_follow_audio(self, call: _Call) -> None:
         f = self._follows.get(call.fid)
@@ -566,6 +619,7 @@ class P25Plugin(Plugin):
             if call is None:
                 continue
             if kind == "voice":
+                f.voice_seen = True
                 call.last = now                    # the call is still on the air
             elif kind == "lc":
                 lc = M.parse_lc(info["lc"])
@@ -573,47 +627,64 @@ class P25Plugin(Plugin):
                     if lc["source"]:
                         call.source = lc["source"]
                     if lc["encrypted"] and not call.encrypted:
-                        call.encrypted = True
-                        call.status = "encrypted (muted)"
-                        self._update_follow_audio(call)
-                elif lc and lc["kind"] == "call_end":
+                        self._set_encrypted(site, call, True)
+                elif lc and lc["kind"] == "call_end" and f.voice_seen:
                     self._end_call(site, call, now)
-            elif kind == "tdu" and f.phase == 1:
+            elif kind == "tdu" and f.phase == 1 and f.voice_seen:
+                # Only after this call's voice: a channel still sends the previous call's
+                # terminators for a moment after it is granted again.
                 self._end_call(site, call, now)
+
+    def _decoder_key(self, f: _Follow) -> Optional[tuple]:
+        """What a decoder program for this voice channel is started with; None = not possible yet."""
+        exe = str(self.host.setting("decoder")).strip().strip('"')
+        if not exe:
+            return None
+        p2 = None
+        if f.phase == 2:
+            site = self._sites.get(f.site_cid)
+            p2 = (site.wacn or 0, site.sysid or 0, site.nac or 0) if site is not None else (0, 0, 0)
+            if not all(p2):
+                return None              # Phase 2 voice can't be unscrambled without the system's IDs yet
+        return exe, str(self.host.setting("decoder_args")), f.phase, p2
 
     def _decoder_for(self, f: _Follow) -> Optional[VoiceDecoder]:
         dec = f.decoder
+        key = self._decoder_key(f)
         if dec is not None:
-            if dec.alive:
+            if dec.alive and dec.key == key:
                 return dec
             f.decoder = None
-            dec.close()
-            self._decoder_failed = time.monotonic()
-            self.host.message("the DSD-FME program stopped; trying again in "
-                              f"{DECODER_RETRY_S:.0f} s")
+            _close_later(dec)
+            if not dec.alive and not dec.closing:
+                self._decoder_failed = time.monotonic()
+                self.host.message("the DSD-FME program stopped; trying again in "
+                                  f"{DECODER_RETRY_S:.0f} s")
+                return None
+        if key is None or time.monotonic() - self._decoder_failed < DECODER_RETRY_S:
             return None
-        exe = str(self.host.setting("decoder")).strip().strip('"')
-        if not exe or time.monotonic() - self._decoder_failed < DECODER_RETRY_S:
-            return None
+        # A decoder left running by an earlier call (same program, options and system) is reused.
+        for i, (k, _t, idle) in enumerate(self._idle):
+            if k == key and idle.alive:
+                del self._idle[i]
+                idle.on_audio = lambda a, fid=f.fid: self._decoded(fid, a)
+                f.decoder = idle
+                return idle
         if sum(1 for x in self._follows.values() if x.decoder is not None) >= MAX_DECODERS:
             return None
+        exe, args, phase, p2 = key
         if not os.path.isfile(exe):
             self._decoder_failed = time.monotonic()
             self.host.message(f"DSD-FME program not found: {exe}")
             return None
-        site = self._sites.get(f.site_cid)
-        p2 = None
-        if f.phase == 2 and site is not None:
-            p2 = (site.wacn or 0, site.sysid or 0, site.nac or 0)
-            if not all(p2):
-                p2 = None
         try:
-            f.decoder = VoiceDecoder(exe, str(self.host.setting("decoder_args")), f.phase, p2,
-                                     lambda a, fid=f.fid: self._decoded(fid, a), self.host.message)
+            f.decoder = VoiceDecoder(exe, args, phase, p2, lambda a, fid=f.fid: self._decoded(fid, a),
+                                     self.host.message)
         except (OSError, ValueError) as e:
             self._decoder_failed = time.monotonic()
             self.host.message(f"cannot start DSD-FME ({exe}): {e}")
             return None
+        f.decoder.key = key
         return f.decoder
 
     def _decoded(self, fid: str, a: np.ndarray) -> None:
@@ -636,9 +707,16 @@ class P25Plugin(Plugin):
 
     def _drop_follow(self, f: _Follow, ended: bool) -> None:
         self._follows.pop(f.fid, None)
-        if f.decoder is not None:
-            f.decoder.close()
-            f.decoder = None
+        dec, f.decoder = f.decoder, None
+        if dec is not None:
+            # Keep it running for the next call (starting the program takes a while); the rest
+            # are closed on another thread so this one keeps decoding the control channel.
+            dec.on_audio = _discard
+            if ended and dec.alive and getattr(dec, "key", None) is not None \
+                    and len(self._idle) < MAX_IDLE_DECODERS:
+                self._idle.append((dec.key, time.time(), dec))
+            else:
+                _close_later(dec)
         site = self._sites.get(f.site_cid)
         if site is not None:
             for key in list(f.calls):
@@ -649,6 +727,14 @@ class P25Plugin(Plugin):
     def _housekeeping(self, now: float) -> None:
         for s in list(self._sites.values()):
             self._expire_calls(s, now)
+        if self._idle:
+            keep = []
+            for item in self._idle:
+                if item[2].alive and now - item[1] < IDLE_DECODER_S:
+                    keep.append(item)
+                else:
+                    _close_later(item[2])
+            self._idle = keep
         for f in list(self._follows.values()):
             never = not f.last_block and time.time() - f.created > 5.0     # refused, or no receiver free
             if never or (f.last_block and now - f.last_block > 30):

@@ -54,6 +54,7 @@ class VoiceDecoder:
                  on_audio: Callable[[np.ndarray], None], on_message: Callable[[str], None] = lambda s: None):
         self.phase = phase
         self.p2 = p2
+        self.key: Optional[tuple] = None      # what it was started with (the plugin reuses idle ones)
         self.on_audio = on_audio              # float32, shape (n,) mono or (n, 2) stereo at 8 kHz
         self.on_message = on_message
         self.closing = False
