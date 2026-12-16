@@ -106,3 +106,51 @@ def test_dmr_buzz_is_silenced(monkeypatch, decoders, silenced):
     middle = played[int(1.5 * 48_000):int(3.0 * 48_000)]   # well inside the transmission
     rms = float(np.sqrt(np.mean(middle ** 2)))
     assert (rms < 0.01) if silenced else (rms > 0.05), rms
+
+
+def test_second_receiver_does_not_drop_the_first_receivers_plugin_channels(monkeypatch):
+    """With an extra dongle, each receiver reported only its own channels and the plugin manager
+    took that as the whole list: the other receiver's channels were 'removed' at every block (a P25
+    control channel lost its band plan, calls were ended and followed again all the time)."""
+    from sdrscanner.plugins.api import INPUT_AUDIO, Plugin
+
+    class Watch(Plugin):
+        id = "watchch"
+        name = "Watch"
+        api_version = 3
+        input = INPUT_AUDIO
+        removed: list = []
+        blocks: list = []
+
+        def process(self, block):
+            Watch.blocks.append(block.channel_id)
+
+        def channel_removed(self, cid):
+            Watch.removed.append(cid)
+
+    monkeypatch.setattr(engine_mod, "AudioManager", CaptureAudio)
+    srcs = [SimulatedSource([SimTransmitter(152.0e6, -40, bursts=[(0.0, 30.0)])], realtime=True, noise_db=-75),
+            SimulatedSource([], realtime=True, noise_db=-75)]
+    pm = PluginManager(PluginStore(persist=False), builtins=[Watch])
+    pm.discover()
+    ch = ChannelConfig(name="A", frequency=152.0e6, decoders=["watchch"], squelch_db=-60)
+    main = Engine(AppConfig(channels=[ch]))
+    extra = Engine(AppConfig(channels=[]), bus=main.bus, name="Receiver 2")
+    for e, src in zip((main, extra), srcs):
+        e.plugins = pm
+        e.source_factory = lambda cfg, src=src: src
+    main.start()
+    extra.start()
+    try:
+        end = time.time() + 20
+        while time.time() < end and (srcs[0].stream_time < 1.5 or srcs[1].stream_time < 1.5):
+            time.sleep(0.05)
+    finally:
+        extra.stop()
+        time.sleep(0.3)
+        removed_while_running = list(Watch.removed)
+        main.stop()
+        pm.shutdown()
+    assert Watch.blocks.count(ch.id) > 10
+    assert removed_while_running == []                 # the idle receiver never dropped it
+    assert Watch.removed == [ch.id]                    # ...only its own receiver did, when it stopped

@@ -599,7 +599,7 @@ class Engine:
             if rec:
                 rec.close()
             if self.plugins is not None:
-                self.plugins.channels_now(set())
+                self.plugins.channels_now(set(), source=self)
             self._plug_end.clear()
 
     def _dsp_loop_inner(self) -> None:
@@ -1176,8 +1176,8 @@ class Engine:
             rssi = float(last.rssi[i]) if last is not None else -150.0
             is_open = bool(last.open[i]) if last is not None else False
             carrier = bool(last.carrier[i]) if last is not None else False
-            pm.feed(cfg, disc, audio, t_end - n / AUDIO_RATE, rssi, is_open, continuous, carrier)
-        pm.channels_now(fed)
+            pm.feed(cfg, disc, audio, t_end - n / AUDIO_RATE, rssi, is_open, continuous, carrier, source=self)
+        pm.channels_now(fed, source=self)
         for cid in [k for k in self._plug_end if k not in fed]:
             del self._plug_end[cid]
 
@@ -1210,7 +1210,8 @@ class Engine:
             self._iq_end[cfg.id] = chunk.pos + len(x)
             st = self._status.get(cfg.id)
             rssi = st.rssi_db if st is not None else -150.0
-            pm.feed_iq(cfg, iq, t0, rssi, bool(st and st.open), continuous, bool(st and st.carrier))
+            pm.feed_iq(cfg, iq, t0, rssi, bool(st and st.open), continuous, bool(st and st.carrier),
+                       source=self)
             fed.add(cfg.id)
         for key in [k for k in self._iq_taps if k not in live]:
             del self._iq_taps[key]

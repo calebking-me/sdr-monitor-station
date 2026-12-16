@@ -306,6 +306,8 @@ class PluginManager:
         self._follow_n = 0
         self._follows: dict[str, str] = {}          # follow id -> plugin id
         self.lookup_fn: Optional[Callable[[str, Any], Optional[dict]]] = None   # trunking data (talkgroups, sites)
+        # The receiver (engine) that last fed each channel: only it reports the channel gone.
+        self._owner: dict[str, object] = {}
 
     # ------------------------------------------------------------------ events
     def attach_bus(self, bus) -> None:
@@ -708,7 +710,7 @@ class PluginManager:
         return sorted({float(lp.cls.iq_rate) for lp in self.attached(cfg) if lp.cls.input == INPUT_IQ})
 
     def feed_iq(self, cfg, iq: dict, t0: float, rssi_db: float, squelch_open: bool,
-                continuous: bool = True, carrier: Optional[bool] = None) -> None:
+                continuous: bool = True, carrier: Optional[bool] = None, source: object = None) -> None:
         """Hand IQ to the channel's IQ plugins. `iq`: wanted rate -> (samples, actual rate, centre Hz).
         Each plugin's ChannelBlock.start counts samples at its own rate."""
         for lp in self.attached(cfg):
@@ -726,12 +728,13 @@ class PluginManager:
                                  t0, float(rssi_db), bool(squelch_open), start,
                                  bool(squelch_open if carrier is None else carrier),
                                  nominal_deviation(float(getattr(cfg, "bandwidth", 12_500.0))), float(center))
+            self._owner[cfg.id] = source
             self._attached.setdefault(lp.id, set()).add(cfg.id)
             self._put(lp, block)
 
     def feed(self, cfg, disc: Optional[np.ndarray], audio: Optional[np.ndarray], t0: float,
              rssi_db: float, squelch_open: bool, continuous: bool = True,
-             carrier: Optional[bool] = None) -> None:
+             carrier: Optional[bool] = None, source: object = None) -> None:
         """Hand one block of a channel to its plugins (DSP thread; never blocks).
 
         `continuous`: the block follows the channel's previous one without a gap.
@@ -748,16 +751,32 @@ class PluginManager:
                                  t0, float(rssi_db), bool(squelch_open), start,
                                  bool(squelch_open if carrier is None else carrier),
                                  nominal_deviation(float(getattr(cfg, "bandwidth", 12_500.0))))
+            self._owner[cfg.id] = source
             self._attached.setdefault(lp.id, set()).add(cfg.id)
             self._put(lp, block)
 
-    def channels_now(self, channel_ids: set[str]) -> None:
-        """The channels being received now: plugins forget the others (channel_removed)."""
+    def channels_now(self, channel_ids: set[str], source: object = None) -> None:
+        """The channels `source` (a receiver) is receiving now: plugins forget the channels this
+        receiver fed them before and doesn't any more (channel_removed).
+
+        Each receiver reports only its own channels. With several receivers (extra dongles),
+        taking one receiver's report as the whole list made every plugin drop the other
+        receivers' channels at every block, so a P25 control channel on one dongle lost its
+        band plan whenever the other dongle reported in.
+        """
+        owner = self._owner
+        removed: set[str] = set()
         for lp in self.enabled_plugins():
-            gone = self._attached.get(lp.id, set()) - channel_ids
-            for cid in gone:
-                self._attached[lp.id].discard(cid)
+            attached = self._attached.get(lp.id)
+            if not attached:
+                continue
+            for cid in [c for c in list(attached) if c not in channel_ids and owner.get(c) is source]:
+                attached.discard(cid)
+                removed.add(cid)
                 self._put(lp, ("removed", cid))
+        for cid in removed:                        # (follow channels come and go: don't keep their ids)
+            if owner.get(cid) is source and not any(cid in a for a in list(self._attached.values())):
+                owner.pop(cid, None)
 
     def _put(self, lp: LoadedPlugin, item) -> None:
         q = lp.queue
