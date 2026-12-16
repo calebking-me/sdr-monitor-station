@@ -218,6 +218,8 @@ class P25Plugin(Plugin):
         self._csv_failed = False
         self._ranges: list = []
         self._idle: list[tuple[tuple, float, VoiceDecoder]] = []      # (key, since, decoder) kept for reuse
+        self._made_dirs: set[Path] = set()            # CSV folders already created
+        self._default_dir: Optional[Path] = None
         self.settings_changed()
 
     # ------------------------------------------------------------ settings
@@ -558,20 +560,27 @@ class P25Plugin(Plugin):
 
     # ------------------------------------------------------------ CSV
     def _csv_path(self, when: float) -> Path:
-        folder = str(self.host.setting("csv_folder")).strip()
-        base = Path(folder).expanduser() if folder else self.host.data_dir()
+        folder = str(self.host.setting("csv_folder")).strip().strip('"')
+        base = Path(folder).expanduser() if folder else self._data_dir()
         return base / f"p25-calls-{datetime.fromtimestamp(when).strftime('%Y-%m-%d')}.csv"
+
+    def _data_dir(self) -> Path:
+        if self._default_dir is None:
+            self._default_dir = Path(self.host.data_dir())
+        return self._default_dir
 
     def _write_csv(self, s: _Site, call: _Call) -> None:
         if not self.host.setting("csv"):
             return
+        path = None
         try:
             path = self._csv_path(call.start)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            new = not path.exists()
+            if path.parent not in self._made_dirs:              # once per folder, not for every call
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._made_dirs.add(path.parent)
             with open(path, "a", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
-                if new:
+                if fh.tell() == 0:                               # a new file: the header first
                     w.writerow(CSV_FIELDS)
                 system = "" if s.sysid is None else (f"{s.wacn:05X}." if s.wacn is not None else "") + f"{s.sysid:03X}"
                 row = (datetime.fromtimestamp(call.start).isoformat(timespec="seconds"),
@@ -582,10 +591,14 @@ class P25Plugin(Plugin):
                        "yes" if call.encrypted else "no", "yes" if call.emergency else "no", call.status)
                 w.writerow([csv_safe(v) for v in row])
             self._csv_failed = False
-        except OSError as e:
+        except (OSError, ValueError) as e:
+            self._made_dirs.clear()
             if not self._csv_failed:
                 self._csv_failed = True
-                self.host.message(f"cannot write the CSV call log: {e}")
+                where = f" ({path})" if path is not None else ""
+                self.host.message(f"cannot write the CSV call log{where}: {e}. Check 'CSV log folder' in the "
+                                  "plugin's settings (a local folder you can write to); calls are still listed "
+                                  "in the tab, and Export CSV saves them")
 
     # ------------------------------------------------------------ voice channels
     def _voice_block(self, f: _Follow, block: ChannelBlock, now: float) -> None:

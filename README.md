@@ -79,6 +79,17 @@ steps between sets of channels and stops wherever something is heard.
 - **Update check.** Optionally checks GitHub for a newer release at start-up
   (off with one click; nothing about you or your computer is sent).
 
+### New in 0.9.2
+
+- **Two dongles with P25 fixed.** With an extra receiver, each receiver's report of
+  its own channels made every decoder drop the other receiver's channels many times
+  a second: a P25 control channel lost its band plan before the next call
+  ("band plan not received yet"), calls were ended and restarted, and the voice
+  dongle's calls were dropped. Decoders on any receiver keep their state now.
+- **P25 CSV log:** the folder is created once instead of checked before every call,
+  a folder pasted with quotes works, and if the log can't be written the message
+  names the file.
+
 ### New in 0.9.1
 
 - **Lighter on the CPU.** Decoders that take raw IQ (P25 trunking) cost about a

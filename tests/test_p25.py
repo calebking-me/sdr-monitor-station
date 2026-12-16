@@ -565,3 +565,20 @@ def test_plugin_audio_is_safe_between_threads():
         stop.set()
         t.join()
     assert not errors
+
+
+def test_csv_log_problem_names_the_file_and_header_written_once(tmp_path):
+    blocker = tmp_path / "not-a-folder"
+    blocker.write_text("x")
+    host = _Host(data_dir=tmp_path, csv_folder=str(blocker), call_timeout=1.0)
+    p = P25Plugin(host)
+    _feed_iq(p, _cc_signal([M.tsbk_grant(0x2062, 17500, 1)]))
+    p.stop()
+    assert any("cannot write the CSV call log" in m and "not-a-folder" in m for m in host.messages)
+    host = _Host(data_dir=tmp_path, csv_folder=f'"{tmp_path / "logs"}"')   # pasted with quotes
+    for _ in range(2):
+        p = P25Plugin(host)
+        _feed_iq(p, _cc_signal([M.tsbk_grant(0x2062, 17500, 1)]))
+        p.stop()
+    lines = next((tmp_path / "logs").glob("p25-calls-*.csv")).read_text(encoding="utf-8").splitlines()
+    assert lines[0].startswith("start,") and sum(ln.startswith("start,") for ln in lines) == 1 and len(lines) == 3
