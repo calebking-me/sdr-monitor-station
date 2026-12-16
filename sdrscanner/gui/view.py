@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import re
 import os
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from ..config import user_config_dir
 
 COLORMAPS = (
-    ("inferno", "Inferno"), ("magma", "Magma"), ("plasma", "Plasma"), ("viridis", "Viridis"),
+    ("appearance", "The appearance's own"), ("inferno", "Inferno"), ("magma", "Magma"), ("plasma", "Plasma"), ("viridis", "Viridis"),
     ("cividis", "Cividis"), ("turbo", "Turbo"), ("CET-L1", "Grayscale"),
 )
 FFT_SIZES = (1024, 2048, 4096, 8192)
@@ -53,6 +53,8 @@ class ViewSettings:
     smeter_s9: float = -50.0            # dBFS that reads S9 (calibrate against a known signal)
     spectrum_receiver: int = 1          # which receiver the spectrum shows (1 = main, 2.. = extra ones)
     waterfall_receiver: int = 1         # and the waterfall
+    appearance: str = "original"        # the look of the whole program (gui/appearance.py)
+    fonts: dict = field(default_factory=dict)   # per kind of text: {"family": "", "scale": 1.0}
 
     def validate(self) -> "ViewSettings":
         d = ViewSettings()
@@ -98,6 +100,10 @@ class ViewSettings:
         for f in ("spectrum_receiver", "waterfall_receiver"):
             v = getattr(self, f)
             setattr(self, f, v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 8 else 1)
+        from .appearance import APPEARANCES, clean_fonts
+        if self.appearance not in APPEARANCES:
+            self.appearance = d.appearance
+        self.fonts = clean_fonts(self.fonts)
         self.language = self.language if isinstance(self.language, str) and \
             re.fullmatch(r"[a-z]{0,3}(_[A-Z]{2})?", self.language) else ""
         return self
