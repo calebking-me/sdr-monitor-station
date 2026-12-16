@@ -887,10 +887,15 @@ class PluginManager:
         inst, q = lp.instance, lp.queue
         if not self._call(lp, inst.start):
             return
-        while lp.enabled:
+        # Everything queued before the stop is handled first (a channel's end lets the plugin finish what it
+        # was decoding, e.g. log the last call); the None that _stop() queues ends the loop. A worker whose
+        # queue was dropped (or that was turned off with nothing left) ends too.
+        while True:
             try:
                 item = q.get(timeout=0.5)
             except queue.Empty:
+                if not lp.enabled or lp.queue is not q:
+                    break
                 continue
             if item is None:
                 break
