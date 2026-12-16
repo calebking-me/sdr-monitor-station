@@ -87,6 +87,14 @@ steps between sets of channels and stops wherever something is heard.
   only reached an extra dongle's audio (e.g. P25 calls followed on a second
   dongle) after stopping and restarting; they apply at once now. Temporary channel
   mutes and instant replay (Ctrl+R) now cover the extra receivers too.
+- **Several dongles, your way.** Radio > Receivers turns each extra receiver on or
+  off with one click (it keeps its settings), or all of them at once; in
+  *Extra receivers…* tick or untick each one, and **Make main receiver** swaps a
+  dongle with the main one (each position keeps its job: the main one gets the
+  channel list and scanning, an extra one keeps its role, e.g. following trunked
+  calls). **View > Spectrum shows / Waterfall shows** (also on the spectrum's
+  right-click menu) picks the receiver each displays; they may differ, e.g. the
+  control channel's band on the spectrum and the voice dongle on the waterfall.
 
 ### New in 0.9.2
 
@@ -154,7 +162,7 @@ steps between sets of channels and stops wherever something is heard.
 - **Alerts out** to MQTT, webhooks, Telegram or e-mail (Preferences > Alerts).
 - **More sources.** SoapySDR devices (Airspy, HackRF, SDRplay, LimeSDR... when
   SoapySDR is installed), SpyServer, KiwiSDR, and **several receivers at once**
-  (Radio > Extra receivers): channels are shared out by frequency.
+  (Radio > Receivers > Extra receivers): channels are shared out by frequency.
 - **Trunking.** DMR Tier III voice grants are followed on temporary channels
   (DMR decoder settings: follow + channel plan) — and P25 from 0.9; a **talkgroup list** with names,
   priorities, recording, output device, receiver and lock-out, CSV import
@@ -793,7 +801,7 @@ name, radio ID, frequency, slot, group/private, encrypted, emergency, status.
 **Following calls.** Each call is received on its voice channel as a temporary
 channel. A receiver that already covers the frequency takes it; otherwise a
 receiver set to **follow trunked voice calls** retunes to it. A typical set-up
-uses two dongles: the main one on the control channel, the second (Radio >
+uses two dongles: the main one on the control channel, the second (Radio > Receivers >
 Extra receivers > Add, *Use for: Follow trunked voice calls*) following the
 calls. With more call than voice receivers, the talkgroup list decides: a call
 with a better priority (1 = highest) takes a receiver from one with a worse
@@ -826,7 +834,7 @@ system):
    RadioReference…*, with the system's name and system ID). Select your nearest
    site and press *Add control channels of selected sites*: a channel is added
    for each control channel, decoded by *P25 trunking*.
-3. Radio > Extra receivers > *Add*, *Use for: Follow trunked voice calls* (the
+3. Radio > Receivers > Extra receivers… > *Add*, *Use for: Follow trunked voice calls* (the
    second dongle's device index).
 4. In Plugins → Plugins…, select *P25 trunking* and press *Settings…*: set the
    DSD-FME program and how encrypted calls are handled.

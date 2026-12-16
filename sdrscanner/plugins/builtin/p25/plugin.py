@@ -9,7 +9,7 @@ Attach the plugin to a channel on a P25 control channel. The plugin:
   emergency flags) in its tab and, optionally, appends it to a daily CSV file;
 * follows calls: the program receives the voice channel as a temporary channel,
   on the receiver that covers it, or on a spare receiver set to "follow trunked
-  voice calls" that retunes for each call (Radio > Extra receivers);
+  voice calls" that retunes for each call (Radio > Receivers > Extra receivers);
 * plays the voice through the user's own DSD-FME program (see voice.py), because
   P25 voice uses proprietary vocoders this program doesn't include;
 * handles encrypted calls as the user chooses: mute them (followed and logged,

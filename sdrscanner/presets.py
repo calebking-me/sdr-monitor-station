@@ -120,7 +120,7 @@ PRESETS: tuple[Preset, ...] = (
            "capture, so keep the sample rate at 2 MS/s or more (2.4 MS/s is the default). Best with a "
            "1090 MHz antenna and manual gain near the top (about 40-49 dB). The channel is muted: there "
            "is nothing to listen to. 1090 MHz is far from voice bands: to monitor voice channels too, "
-           "add an extra receiver (Radio > Extra receivers) so each dongle takes its band, or put "
+           "add an extra receiver (Radio > Receivers > Extra receivers) so each dongle takes its band, or put "
            "ADS-B in its own channel list.",
            (("ADS-B 1090 MHz", 1090.0, MODE_AM, 30_000.0),),
            decoders=("adsb",), mute=True),

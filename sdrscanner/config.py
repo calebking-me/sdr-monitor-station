@@ -422,6 +422,7 @@ class RadioConfig:
     soapy_rate: float = 0.0               # SoapySDR sample rate (0 = the sample rate above)
     role: str = "channels"                # extra receivers: "channels" (share the channel list) or
     #                                       "voice" (retune to follow trunked voice calls)
+    enabled: bool = True                  # extra receivers: off = not used (kept configured)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], warnings: Optional[list[str]] = None) -> "RadioConfig":
@@ -461,6 +462,7 @@ class RadioConfig:
         rc.soapy_rate = fx.num(d.get("soapy_rate", 0.0), 0.0, 0.0, 61.44e6, "SoapySDR sample rate")
         role = str(d.get("role", "channels"))
         rc.role = role if role in RECEIVER_ROLES else "channels"
+        rc.enabled = fx.boolean(d.get("enabled", True), True, "receiver enabled")
         return rc
 
 

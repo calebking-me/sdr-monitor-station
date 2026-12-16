@@ -9,12 +9,13 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
     QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from ..config import (
-    MAX_RECEIVERS, RECEIVER_ROLES, RTL_SAMPLE_RATES, SOURCE_RTLSDR, SOURCE_RTLTCP, SOURCE_SOAPY, SOURCE_SPYSERVER, RadioConfig,
+    MAX_RECEIVERS, RECEIVER_ROLES, RTL_SAMPLE_RATES, SOURCE_FILE, SOURCE_RTLSDR, SOURCE_RTLTCP, SOURCE_SOAPY,
+    SOURCE_SPYSERVER, RadioConfig,
 )
 from ..trunking import SiteDB, Talkgroup, TalkgroupDB, TrunkSettings
 
@@ -22,19 +23,48 @@ RECEIVER_SOURCES = ((SOURCE_RTLSDR, "RTL-SDR (USB)"), (SOURCE_RTLTCP, "rtl_tcp s
                     (SOURCE_SOAPY, "SoapySDR device"), (SOURCE_SPYSERVER, "SpyServer"))
 
 
-class ReceiversDialog(QDialog):
-    """Extra dongles / servers received at the same time as the main one."""
+def describe_radio(r: RadioConfig) -> str:
+    """A short description of a receiver's source, e.g. 'RTL-SDR #1' or 'rtl_tcp 10.0.0.5:1234'."""
+    if r.source == SOURCE_RTLSDR:
+        return f"RTL-SDR #{r.device_index}"
+    if r.source in (SOURCE_RTLTCP, SOURCE_SPYSERVER):
+        kind = "rtl_tcp" if r.source == SOURCE_RTLTCP else "SpyServer"
+        return f"{kind} {r.tcp_host}:{r.tcp_port}"
+    if r.source == SOURCE_SOAPY:
+        return f"SoapySDR {r.soapy_args}".strip()
+    if r.source == SOURCE_FILE:
+        return f"IQ file {Path(r.file_path).name}" if r.file_path else "IQ file"
+    return r.source
 
-    def __init__(self, receivers: list[RadioConfig], parent=None):
+
+class ReceiversDialog(QDialog):
+    """Extra dongles / servers received at the same time as the main one.
+
+    Each extra receiver can be turned off (it stays configured), and any of them can be made
+    the main receiver: the two swap their dongle and its settings, while each position keeps
+    its job (the main one gets the channel list and scanning; an extra one keeps its role).
+    """
+
+    def __init__(self, receivers: list[RadioConfig], parent=None, main: RadioConfig | None = None):
         super().__init__(parent)
         self.setWindowTitle("Extra receivers")
         self.items = [dataclasses.replace(r) for r in receivers]
+        self.main = dataclasses.replace(main) if main is not None else None
+        self.main_changed = False
+        self.main_label = QLabel()
+        self.main_label.setWordWrap(True)
         self.list = QListWidget()
         self.list.currentRowChanged.connect(self._show)
+        self.list.itemChanged.connect(self._on_item_changed)
         add = QPushButton("Add")
         add.clicked.connect(self._add)
         rm = QPushButton("Remove")
         rm.clicked.connect(self._remove)
+        self.make_main = QPushButton("Make main receiver")
+        self.make_main.setToolTip("Swap this dongle with the main one: it takes over the channel list and "
+                                  "scanning; the main dongle takes this receiver's place and role")
+        self.make_main.clicked.connect(self._make_main)
+        self.make_main.setVisible(self.main is not None)
         self.source = QComboBox()
         for key, label in RECEIVER_SOURCES:
             self.source.addItem(label, key)
@@ -65,18 +95,21 @@ class ReceiversDialog(QDialog):
         form.addRow("", self.agc)
         form.addRow("Gain", self.gain)
         form.addRow("Correction", self.ppm)
-        note = QLabel("Each extra receiver takes the band with the most channels it can cover; the main "
+        note = QLabel("Tick a receiver to use it, untick to turn it off (it keeps its settings). "
+                      "Each extra receiver takes the band with the most channels it can cover; the main "
                       "receiver keeps the rest (and scans them if scanning is on). Trunked calls go to whichever "
                       "receiver covers them; a receiver used to follow trunked voice calls retunes to each call "
                       "that no other receiver covers (one dongle on the control channel, one on the voice). "
                       "Up to 3 extra receivers; each needs its own CPU time.")
         note.setWordWrap(True)
         left = QVBoxLayout()
+        left.addWidget(self.main_label)
         left.addWidget(self.list)
         row = QHBoxLayout()
         row.addWidget(add)
         row.addWidget(rm)
         left.addLayout(row)
+        left.addWidget(self.make_main)
         right = QVBoxLayout()
         right.addLayout(form)
         right.addWidget(note)
@@ -90,16 +123,60 @@ class ReceiversDialog(QDialog):
         lay.addLayout(cols)
         lay.addWidget(buttons)
         self._current = -1
-        for i, _r in enumerate(self.items):
-            self.list.addItem(f"Receiver {i + 2}")
+        self._fill_list()
         if self.items:
             self.list.setCurrentRow(0)
         self._sync()
 
+    def _label(self, i: int) -> str:
+        r = self.items[i]
+        job = "follows trunked calls" if r.role == "voice" else "channels"
+        return f"Receiver {i + 2}: {describe_radio(r)} ({job})"
+
+    def _fill_list(self) -> None:
+        self.list.blockSignals(True)
+        self.list.clear()
+        for i, r in enumerate(self.items):
+            it = QListWidgetItem(self._label(i))
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked if r.enabled else Qt.Unchecked)
+            self.list.addItem(it)
+        self.list.blockSignals(False)
+        if self.main is not None:
+            self.main_label.setText(f"Main receiver (Receiver 1): {describe_radio(self.main)}. "
+                                    "Its settings are under Radio > Radio settings.")
+
+    def _on_item_changed(self, it) -> None:
+        i = self.list.row(it)
+        if 0 <= i < len(self.items):
+            self.items[i].enabled = it.checkState() == Qt.Checked
+
+    def _make_main(self) -> None:
+        i = self.list.currentRow()
+        if self.main is None or not 0 <= i < len(self.items):
+            return
+        self._store()
+        if self.main.source == SOURCE_FILE:
+            QMessageBox.information(self, "Make main receiver",
+                                    "The main receiver plays an IQ file; extra receivers can't. Choose a "
+                                    "dongle or server for the main receiver in Radio settings first.")
+            return
+        other = self.items[i]
+        # The dongles swap; each position keeps its job (role) and the extra one stays turned on.
+        self.items[i] = dataclasses.replace(self.main, role=other.role, enabled=True)
+        self.main = dataclasses.replace(other, role="channels", enabled=True)
+        self.main_changed = True
+        self._current = -1
+        self._fill_list()
+        self.list.setCurrentRow(i)
+
+    def result_main(self) -> RadioConfig | None:
+        return self.main
+
     def _sync(self) -> None:
         on = self._current >= 0
         for w in (self.role, self.source, self.device, self.host, self.port, self.args, self.rate, self.agc,
-                  self.gain, self.ppm):
+                  self.gain, self.ppm, self.make_main):
             w.setEnabled(on)
 
     def _store(self) -> None:
@@ -116,6 +193,11 @@ class ReceiversDialog(QDialog):
         r.gain_db = self.gain.value()
         r.ppm = self.ppm.value()
         r.role = self.role.currentData()
+        it = self.list.item(self._current)
+        if it is not None:
+            self.list.blockSignals(True)
+            it.setText(self._label(self._current))
+            self.list.blockSignals(False)
 
     def _show(self, i: int) -> None:
         self._store()
@@ -124,6 +206,10 @@ class ReceiversDialog(QDialog):
         if not 0 <= i < len(self.items):
             return
         r = self.items[i]
+        if self.source.findData(r.source) < 0:          # e.g. a main receiver swapped in (KiwiSDR...)
+            self.source.addItem(r.source, r.source)
+        if self.rate.findData(float(r.sample_rate)) < 0:
+            self.rate.addItem(f"{r.sample_rate / 1e6:.3f} MS/s", float(r.sample_rate))
         self.source.setCurrentIndex(max(0, self.source.findData(r.source)))
         self.device.setValue(r.device_index)
         self.host.setText(r.tcp_host)
@@ -140,7 +226,7 @@ class ReceiversDialog(QDialog):
             return
         self._store()
         self.items.append(RadioConfig(device_index=len(self.items) + 1))
-        self.list.addItem(f"Receiver {len(self.items) + 1}")
+        self._fill_list()
         self.list.setCurrentRow(len(self.items) - 1)
 
     def _remove(self) -> None:
@@ -148,9 +234,7 @@ class ReceiversDialog(QDialog):
         if 0 <= i < len(self.items):
             self._current = -1
             del self.items[i]
-            self.list.clear()
-            for k in range(len(self.items)):
-                self.list.addItem(f"Receiver {k + 2}")
+            self._fill_list()
             self.list.setCurrentRow(min(i, len(self.items) - 1))
             self._sync()
 

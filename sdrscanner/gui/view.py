@@ -51,6 +51,8 @@ class ViewSettings:
     language: str = ""                  # "" = the system language (translations in sdrscanner/i18n)
     smeter: bool = False                # show S-units on the channel strips
     smeter_s9: float = -50.0            # dBFS that reads S9 (calibrate against a known signal)
+    spectrum_receiver: int = 1          # which receiver the spectrum shows (1 = main, 2.. = extra ones)
+    waterfall_receiver: int = 1         # and the waterfall
 
     def validate(self) -> "ViewSettings":
         d = ViewSettings()
@@ -93,6 +95,9 @@ class ViewSettings:
         except (TypeError, ValueError):
             self.text_scale, self.smeter_s9 = d.text_scale, d.smeter_s9
         self.smeter = bool(self.smeter)
+        for f in ("spectrum_receiver", "waterfall_receiver"):
+            v = getattr(self, f)
+            setattr(self, f, v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 8 else 1)
         self.language = self.language if isinstance(self.language, str) and \
             re.fullmatch(r"[a-z]{0,3}(_[A-Z]{2})?", self.language) else ""
         return self

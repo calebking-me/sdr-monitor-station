@@ -92,7 +92,10 @@ class SpectrumView(QWidget):
     def __init__(self, view: ViewSettings, parent=None):
         super().__init__(parent)
         pg.setConfigOptions(antialias=False)
-        self._lo, self._hi, self._center = 0.0, 1.0, 0.5
+        self._lo, self._hi, self._center = 0.0, 1.0, 0.5    # the spectrum's band (MHz)
+        self._wlo, self._whi = 0.0, 1.0                      # the waterfall's (the same unless split)
+        self._split = False                 # spectrum and waterfall show different receivers
+        self._wlevels = None                # the waterfall's own auto levels while split
         self._wf = np.full((WATERFALL_ROWS, view.fft_size), -120.0, dtype=np.float32)
         self._avg = None
         self._peak = None
@@ -256,6 +259,7 @@ class SpectrumView(QWidget):
             self._remember_band()
         saved = self._band_mem.pop((lo, hi), None)
         self._lo, self._hi = lo, hi
+        self._wlo, self._whi = lo, hi
         self._band_set = True
         view = (lo, hi)
         self._pending = []
@@ -279,12 +283,103 @@ class SpectrumView(QWidget):
         if self._peak_on:
             self.peak_curve.setData(x if self._peak is not None else [], self._peak if self._peak is not None else [])
 
+    # ---------------------------------------------------------------- split (two receivers)
+    def set_split(self, on: bool) -> None:
+        """Spectrum and waterfall from different receivers: each keeps its own band and zoom."""
+        on = bool(on)
+        if on == self._split:
+            return
+        self._split = on
+        if on:
+            self.wf_plot.setXLink(None)
+            self._wlevels = list(self._levels) if self._levels is not None else None
+        else:
+            # Back to one receiver: the waterfall follows the spectrum's band again.
+            self.wf_plot.setXLink(self.spec_plot)
+            if (self._wlo, self._whi) != (self._lo, self._hi):
+                self._wlo, self._whi = self._lo, self._hi
+                self._wf = np.full(self._wf.shape, -120.0, dtype=np.float32)
+                self._pending = []
+                self.wf_plot.getViewBox().setLimits(xMin=self._lo, xMax=self._hi, minXRange=MIN_SPAN_MHZ)
+                self.wf_img.setImage(self._wf, autoLevels=False, levels=self._current_levels())
+                self.wf_img.setRect(QRectF(self._lo, 0, self._hi - self._lo, WATERFALL_ROWS))
+            lo, hi = self.spec_plot.getViewBox().viewRange()[0]
+            self.wf_plot.setXRange(lo, hi, padding=0)
+
+    @property
+    def is_split(self) -> bool:
+        return self._split
+
+    def set_spectrum_band(self, lo_hz: float, hi_hz: float, center_hz: float) -> None:
+        """Split mode: the spectrum's receiver tuning."""
+        lo, hi = lo_hz / 1e6, hi_hz / 1e6
+        self._center = center_hz / 1e6
+        self.center_line.setValue(self._center)
+        if (lo, hi) == (self._lo, self._hi):
+            return
+        self._lo, self._hi = lo, hi
+        self._avg = self._peak = None
+        self.spec_plot.getViewBox().setLimits(xMin=lo, xMax=hi, minXRange=MIN_SPAN_MHZ)
+        self.spec_plot.setXRange(lo, hi, padding=0)
+        self.spec_curve.setData([], [])
+        self.peak_curve.setData([], [])
+
+    def set_waterfall_band(self, lo_hz: float, hi_hz: float) -> None:
+        """Split mode: the waterfall's receiver tuning (each tuning keeps its own waterfall)."""
+        lo, hi = lo_hz / 1e6, hi_hz / 1e6
+        if (lo, hi) == (self._wlo, self._whi):
+            return
+        old = (self._wlo, self._whi)
+        if old != (0.0, 1.0):
+            vlo, vhi = self.wf_plot.getViewBox().viewRange()[0]
+            self._band_mem[("wf",) + old] = {"wf": self._wf.astype(np.float16), "avg": None, "peak": None,
+                                            "view": (max(vlo, old[0]), min(vhi, old[1]))}
+            self._trim_band_memory()
+        saved = self._band_mem.pop(("wf", lo, hi), None)
+        self._wlo, self._whi = lo, hi
+        self._pending = []
+        view = (lo, hi)
+        if saved is not None and saved["wf"].shape == self._wf.shape:
+            self._wf = saved["wf"].astype(np.float32)
+            view = saved["view"]
+        else:
+            self._wf = np.full(self._wf.shape, -120.0, dtype=np.float32)
+        self.wf_plot.getViewBox().setLimits(xMin=lo, xMax=hi, minXRange=MIN_SPAN_MHZ)
+        self.wf_plot.setXRange(*view, padding=0)
+        self.wf_img.setImage(self._wf, autoLevels=False, levels=self._wf_levels())
+        self.wf_img.setRect(QRectF(lo, 0, hi - lo, WATERFALL_ROWS))
+
+    def add_spectrum_rows(self, rows: list[np.ndarray]) -> None:
+        """Split mode: rows for the spectrum only."""
+        rows = [r for r in rows if len(r)]
+        if rows:
+            self._spectrum_rows(rows)
+            self._apply_levels()
+
+    def add_waterfall_rows(self, rows: list[np.ndarray]) -> None:
+        """Split mode: rows for the waterfall only."""
+        rows = [r for r in rows if len(r)]
+        if not rows:
+            return
+        self._waterfall_rows(rows)
+        if self._auto_levels:
+            self._wlevels = self._track_levels(self._wlevels, rows[-1])
+        self.wf_img.setImage(self._wf, autoLevels=False, levels=self._wf_levels())
+
+    def _wf_levels(self) -> tuple[float, float]:
+        if self._split and self._auto_levels and self._wlevels is not None:
+            return tuple(self._wlevels)
+        return self._current_levels()
+
     def _remember_band(self) -> None:
         key = (self._lo, self._hi)
         lo, hi = self.spec_plot.getViewBox().viewRange()[0]
         self._band_mem[key] = {"wf": self._wf.astype(np.float16), "avg": self._avg, "peak": self._peak,
                                "view": (max(lo, self._lo), min(hi, self._hi))}
         self._band_mem.move_to_end(key)
+        self._trim_band_memory()
+
+    def _trim_band_memory(self) -> None:
         total = sum(m["wf"].nbytes for m in self._band_mem.values())
         while total > BAND_MEMORY_BYTES and len(self._band_mem) > 1:
             _, old = self._band_mem.popitem(last=False)
@@ -308,15 +403,24 @@ class SpectrumView(QWidget):
         return self._lo + (np.arange(n) + 0.5) * (self._hi - self._lo) / n
 
     def add_rows(self, rows: list[np.ndarray]) -> None:
+        """Rows for both the spectrum and the waterfall (one receiver)."""
         if not rows:
             return
+        rows = self._waterfall_rows(rows)
+        if not rows:
+            return
+        self._spectrum_rows(rows)
+        self.wf_img.setImage(self._wf, autoLevels=False, levels=self._current_levels())
+        self._apply_levels()
+
+    def _waterfall_rows(self, rows: list[np.ndarray]) -> list[np.ndarray]:
         width = len(rows[-1])
         if self._wf.shape[1] != width:            # FFT size changed
             self._wf = np.full((WATERFALL_ROWS, width), -120.0, dtype=np.float32)
             self._avg = self._peak = None
             self._pending = []
-            self.wf_img.setImage(self._wf, autoLevels=False, levels=self._current_levels())
-            self.wf_img.setRect(QRectF(self._lo, 0, self._hi - self._lo, WATERFALL_ROWS))
+            self.wf_img.setImage(self._wf, autoLevels=False, levels=self._wf_levels())
+            self.wf_img.setRect(QRectF(self._wlo, 0, self._whi - self._wlo, WATERFALL_ROWS))
         rows = [r for r in rows if len(r) == width]
         lines = []
         for r in rows:
@@ -329,7 +433,9 @@ class SpectrumView(QWidget):
             k = min(len(block), WATERFALL_ROWS)
             self._wf[k:] = self._wf[:-k]
             self._wf[:k] = block[:k]
+        return rows
 
+    def _spectrum_rows(self, rows: list[np.ndarray]) -> None:
         last = rows[-1]
         a = self._averaging
         if self._avg is None or len(self._avg) != len(last) or a <= 0:
@@ -339,19 +445,23 @@ class SpectrumView(QWidget):
         x = self._freq_axis(len(self._avg))
         self.spec_curve.setData(x, self._avg)
         if self._peak_on:
-            self._peak = self._avg.copy() if self._peak is None else np.maximum(self._peak - 0.15, self._avg)
-            self.peak_curve.setData(x, self._peak)
-
-        if self._auto_levels:
-            lo = float(np.percentile(last, 20)) - 3
-            hi = max(lo + 35.0, float(np.max(last)) + 3)
-            if self._levels is None:
-                self._levels = [lo, hi]
+            if self._peak is None or len(self._peak) != len(self._avg):
+                self._peak = self._avg.copy()
             else:
-                self._levels[0] += 0.1 * (lo - self._levels[0])
-                self._levels[1] += 0.1 * (hi - self._levels[1])
-        self.wf_img.setImage(self._wf, autoLevels=False, levels=self._current_levels())
-        self._apply_levels()
+                self._peak = np.maximum(self._peak - 0.15, self._avg)
+            self.peak_curve.setData(x, self._peak)
+        if self._auto_levels:
+            self._levels = self._track_levels(self._levels, last)
+
+    @staticmethod
+    def _track_levels(levels, last: np.ndarray) -> list[float]:
+        lo = float(np.percentile(last, 20)) - 3
+        hi = max(lo + 35.0, float(np.max(last)) + 3)
+        if levels is None:
+            return [lo, hi]
+        levels[0] += 0.1 * (lo - levels[0])
+        levels[1] += 0.1 * (hi - levels[1])
+        return levels
 
     def _apply_levels(self, force: bool = False) -> None:
         lo, hi = self._current_levels()

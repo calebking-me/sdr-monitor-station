@@ -342,8 +342,10 @@ class MainWindow(QMainWindow):
                       tip="Receive, scan or switch channel lists at set times of day"))
         m.addAction(A("Spurs (birdies)…", self.open_spurs,
                       tip="Frequencies the receiver itself generates: notched out and ignored by search"))
-        m.addAction(A("Extra receivers…", self.open_receivers,
-                      tip="Use more dongles or SDR servers at the same time; channels are shared out by frequency"))
+        self.receivers_menu = m.addMenu("Receivers")
+        self.receivers_menu.setToolTipsVisible(True)
+        self.receivers_menu.aboutToShow.connect(self._rebuild_receiver_menus)
+        self._rebuild_receiver_menus()
         m.addAction(A("Talkgroups && trunking…", self.open_talkgroups,
                       tip="Talkgroup names, priorities, recording and lock-outs; following trunked calls"))
         m.addSeparator()
@@ -408,6 +410,12 @@ class MainWindow(QMainWindow):
         for a in (self.act_show_spec, self.act_show_wf, self.act_show_panel, self.act_show_tb,
                   self.act_show_sb, self.act_compact, self.act_streamlined):
             m.addAction(a)
+        # With extra receivers: which one the spectrum and the waterfall show (they may differ).
+        self.display_source_menus = {"spectrum": m.addMenu("Spectrum shows"),
+                                     "waterfall": m.addMenu("Waterfall shows")}
+        for menu in self.display_source_menus.values():
+            menu.aboutToShow.connect(self._rebuild_view_source_menus)
+        self._rebuild_view_source_menus()
         sub = m.addMenu("Channel labels")
         self.label_group = QActionGroup(self)
         self.label_actions = {}
@@ -471,7 +479,8 @@ class MainWindow(QMainWindow):
         self.spectrum.addChannelRequested.connect(lambda f: self.add_channel(f))
         self.spectrum.zoomToChannelsRequested.connect(self.zoom_to_channels)
         self.spectrum.listenRequested.connect(self.listen_at)
-        self.spectrum.extra_actions = [self.act_streamlined]
+        self.spectrum.extra_actions = [self.act_streamlined] + [menu.menuAction()
+                                                                for menu in self.display_source_menus.values()]
         self._build_listen_bar()
         spec_box = QWidget()
         spec_lay = QVBoxLayout(spec_box)
@@ -1771,7 +1780,10 @@ class MainWindow(QMainWindow):
     def _tick(self) -> None:
         snap = self.engine.poll()
         self.router.tick()
-        for extra in self.pool.poll_extra():           # extra receivers (#11): their channels and events
+        extras = self.pool.poll_extra()
+        main_rows = (snap.spectrum_centers, snap.spectrum_rows, snap.center, snap.sample_rate)
+        extra_rows = [(x.spectrum_centers, x.spectrum_rows, x.center, x.sample_rate) for x in extras]
+        for extra in extras:                           # extra receivers (#11): their channels and events
             for cid, st in extra.channels.items():
                 if st.state not in ("not_in_list", "disabled", "locked_out") or cid not in snap.channels:
                     snap.channels[cid] = st
@@ -1786,22 +1798,7 @@ class MainWindow(QMainWindow):
         for m in snap.messages:
             self.messages.appendPlainText(m)
             self.statusBar().showMessage(m.split("\n")[0], 8000)
-        if snap.sample_rate > 0:
-            # Rows are grouped by the tuning they were taken at; while scanning, each scan set
-            # keeps its own waterfall (SpectrumView remembers one per band).
-            groups: list[tuple[float, list]] = []
-            for c, row in zip(snap.spectrum_centers, snap.spectrum_rows):
-                if groups and groups[-1][0] == c:
-                    groups[-1][1].append(row)
-                else:
-                    groups.append((c, [row]))
-            show = self.view.show_spectrum or self.view.show_waterfall
-            for c, rows in groups:
-                self._set_band(c, snap.sample_rate)
-                if show:
-                    self.spectrum.add_rows(rows)
-            if not groups:
-                self._set_band(snap.center, snap.sample_rate)
+        self._show_spectrum(main_rows, extra_rows)
         for cid, strip in self.channel_list.strips.items():
             st = snap.channels.get(cid)
             strip.update_status(st if snap.running else None)
@@ -1834,6 +1831,95 @@ class MainWindow(QMainWindow):
                 self._sync_scan_controls(scanning)
         else:
             self.status_load.setText("")
+
+    def _display_receiver(self, number: int, available: int | None = None) -> int:
+        """The receiver the spectrum / waterfall shows: `number` if it exists and is on, else 1 (main)."""
+        recs = self.config.receivers
+        i = number - 2
+        if number <= 1 or i >= len(recs) or not recs[i].enabled:
+            return 1
+        if available is not None and i >= available:
+            return 1                                  # (not set up yet)
+        return number
+
+    def _show_spectrum(self, main_rows: tuple, extra_rows: list) -> None:
+        """Spectrum and waterfall rows from the receivers chosen in View > Spectrum / Waterfall shows."""
+        def rows_of(number: int) -> tuple:
+            return main_rows if number <= 1 else extra_rows[number - 2]
+
+        def groups_of(data: tuple) -> list:
+            # Rows are grouped by the tuning they were taken at; while scanning, each scan set
+            # keeps its own waterfall (SpectrumView remembers one per band).
+            groups: list[tuple[float, list]] = []
+            for c, row in zip(data[0], data[1]):
+                if groups and groups[-1][0] == c:
+                    groups[-1][1].append(row)
+                else:
+                    groups.append((c, [row]))
+            return groups
+        spec_n = self._display_receiver(self.view.spectrum_receiver, len(extra_rows))
+        wf_n = self._display_receiver(self.view.waterfall_receiver, len(extra_rows))
+        if spec_n == wf_n:
+            if self.spectrum.is_split:
+                self.spectrum.set_split(False)
+                self._last_band = None
+            data = rows_of(spec_n)
+            if data[3] <= 0:
+                return
+            show = self.view.show_spectrum or self.view.show_waterfall
+            groups = groups_of(data)
+            for c, rows in groups:
+                self._set_band(c, data[3])
+                if show:
+                    self.spectrum.add_rows(rows)
+            if not groups:
+                self._set_band(data[2], data[3])
+            return
+        if not self.spectrum.is_split:
+            self.spectrum.set_split(True)
+        spec, wf = rows_of(spec_n), rows_of(wf_n)
+        if spec[3] > 0:
+            groups = groups_of(spec) or [(spec[2], [])]
+            for c, rows in groups:
+                self.spectrum.set_spectrum_band(c - spec[3] / 2, c + spec[3] / 2, c)
+                if self.view.show_spectrum:
+                    self.spectrum.add_spectrum_rows(rows)
+        if wf[3] > 0:
+            groups = groups_of(wf) or [(wf[2], [])]
+            for c, rows in groups:
+                self.spectrum.set_waterfall_band(c - wf[3] / 2, c + wf[3] / 2)
+                if self.view.show_waterfall:
+                    self.spectrum.add_waterfall_rows(rows)
+
+    def set_display_receiver(self, part: str, number: int) -> None:
+        """View > Spectrum shows / Waterfall shows: which receiver (1 = main)."""
+        if part == "spectrum":
+            self.view.spectrum_receiver = int(number)
+        else:
+            self.view.waterfall_receiver = int(number)
+        self._last_band = None
+        self._rebuild_view_source_menus()
+
+    def _rebuild_view_source_menus(self) -> None:
+        from .trunking import describe_radio
+        menus = getattr(self, "display_source_menus", None)
+        if not menus:
+            return
+        names = [f"Receiver 1 (main): {describe_radio(self.config.radio)}"]
+        names += [f"Receiver {i + 2}: {describe_radio(r)}" + ("" if r.enabled else " (off)")
+                  for i, r in enumerate(self.config.receivers)]
+        for part, menu in menus.items():
+            menu.clear()
+            current = self.view.spectrum_receiver if part == "spectrum" else self.view.waterfall_receiver
+            shown = self._display_receiver(current)
+            group = QActionGroup(menu)
+            for n, text in enumerate(names, start=1):
+                act = menu.addAction(text)
+                act.setCheckable(True)
+                act.setChecked(n == shown)
+                act.setEnabled(n == 1 or self.config.receivers[n - 2].enabled)
+                group.addAction(act)
+                act.triggered.connect(lambda _=False, part=part, n=n: self.set_display_receiver(part, n))
 
     def _set_band(self, center: float, fs: float) -> None:
         band = (center - fs / 2, center + fs / 2, center)
@@ -2010,12 +2096,67 @@ class MainWindow(QMainWindow):
             self._notify("Save replay", f"Could not save:\n{e}", QMessageBox.Warning)
 
     # ---------------------------------------------------------------- schedule (#17)
+    def _rebuild_receiver_menus(self) -> None:
+        """Radio > Receivers: set-up, and each extra receiver on or off with one click."""
+        from .trunking import describe_radio
+        m = self.receivers_menu
+        m.clear()
+        a = m.addAction("Extra receivers…", self.open_receivers)
+        a.setToolTip("Use more dongles or SDR servers at the same time; choose the main one")
+        recs = self.config.receivers
+        if recs:
+            m.addSeparator()
+            for i, r in enumerate(recs):
+                act = m.addAction(f"Receiver {i + 2}: {describe_radio(r)}")
+                act.setCheckable(True)
+                act.setChecked(r.enabled)
+                act.toggled.connect(lambda on, i=i: self.set_receiver_enabled(i, on))
+            m.addSeparator()
+            any_on = any(r.enabled for r in recs)
+            m.addAction("Turn all extra receivers off" if any_on else "Turn all extra receivers on",
+                        lambda: self.set_all_receivers_enabled(not any_on))
+        self._rebuild_view_source_menus()
+
+    def set_receiver_enabled(self, index: int, on: bool) -> None:
+        """Turn extra receiver `index` (0 = Receiver 2) on or off, at once (it keeps its settings)."""
+        if not 0 <= index < len(self.config.receivers):
+            return
+        self.config.receivers[index].enabled = bool(on)
+        self.pool.sync(self.config)
+        self._update_plan_preview()
+        self.statusBar().showMessage(f"Receiver {index + 2} turned {'on' if on else 'off'}", 5000)
+
+    def set_all_receivers_enabled(self, on: bool) -> None:
+        for r in self.config.receivers:
+            r.enabled = bool(on)
+        self.pool.sync(self.config)
+        self._update_plan_preview()
+        self.statusBar().showMessage(f"Extra receivers turned {'on' if on else 'off'}", 5000)
+
     def open_receivers(self) -> None:
         from .trunking import ReceiversDialog
-        dlg = ReceiversDialog(self.config.receivers, self)
+        dlg = ReceiversDialog(self.config.receivers, self, main=self.config.radio)
         if dlg.exec():
-            self.config.receivers = dlg.result_receivers()
-            self.pool.sync(self.config)
+            receivers = dlg.result_receivers()
+            if dlg.main_changed and dlg.result_main() is not None:
+                # Another dongle becomes the main receiver: restart everything on the new sources.
+                was_running = self.engine.running
+                if was_running:
+                    self.engine.stop()
+                    self.pool.stop()
+                self.config.radio = dlg.result_main()
+                self.config.receivers = receivers
+                self.pool.sync(self.config)
+                self._sync_bias_action()
+                if was_running:
+                    self.pool.sync(self.config)
+                    self.engine.start()
+                    self.pool.start()
+                    self._sync_run_state()
+            else:
+                self.config.receivers = receivers
+                self.pool.sync(self.config)
+            self._rebuild_receiver_menus()
             self._update_plan_preview()
 
     def open_talkgroups(self) -> None:
