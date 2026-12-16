@@ -11,8 +11,11 @@ import pytest
 from sdrscanner.channel_io import export_channels_csv, import_channels_csv
 from sdrscanner.config import AppConfig, ChannelConfig, clean_decoders
 from sdrscanner.plugins.api import ChannelBlock, Plugin, Setting, valid_plugin_class
-from sdrscanner.plugins.builtin import BUILTIN_PLUGINS
-from sdrscanner.plugins.manager import MAX_ERRORS, PluginManager, PluginStore
+from sdrscanner.plugins.manager import (
+    MAX_ERRORS, PluginManager, PluginStore, bundled_plugin_classes, bundled_plugin_dir,
+)
+
+BUILTIN_PLUGINS = bundled_plugin_classes()      # the plugins that come with the program (plugins/<name>)
 
 USER_PLUGIN = '''
 import numpy as np
@@ -327,20 +330,38 @@ def test_the_readme_example_plugin_works(manager):
 
 # ---------------------------------------------------------------------------- packaging plugins separately
 
-BUILTIN_DIR = __import__("pathlib").Path(__file__).resolve().parents[1] / "sdrscanner" / "plugins" / "builtin"
+BUILTIN_DIR = bundled_plugin_dir()
 PACKAGES = sorted(p.name for p in BUILTIN_DIR.iterdir() if (p / "__init__.py").is_file())
 
 
+def test_plugins_come_as_folders_in_the_plugins_folder():
+    """Every plugin that comes with the program is its own folder in plugins/ (its own project: code, README,
+    tests), and the program has no plugin code of its own left."""
+    import sdrscanner.plugins as pkg
+    from pathlib import Path
+    assert BUILTIN_DIR == Path(__file__).resolve().parents[1] / "plugins"
+    assert len(PACKAGES) >= 19 and {"p25", "pocsag", "dmr", "adsb"} <= set(PACKAGES)
+    assert not (Path(pkg.__file__).parent / "builtin").exists()
+    for name in PACKAGES:
+        folder = BUILTIN_DIR / name
+        assert (folder / "README.md").is_file(), name
+        assert (folder / "tests" / "conftest.py").is_file(), name
+        assert list((folder / "tests").glob("test_*.py")), name
+    assert sorted(c.__module__.split(".")[0] for c in BUILTIN_PLUGINS) == \
+        sorted("sdrscanner_plugin_" + n for n in PACKAGES)
+
+
 def test_builtin_plugins_use_only_the_public_plugin_api():
-    """Each built-in plugin is a package that imports nothing of the program but sdrscanner.plugins(.api / .toolkit),
-    so it can be moved out and distributed on its own."""
+    """Each plugin that comes with the program is a package that imports nothing of the program but
+    sdrscanner.plugins(.api / .toolkit), so it can be moved out and distributed on its own (its tests may
+    use the rest of the program)."""
     import ast
     import sys as _sys
     # numpy, scipy and PySide6 ship with the program; the speech recognisers are optional imports the
     # transcription plugin loads lazily and copes without.
     allowed_third_party = {"numpy", "scipy", "PySide6", "faster_whisper", "vosk"}
     for name in PACKAGES:
-        for path in (BUILTIN_DIR / name).glob("*.py"):
+        for path in (BUILTIN_DIR / name).glob("*.py"):           # the plugin itself, not its tests/
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and node.level:
@@ -364,7 +385,7 @@ def test_each_builtin_works_as_a_plugin_folder(manager, tmp_path, name):
     import shutil
     from sdrscanner.selftest import _runner
     shutil.copytree(BUILTIN_DIR / name, tmp_path / "plugins" / name,
-                    ignore=shutil.ignore_patterns("__pycache__"))
+                    ignore=shutil.ignore_patterns("__pycache__", "tests"))
     pm = manager(builtins=[])
     assert not pm.problems
     lp = pm.get(name)

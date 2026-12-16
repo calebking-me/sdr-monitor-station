@@ -1,12 +1,16 @@
 """Finds, runs and isolates plugins.
 
-Built-in plugins live in sdrscanner.plugins.builtin. User plugins are .py files,
-or folders (Python packages) for plugins made of several modules, found in any
-of the plugin folders (see plugin_search_dirs): the per-user folder
+The plugins that come with the program are folders in the bundled plugin folder
+(bundled_plugin_dir(): the repository's plugins/ folder, or plugins/ among a
+frozen build's files), one folder per plugin, each a Python package that uses
+only the public plugin API, so each can be its own project (git repository).
+They are on by default. Other plugins are .py files, or folders (Python
+packages) for plugins made of several modules, found in any of the plugin
+folders (see plugin_search_dirs): the per-user folder
 (user_config_dir()/plugins), a "plugins" folder next to the program, and any
-folders listed in the SDRSCANNER_PLUGIN_PATH environment variable. Because a
-plugin folder is just a Python package, a third-party plugin can be its own git
-repository cloned (or symlinked) into a plugin folder. Plugins installed as
+folders listed in the SDRSCANNER_PLUGIN_PATH environment variable; they start
+off. Because a plugin folder is just a Python package, a plugin can be its own
+git repository cloned (or symlinked) into a plugin folder. Plugins installed as
 Python packages are found through the "sdrscanner.plugins" entry point group.
 Each enabled plugin gets its own worker thread with a bounded queue, so a slow
 or broken plugin can't hold up reception: blocks are dropped when it falls
@@ -48,6 +52,7 @@ MAX_STORE_BYTES = 512 * 1024
 MAX_AUDIO_S = 2.0              # plugin audio buffered per channel
 PRIME_S = 0.12                 # plugin audio buffered before it starts playing (absorbs timing jitter)
 USER_PLUGIN_PREFIX = "sdrscanner_user_plugin_"
+BUNDLED_PLUGIN_PREFIX = "sdrscanner_plugin_"   # module names of the plugins that come with the program
 ENTRY_POINT_GROUP = "sdrscanner.plugins"   # installed packages: [project.entry-points."sdrscanner.plugins"]
 MAX_USER_PLUGINS = 100
 MAX_POSITIONS = 5000           # positions kept for the map (oldest dropped)
@@ -59,27 +64,57 @@ def user_plugin_dir() -> Path:
     return user_config_dir() / "plugins"
 
 
+def _program_dir() -> Optional[Path]:
+    """The folder the program runs from: the executable's folder (frozen build) or the root of the source
+    checkout (the folder with run_scanner.bat and pyproject.toml). None for an installed package."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    root = Path(__file__).resolve().parents[2]
+    if (root / "pyproject.toml").is_file() and (root / "sdrscanner" / "__init__.py").is_file():
+        return root
+    return None
+
+
+def bundled_plugin_dir() -> Optional[Path]:
+    """The folder of the plugins that come with the program (one sub-folder per plugin), if there is one.
+
+    A source checkout: the repository's plugins/ folder. A frozen build: plugins/ among the program's own
+    files (PyInstaller's data folder), so the plugins ship inside the download.
+    """
+    if getattr(sys, "frozen", False):
+        base = getattr(sys, "_MEIPASS", None)
+        d = Path(base) / "plugins" if base else None
+    else:
+        root = _program_dir()
+        d = root / "plugins" if root is not None else None
+    return d if d is not None and d.is_dir() else None
+
+
 def app_plugin_dir() -> Optional[Path]:
     """A "plugins" folder next to the program, if it exists.
 
-    For a source checkout this is the repository's own plugins/ folder; for a
-    frozen build it sits next to the executable. It lets a user keep plugins
-    (each its own repo) beside the app instead of in the hidden config folder.
+    For a source checkout this is the repository's own plugins/ folder (which is also the bundled one);
+    for a frozen build it sits next to the executable. It lets a user keep plugins (each its own repo)
+    beside the app instead of in the hidden config folder.
     """
-    if getattr(sys, "frozen", False):
-        base = Path(sys.executable).resolve().parent
-    else:
-        base = Path(sys.argv[0]).resolve().parent if sys.argv and sys.argv[0] else Path.cwd()
-    d = base / "plugins"
-    return d if d.is_dir() else None
+    root = _program_dir()
+    d = root / "plugins" if root is not None else None
+    return d if d is not None and d.is_dir() else None
+
+
+def _key(d: Path) -> Path:
+    try:
+        return d.resolve()
+    except OSError:
+        return d
 
 
 def plugin_search_dirs() -> list[Path]:
-    """Every folder plugins are loaded from, most specific last, de-duplicated.
+    """Every folder plugins are loaded from (besides the bundled one), most specific last, de-duplicated.
 
-    The per-user folder, a "plugins" folder next to the program, and each folder
-    in SDRSCANNER_PLUGIN_PATH (os.pathsep-separated). The per-user folder is
-    always included so 'Open plugin folder' has somewhere to put files.
+    The per-user folder, a "plugins" folder next to the program, and each folder in SDRSCANNER_PLUGIN_PATH
+    (os.pathsep-separated). The per-user folder is always included so 'Open plugin folder' has somewhere
+    to put files. The bundled folder is left out: the manager loads it itself, as the program's own.
     """
     dirs: list[Path] = [user_plugin_dir()]
     app = app_plugin_dir()
@@ -89,16 +124,79 @@ def plugin_search_dirs() -> list[Path]:
         part = part.strip()
         if part:
             dirs.append(Path(part).expanduser())
-    seen: set[Path] = set()
+    bundled = bundled_plugin_dir()
+    seen: set[Path] = {_key(bundled)} if bundled is not None else set()
     out: list[Path] = []
     for d in dirs:
-        try:
-            key = d.resolve()
-        except OSError:
-            key = d
+        key = _key(d)
         if key not in seen:
             seen.add(key)
             out.append(d)
+    return out
+
+
+def plugin_entries(folder: Path) -> list[Path]:
+    """The plugins in a plugin folder: .py files and sub-folders that are Python packages, by name.
+
+    Folders whose name starts with "." or "_" are skipped. Raises OSError if the folder can't be read.
+    """
+    return [e for e in sorted(folder.iterdir())
+            if (e.suffix == ".py" and e.is_file())
+            or (e.is_dir() and not e.name.startswith((".", "_")) and (e / "__init__.py").is_file())]
+
+
+def module_name(path: Path, prefix: str = USER_PLUGIN_PREFIX) -> str:
+    """The module name a plugin file or folder is loaded under."""
+    stem = path.name if path.is_dir() else path.stem
+    return prefix + "".join(ch if ch.isalnum() else "_" for ch in stem)
+
+
+def load_plugin_path(path: Path, prefix: str = USER_PLUGIN_PREFIX,
+                     fresh: bool = True) -> tuple[list[type], Optional[str]]:
+    """The Plugin classes defined in a .py file or a plugin folder (a Python package).
+
+    Returns (classes, problem). With fresh=False a module already loaded from the same place is used again
+    (the bundled plugins are loaded once per process, like the built-in modules they used to be).
+    """
+    path = Path(path)
+    package = path.is_dir()
+    name = module_name(path, prefix)
+    init = path / "__init__.py" if package else path
+    module = sys.modules.get(name)
+    if fresh or module is None or _key(Path(getattr(module, "__file__", "") or "")) != _key(init):
+        try:
+            if package:              # relative imports between the package's modules work
+                spec = importlib.util.spec_from_file_location(name, init, submodule_search_locations=[str(path)])
+            else:
+                spec = importlib.util.spec_from_file_location(name, init)
+            if spec is None or spec.loader is None:
+                raise ImportError("cannot load this file")
+            for mod in [m for m in sys.modules if m.startswith(name + ".")]:
+                sys.modules.pop(mod, None)         # a reload loads the package's modules again too
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+        except Exception as e:             # a plugin's file can raise anything
+            for mod in [m for m in sys.modules if m == name or m.startswith(name + ".")]:
+                sys.modules.pop(mod, None)
+            return [], f"failed to load: {type(e).__name__}: {e}"
+    found: list[type] = []
+    for obj in vars(module).values():
+        if (isinstance(obj, type) and issubclass(obj, Plugin) and obj is not Plugin and obj not in found
+                and (obj.__module__ == name or obj.__module__.startswith(name + "."))):
+            found.append(obj)
+    return found, (None if found else "no Plugin subclass found")
+
+
+def bundled_plugin_classes(folder: Optional[Path] = None) -> list[type]:
+    """The Plugin classes of the plugins that come with the program (loaded once; tests and tools)."""
+    folder = folder if folder is not None else bundled_plugin_dir()
+    if folder is None:
+        return []
+    out: list[type] = []
+    for path in plugin_entries(folder):
+        classes, _ = load_plugin_path(path, BUNDLED_PLUGIN_PREFIX, fresh=False)
+        out += classes
     return out
 
 
@@ -182,6 +280,7 @@ class LoadedPlugin:
     cls: type
     source: str                          # "built-in", the file or folder it came from, or "package ..."
     enabled: bool = False
+    bundled: bool = False                # comes with the program (its folder is in the bundled plugin folder)
     instance: Optional[Plugin] = None
     host: Optional["_Host"] = None
     thread: Optional[threading.Thread] = None
@@ -199,7 +298,13 @@ class LoadedPlugin:
 
     @property
     def builtin(self) -> bool:
-        return self.source == "built-in"
+        """Comes with the program: on by default, and can't be isolated or removed."""
+        return self.bundled or self.source == "built-in"
+
+    @property
+    def from_folder(self) -> bool:
+        """Loaded from a plugin file or folder (so it can be reloaded after an edit)."""
+        return self.source != "built-in" and not self.source.startswith("package ")
 
 
 @dataclass
@@ -272,7 +377,7 @@ class PluginManager:
     def __init__(self, store: Optional[PluginStore] = None, user_dir: Optional[Path] = None,
                  recordings_dir: Callable[[], Path] = lambda: Path.home() / "SDRScanner" / "recordings",
                  builtins: Optional[list[type]] = None, entry_points: bool = False,
-                 user_dirs: Optional[list[Path]] = None):
+                 user_dirs: Optional[list[Path]] = None, bundled_dir: Optional[Path] = None):
         self.store = store or PluginStore(persist=False)
         # user_dir: the primary (writable) folder, opened by "Open plugin folder". user_dirs: every
         # folder searched for plugins. Either may be given; user_dir defaults to the first search dir.
@@ -281,7 +386,11 @@ class PluginManager:
         self.user_dir = user_dir or (self.user_dirs[0] if self.user_dirs else None)
         self.entry_points = entry_points            # also load installed plugin packages
         self.recordings_dir = recordings_dir
+        # builtins: plugin classes to treat as the program's own (tests); None = load the bundled plugin
+        # folders (bundled_dir, or bundled_plugin_dir()).
         self._builtins = builtins
+        self.bundled_dir = bundled_dir if bundled_dir is not None else (
+            bundled_plugin_dir() if builtins is None else None)
         self.loaded: dict[str, LoadedPlugin] = {}
         self.problems: list[LoadProblem] = []
         self._records: dict[str, deque] = {}
@@ -409,37 +518,35 @@ class PluginManager:
 
     # ------------------------------------------------------------------ discovery
     def discover(self) -> None:
-        """Load the built-in plugins and the user's plugin files (once, at start-up)."""
-        classes: list[tuple[type, str]] = []
-        if self._builtins is None:
-            from .builtin import BUILTIN_PLUGINS
-            builtins = BUILTIN_PLUGINS
-        else:
-            builtins = self._builtins
-        classes += [(c, "built-in") for c in builtins]
-        found: list[Path] = []
+        """Load the program's own plugins and the user's plugin files (once, at start-up)."""
+        classes: list[tuple[type, str, bool]] = []
         seen_dirs: set[Path] = set()
-        for folder in self.user_dirs:
+        if self._builtins is not None:
+            classes += [(c, "built-in", True) for c in self._builtins]
+        elif self.bundled_dir is not None and self.bundled_dir.is_dir():
+            seen_dirs.add(_key(self.bundled_dir))
             try:
-                key = folder.resolve()
-            except OSError:
-                key = folder
+                entries = plugin_entries(self.bundled_dir)
+            except OSError as e:
+                self.problems.append(LoadProblem(str(self.bundled_dir), f"cannot read the plugin folder: {e}"))
+                entries = []
+            for path in entries:
+                classes += [(c, src, True) for c, src in self._load_source(path, bundled=True)]
+        found: list[Path] = []
+        for folder in self.user_dirs:
+            key = _key(folder)
             if key in seen_dirs or not folder.is_dir():
                 continue
             seen_dirs.add(key)
             try:
-                entries = sorted(folder.iterdir())
+                found += plugin_entries(folder)
             except OSError as e:
                 self.problems.append(LoadProblem(str(folder), f"cannot read the plugin folder: {e}"))
-                continue
-            found += [e for e in entries
-                      if (e.suffix == ".py" and e.is_file())
-                      or (e.is_dir() and not e.name.startswith((".", "_")) and (e / "__init__.py").is_file())]
         for path in found[:MAX_USER_PLUGINS]:
-            classes += self._load_source(path)
+            classes += [(c, src, False) for c, src in self._load_source(path)]
         if self.entry_points:
-            classes += self._load_entry_points()
-        for cls, source in classes:
+            classes += [(c, src, False) for c, src in self._load_entry_points()]
+        for cls, source, own in classes:
             problem = valid_plugin_class(cls)
             if problem:
                 self.problems.append(LoadProblem(source, f"{getattr(cls, '__name__', cls)}: {problem}"))
@@ -447,40 +554,22 @@ class PluginManager:
             if cls.id in self.loaded:
                 self.problems.append(LoadProblem(source, f"plugin id '{cls.id}' is already used; not loaded"))
                 continue
-            lp = LoadedPlugin(cls, source)
+            lp = LoadedPlugin(cls, source, bundled=own and source != "built-in")
             self.loaded[cls.id] = lp
             if self.store.enabled(cls.id, default=lp.builtin):
                 self._start(lp)
 
-    def _load_source(self, path: Path) -> list[tuple[type, str]]:
-        """Plugin classes from a .py file, or from a folder that is a Python package."""
-        package = path.is_dir()
-        stem = path.name if package else path.stem
-        name = USER_PLUGIN_PREFIX + "".join(ch if ch.isalnum() else "_" for ch in stem)
-        try:
-            if package:              # relative imports between the package's modules work
-                spec = importlib.util.spec_from_file_location(name, path / "__init__.py",
-                                                              submodule_search_locations=[str(path)])
-            else:
-                spec = importlib.util.spec_from_file_location(name, path)
-            if spec is None or spec.loader is None:
-                raise ImportError("cannot load this file")
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[name] = module
-            spec.loader.exec_module(module)
-        except Exception as e:             # a user's file can raise anything
-            for mod in [m for m in sys.modules if m == name or m.startswith(name + ".")]:
-                sys.modules.pop(mod, None)
-            self.problems.append(LoadProblem(str(path), f"failed to load: {type(e).__name__}: {e}"))
-            return []
-        found: list[type] = []
-        for obj in vars(module).values():
-            if (isinstance(obj, type) and issubclass(obj, Plugin) and obj is not Plugin and obj not in found
-                    and (obj.__module__ == name or obj.__module__.startswith(name + "."))):
-                found.append(obj)
-        if not found:
-            self.problems.append(LoadProblem(str(path), "no Plugin subclass found"))
-        return [(cls, str(path)) for cls in found]
+    def _load_source(self, path: Path, bundled: bool = False, fresh: bool = False) -> list[tuple[type, str]]:
+        """Plugin classes from a .py file, or from a folder that is a Python package.
+
+        The program's own plugins are loaded once per process (fresh=False reuses them); other plugin files
+        are read again by every manager, and a reload always reads them again.
+        """
+        classes, problem = load_plugin_path(path, BUNDLED_PLUGIN_PREFIX if bundled else USER_PLUGIN_PREFIX,
+                                            fresh=fresh or not bundled)
+        if problem:
+            self.problems.append(LoadProblem(str(path), problem))
+        return [(cls, str(path)) for cls in classes]
 
     def _load_entry_points(self) -> list[tuple[type, str]]:
         """Plugin classes of installed packages ("sdrscanner.plugins" entry points)."""
@@ -578,7 +667,8 @@ class PluginManager:
         if lp is None:
             return "no such plugin"
         from .isolated import can_isolate
-        why = can_isolate(lp.source) if on else None
+        why = (("plugins that come with the program run inside it" if lp.builtin else can_isolate(lp.source))
+               if on else None)
         if why:
             return why
         self.store.set_isolated(pid, on)
@@ -590,8 +680,8 @@ class PluginManager:
     def reload(self, pid: str) -> Optional[str]:
         """Load a plugin-folder plugin's file again (after editing it). Returns a problem text or None."""
         lp = self.loaded.get(pid)
-        if lp is None or lp.builtin or lp.source.startswith("package "):
-            return "only plugins from the plugin folder can be reloaded"
+        if lp is None or not lp.from_folder:
+            return "only plugins loaded from a plugin folder can be reloaded"
         was = lp.enabled
         if was:
             self._stop(lp)
@@ -607,7 +697,8 @@ class PluginManager:
                     except OSError:
                         pass
         before = len(self.problems)
-        classes = [c for c, _ in self._load_source(path) if getattr(c, "id", None) == pid]
+        classes = [c for c, _ in self._load_source(path, bundled=lp.bundled, fresh=True)
+                   if getattr(c, "id", None) == pid]
         if len(self.problems) > before or not classes:
             problem = self.problems[-1].error if len(self.problems) > before else f"'{pid}' is no longer in the file"
             if was:

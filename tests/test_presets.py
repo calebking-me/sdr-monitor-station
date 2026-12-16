@@ -64,3 +64,12 @@ def test_acars_preset_attaches_the_decoder():
     assert {c.frequency for c in chans} >= {131_550_000, 131_725_000}
     assert all(c.mode == MODE_AM and c.bandwidth == 10_000 and c.decoders == ["acars"] for c in chans)
     assert all(c.decoders == [] for c in PRESETS_BY_KEY["air"].make_channels())
+
+
+def test_adsb_preset():
+    chans = PRESETS_BY_KEY["adsb"].make_channels()
+    assert [c.frequency for c in chans] == [1_090_000_000]
+    assert chans[0].decoders == ["adsb"] and chans[0].mute and chans[0].mode in ("AM", "FM")
+    assert not any(c.mute for c in PRESETS_BY_KEY["air"].make_channels())
+    from sdrscanner.plugins.testing import import_bundled
+    assert chans[0].mode in import_bundled("adsb").AdsbPlugin.modes

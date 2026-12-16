@@ -20,13 +20,14 @@ class Preset:
     description: str
     channels: tuple[tuple[str, float, str, float], ...]   # (name, MHz, mode, bandwidth Hz)
     decoders: tuple[str, ...] = ()                         # decoder plugins attached to each channel
+    mute: bool = False                                     # data only: nothing to listen to
 
     def make_channels(self, squelch_db: float = -50.0) -> list[ChannelConfig]:
         return [ChannelConfig(name=n, frequency=round(mhz * 1e6), mode=mode, bandwidth=bw,
                               squelch_db=squelch_db, ctcss_hz=None,
                               deemphasis_us=750.0 if mode == MODE_FM else 0.0,
                               hang_time=SSB_HANG_TIME if mode in SSB_MODES else 0.5,
-                              decoders=list(self.decoders))
+                              decoders=list(self.decoders), mute=self.mute)
                 for n, mhz, mode, bw in self.channels]
 
 
@@ -113,6 +114,16 @@ PRESETS: tuple[Preset, ...] = (
             ("ACARS 130.025", 130.025, MODE_AM, 10_000.0),
             ("ACARS 129.125", 129.125, MODE_AM, 10_000.0)),
            decoders=("acars",)),
+    Preset("adsb", "ADS-B aircraft (1090 MHz)", "Worldwide",
+           "Aircraft position reports on 1090 MHz (Mode S extended squitter), with the ADS-B decoder "
+           "attached: flights are listed in its tab and shown on the Map. The decoder reads the whole "
+           "capture, so keep the sample rate at 2 MS/s or more (2.4 MS/s is the default). Best with a "
+           "1090 MHz antenna and manual gain near the top (about 40-49 dB). The channel is muted: there "
+           "is nothing to listen to. 1090 MHz is far from voice bands: to monitor voice channels too, "
+           "add an extra receiver (Radio > Receivers > Extra receivers) so each dongle takes its band, or put "
+           "ADS-B in its own channel list.",
+           (("ADS-B 1090 MHz", 1090.0, MODE_AM, 30_000.0),),
+           decoders=("adsb",), mute=True),
     Preset("ssbcall", "SSB calling frequencies (6 m - 70 cm)", "US",
            "Amateur SSB calling frequencies, upper sideband. They are hundreds of MHz apart, so turn "
            "on Scan (F6) to monitor them together.",

@@ -131,6 +131,29 @@ class _OpenEvent:
     trigger: str = "squelch"  # keep the recording: always (squelch) / if a tone was decoded / if decoded
 
 
+class SharedAudio:
+    """Audio state shared by every receiver (the main engine and the extra ones hold the same object).
+
+    `gain` is a gain on live audio at the speakers, lowered while the Activity log plays a recording (streams,
+    recordings and instant replay keep full level). note_priority() tells every receiver when a priority
+    channel is on air on any of them, so it turns down the channels of the other dongles too.
+    """
+
+    PRIORITY_HOLD_S = 0.3
+
+    def __init__(self) -> None:
+        self.gain = 1.0
+        self._priority: dict[str, float] = {}         # receiver -> priority audible until (time)
+
+    def note_priority(self, receiver: str, on: bool, now: float) -> bool:
+        """This receiver has a priority channel audible (or not). True if any receiver has one now."""
+        if on:
+            self._priority[receiver] = now + self.PRIORITY_HOLD_S
+            return True
+        self._priority.pop(receiver, None)
+        return any(until > now for until in list(self._priority.values()))
+
+
 class Engine:
     def __init__(self, config: AppConfig, bus: Optional[EventBus] = None, name: str = ""):
         self.config = config
@@ -190,6 +213,10 @@ class Engine:
         self.follow_ended: deque = deque(maxlen=500)       # (follow id, reason), taken by the follow router
         # A receiver for trunked voice calls: it retunes to cover its follow channels (set by ReceiverPool).
         self.follow_tune = False
+        # Extra receivers: the main receiver's config, for the settings every receiver shares and that
+        # change while running (master volume and mute, priority ducking, noise blanker, tone
+        # pre-buffering, recordings folder). None = this engine's own config (the main receiver).
+        self.shared: Optional[AppConfig] = None
         self.scan_hold = False
         self._iq_request: Optional[str] = None      # path to start, "" to stop
         self._iq_rec: Optional[IqRecorder] = None
@@ -220,6 +247,9 @@ class Engine:
         self.replay = ReplayStore(self.prefs.replay_seconds)
         self.streams = None                                 # streaming.StreamHub
         self._replay_play: dict[str, deque] = {}            # device key -> float32 blocks to play
+        self.shared_audio = SharedAudio()                   # shared with extra receivers
+        self.stream_source: Optional[str] = None            # extra receivers: their audio joins the main one's
+        self._all_monitored: list = []                      # every receiver's channels (solo across dongles)
         self._preroll: dict[str, deque] = {}                # channel id -> recent pre-gate frames
         self._pending_close: list[dict] = []                 # recordings waiting for a decoder (#39)
         self._decodes = self.bus.subscribe(["decode"], maxlen=500)
@@ -381,6 +411,10 @@ class Engine:
 
     def stop_iq_recording(self) -> None:
         self._iq_request = ""
+
+    def _settings(self) -> AppConfig:
+        """Where the settings shared by every receiver are read (live, every block)."""
+        return self.shared if self.shared is not None else self.config
 
     def _message(self, text: str) -> None:
         if self.name:
@@ -665,8 +699,9 @@ class Engine:
                     continue                   # the next chunks come from the new tuning
 
             x = chunk.samples
-            if self.config.noise_blanker > 0:
-                x = self._nb.process(x, self.config.noise_blanker)
+            nb = self._settings().noise_blanker
+            if nb > 0:
+                x = self._nb.process(x, nb)
             iq_ids = self._feed_iq(chunk, x, bank)
             any_open, tone_wait = self._process_frames(chz, bank, x, chunk.pos, iq_ids)
             if self._scan_on:
@@ -700,6 +735,7 @@ class Engine:
                  replan: bool = True) -> ChannelBank:
         tunable = self._source_tunable
         enabled = self.config.monitored_channels()
+        self._all_monitored = self.config.monitored_channels(all_receivers=True)
         if self.search is not None:
             # Searching: the search decides the tuning; receive whatever channels it covers.
             self._scan_plan, self._scan, self._scan_on = None, None, False
@@ -964,12 +1000,13 @@ class Engine:
                     if pm.replaces_audio(c):
                         replaced.append(i)
         parts: dict[int, tuple[list, list]] = {i: ([], []) for i, *_ in feeds}
-        rec_dir = self.config.effective_recordings_dir()
+        shared = self._settings()
+        rec_dir = shared.effective_recordings_dir()
         frame_dur = chz.frame_seconds
         hop = chz.hop_c
         open_events = self._open_events
         pre, pre_since, delay = self._pre, self._pre_since, self._delay
-        prebuffer = self.config.tone_prebuffer
+        prebuffer = shared.tone_prebuffer
         max_pre = int(PREBUFFER_MAX_S / frame_dur) + 1
         last = None
         devices = sorted({c.audio_device for c in cfgs})
@@ -977,8 +1014,8 @@ class Engine:
                     for k in devices}
         now0 = time.time()
         muted = {cid for cid, until in list(self.mute_until.items()) if until > now0}
-        duck = float(10 ** (self.config.priority_duck_db / 20.0))
-        master = 0.0 if self.config.master_mute else float(self.config.master_volume)
+        duck = float(10 ** (shared.priority_duck_db / 20.0))
+        master = 0.0 if shared.master_mute else float(shared.master_volume)
         any_open = False
         for frame_index, X in chz.frames(x):
             if C == 0:
@@ -1107,7 +1144,8 @@ class Engine:
                     if not f.open[i] and not any(fr.any() for fr in q) and not out[i].any():
                         del delay[cfg.id]          # the transmission has played out
 
-            any_solo = any(c.solo for c in cfgs)
+            # A soloed channel silences the others on every receiver, not just on its own dongle.
+            any_solo = any(c.solo for c in cfgs) or any(c.solo for c in self._all_monitored)
             audible = [(f.open[i] or c.id in delay or i in replaced) and not c.mute and c.id not in muted
                        and (c.solo or not any_solo or c.id == LISTEN_ID) and c.volume > 0
                        for i, c in enumerate(cfgs)]
@@ -1120,14 +1158,17 @@ class Engine:
                     sel = [i for i, c in enumerate(cfgs) if audible[i] and s.wants(c.id)]
                     mono = (np.sum([out[i] * c_vol for i, c_vol in ((i, cfgs[i].volume) for i in sel)], axis=0)
                             * master) if sel else np.zeros(hop, dtype=np.float32)
-                    s.push(np.clip(mono, -1.0, 1.0))
+                    s.push(np.clip(mono, -1.0, 1.0), source=self.stream_source)
+            # A priority channel on air on any receiver turns down the others' channels.
+            priority_on = self.shared_audio.note_priority(
+                self.name, any(audible[i] and cfgs[i].priority for i in range(C)), now)
             if self.audio and self.audio.enabled:
-                priority_on = any(audible[i] and cfgs[i].priority for i in range(C))
                 gl = np.zeros(C, dtype=np.float32)
                 gr = np.zeros(C, dtype=np.float32)
+                local = master * float(self.shared_audio.gain)
                 for i, c in enumerate(cfgs):
                     if audible[i]:
-                        g = master * c.volume * (duck if priority_on and not c.priority else 1.0)
+                        g = local * c.volume * (duck if priority_on and not c.priority else 1.0)
                         left, right = pan_gains(c.pan)
                         gl[i], gr[i] = g * left, g * right
                 for key in devices:

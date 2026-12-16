@@ -636,9 +636,14 @@ class QueuedBackend:
             return out
 
 
-def build_snapshot(engine, config) -> dict:
-    """Status + channels for the API (call from the thread that owns `config`)."""
+def build_snapshot(engine, config, extra_engines=()) -> dict:
+    """Status + channels for the API (call from the thread that owns `config`). Channels received by an
+    extra receiver (another dongle) report that receiver's state."""
     st = engine.status_snapshot()
+    for e in extra_engines:
+        for cid, s in e.status_snapshot().items():
+            if s.state not in ("not_in_list", "disabled", "locked_out") or cid not in st:
+                st[cid] = s
     chans = []
     for ch in config.visible_channels():
         s = st.get(ch.id)
@@ -649,7 +654,9 @@ def build_snapshot(engine, config) -> dict:
                       "state": s.state if s else "stopped", "tone": s.tone if s else None})
     return {"status": {"running": engine.running, "center_hz": engine.center, "sample_rate": engine.sample_rate,
                        "listening": engine.listening, "scanning": engine.scanning, "searching": engine.searching,
-                       "time": time.time()},
+                       "time": time.time(),
+                       "receivers": [{"number": n + 1, "running": e.running, "center_hz": e.center,
+                                      "sample_rate": e.sample_rate} for n, e in enumerate([engine, *extra_engines])]},
             "channels": chans}
 
 

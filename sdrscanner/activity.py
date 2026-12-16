@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import re
 import wave
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -176,30 +177,51 @@ RECORDING_SUFFIXES = (".wav", ".flac", ".ogg", ".opus")
 _RECORDING_NAME = re.compile(r"^\d{8}_\d{6}_[A-Za-z0-9_.-]*_\d+\.\d{4}MHz(_\d+)?\.(wav|flac|ogg|opus)$")
 
 
+KEEP_RECENT_S = 120.0          # a recording this new may still be being written: never deleted
+
+
+def _our_recordings(directory: Path) -> tuple[list[tuple[float, int, Path]], int]:
+    """([(mtime, size, path)] of this program's transmission recordings directly in `directory`, bytes of
+    the other files directly in it). Links and sub-folders are ignored."""
+    ours, other = [], 0
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return [], 0
+    for f in entries:
+        try:
+            if f.is_symlink() or not f.is_file():
+                continue
+            st = f.stat()
+        except OSError:
+            continue
+        if _RECORDING_NAME.match(f.name):
+            ours.append((st.st_mtime, st.st_size, f))
+        else:
+            other += st.st_size
+    return ours, other
+
+
+def recordings_usage(directory: Path) -> tuple[int, int, int]:
+    """(bytes, count) of this program's transmission recordings in the folder, and the bytes of the other
+    files in it (IQ recordings, the user's own files), which the clean-up never deletes."""
+    ours, other = _our_recordings(Path(directory))
+    return sum(size for _, size, _ in ours), len(ours), other
+
+
 def cleanup_recordings(directory: Path, max_age_days: float = 0.0, max_gb: float = 0.0,
-                       now: Optional[float] = None) -> tuple[int, int]:
+                       now: Optional[float] = None, keep_recent_s: float = KEEP_RECENT_S) -> tuple[int, int]:
     """Delete old recordings (#37): older than max_age_days, then oldest first while the folder's
     recordings exceed max_gb. Only touches files this program wrote (its naming pattern, its
-    audio formats) directly in `directory`; never follows links or descends into folders.
-    Returns (files deleted, bytes freed)."""
+    audio formats) directly in `directory`; never follows links or descends into folders, and
+    never deletes a recording changed in the last `keep_recent_s` seconds (it may still be
+    being written). Returns (files deleted, bytes freed)."""
     import time as _time
     directory = Path(directory)
     if (max_age_days <= 0 and max_gb <= 0) or not directory.is_dir():
         return 0, 0
     now = _time.time() if now is None else now
-    files = []
-    try:
-        entries = list(directory.iterdir())
-    except OSError:
-        return 0, 0
-    for f in entries:
-        try:
-            if f.is_symlink() or not f.is_file() or not _RECORDING_NAME.match(f.name):
-                continue
-            st = f.stat()
-        except OSError:
-            continue
-        files.append((st.st_mtime, st.st_size, f))
+    files, _ = _our_recordings(directory)
     files.sort()
     deleted = freed = 0
     keep = []
@@ -218,12 +240,59 @@ def cleanup_recordings(directory: Path, max_age_days: float = 0.0, max_gb: float
         for mtime, size, f in keep:
             if total <= limit:
                 break
+            if now - mtime < keep_recent_s:
+                continue
             try:
                 f.unlink()
                 deleted, freed, total = deleted + 1, freed + size, total - size
             except OSError:
                 pass
     return deleted, freed
+
+
+class RecordingsCleaner:
+    """Runs cleanup_recordings on a worker thread (listing a big folder takes a while), one run at a time.
+
+    Each run's result, (files deleted, bytes freed, recordings_usage() after it or None, error text or
+    None), is collected with take_results().
+    """
+
+    def __init__(self) -> None:
+        import threading
+        self._thread: Optional[threading.Thread] = None
+        self._results: deque = deque(maxlen=20)
+
+    def busy(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self, directory: Path, max_age_days: float, max_gb: float) -> bool:
+        """Start a clean-up unless one is running. Returns True if one was started."""
+        import threading
+        if self.busy() or (max_age_days <= 0 and max_gb <= 0):
+            return False
+        directory = Path(directory)
+
+        def run() -> None:
+            try:
+                n, freed = cleanup_recordings(directory, max_age_days, max_gb)
+                self._results.append((n, freed, recordings_usage(directory), None))
+            except Exception as e:             # a clean-up must never take the program down
+                self._results.append((0, 0, None, f"{type(e).__name__}: {e}"))
+        self._thread = threading.Thread(target=run, name="recordings-cleanup", daemon=True)
+        self._thread.start()
+        return True
+
+    def wait(self, timeout: float = 10.0) -> bool:
+        t = self._thread
+        if t is not None:
+            t.join(timeout)
+        return not self.busy()
+
+    def take_results(self) -> list:
+        out = []
+        while self._results:
+            out.append(self._results.popleft())
+        return out
 
 
 class IqRecorder:

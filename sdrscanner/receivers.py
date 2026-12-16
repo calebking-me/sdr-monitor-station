@@ -52,10 +52,37 @@ class ReceiverPool:
 
     @property
     def engines(self) -> list:
+        """The main engine and one per configured extra receiver (those turned off never run)."""
         return [self.main] + self.extra
+
+    def engine_for(self, number: int):
+        """Receiver `number` (1 = main) if it exists and is turned on, else None."""
+        if number <= 1:
+            return self.main
+        i = number - 2
+        if i < len(self.extra) and i < len(self.config.receivers) and self.config.receivers[i].enabled:
+            return self.extra[i]
+        return None
+
+    def engine_covering(self, freq: float, prefer=None):
+        """The running receiver whose tuning covers `freq` (`prefer` first), else None. A receiver that
+        retunes for trunked calls is never chosen (its tuning changes with every call)."""
+        for e in [prefer, self.main] + list(self.extra):
+            if e is None or not e.running or getattr(e, "follow_tune", False):
+                continue
+            if e.sample_rate > 0 and abs(freq - e.center) <= e.sample_rate * USABLE_FRACTION / 2:
+                return e
+        return None
 
     def _sub_config(self, radio: RadioConfig) -> AppConfig:
         return dataclasses.replace(self.config, radio=radio, scan=ScanConfig(enabled=False), receiver_filter=set())
+
+    @staticmethod
+    def _signature(r: RadioConfig) -> tuple:
+        """What needs a new engine when it changes (turning a receiver on or off doesn't)."""
+        d = dataclasses.asdict(r)
+        d.pop("enabled", None)
+        return tuple(sorted(d.items()))
 
     def sync(self, config: Optional[AppConfig] = None) -> None:
         """Match the engines to config.receivers and share the channels out (after any change)."""
@@ -63,9 +90,9 @@ class ReceiverPool:
         if config is not None:
             self.config = config
         cfg = self.config
-        sigs = [tuple(sorted(dataclasses.asdict(r).items())) for r in cfg.receivers]
+        sigs = [self._signature(r) for r in cfg.receivers]
+        running = self.main.running
         if sigs != self._sigs:
-            running = self.main.running
             for e in self.extra:
                 e.stop()
             self.extra = []
@@ -73,20 +100,40 @@ class ReceiverPool:
                 e = Engine(self._sub_config(r), bus=self.main.bus, name=f"Receiver {n + 2}")
                 e.plugins = self.plugins
                 e.prefs = self.main.prefs
+                # Volume, mute and the like are read live from the main config, temporary mutes and
+                # instant replay are shared: they used to be copies taken when reception started.
+                e.shared = cfg
+                e.mute_until = self.main.mute_until
+                e.replay = self.main.replay
+                e.shared_audio = self.main.shared_audio
+                e.streams = self.main.streams
+                e.stream_source = e.name
                 e.source_factory = self.main.source_factory
                 e.follow_tune = r.role == "voice"
                 self.extra.append(e)
             self._sigs = sigs
-            if running:
-                for e in self.extra:
-                    e.start()
+        for e, r in zip(self.extra, cfg.receivers):
+            e.shared = cfg
+            e.mute_until = self.main.mute_until
+            e.replay = self.main.replay
+            e.shared_audio = self.main.shared_audio
+            e.streams = self.main.streams         # their audio joins the main receiver's in the streams
+            e.stream_source = e.name
+            e.spectrum_fft = self.main.spectrum_fft
+            e.config.radio.enabled = r.enabled
+            if not r.enabled and e.running:
+                e.stop()                           # turned off: only this receiver stops
+            elif r.enabled and running and not e.running:
+                e.start()
         if not self.extra:
             cfg.receiver_filter = None
             self.main.channels_changed()
             return
         monitored = dataclasses.replace(cfg, receiver_filter=None).monitored_channels()
         # Receivers that follow trunked voice calls take no channels: they retune for each call.
-        spans = [0.0 if r.role == "voice" else r.sample_rate * USABLE_FRACTION for r in cfg.receivers]
+        # Receivers that are turned off take none either.
+        spans = [0.0 if (r.role == "voice" or not r.enabled) else r.sample_rate * USABLE_FRACTION
+                 for r in cfg.receivers]
         groups = assign(monitored, spans)
         taken = set().union(*groups) if groups else set()
         for e, ids in zip(self.extra, groups):
@@ -109,8 +156,9 @@ class ReceiverPool:
         return out
 
     def start(self) -> None:
-        for e in self.extra:
-            e.start()
+        for e, r in zip(self.extra, self.config.receivers):
+            if r.enabled:
+                e.start()
 
     def stop(self) -> None:
         for e in self.extra:

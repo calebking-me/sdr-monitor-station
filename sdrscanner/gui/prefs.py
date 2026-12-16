@@ -302,8 +302,11 @@ class PrefsDialog(QDialog):
         f.addRow("Recording format", self.fmt)
         f.addRow("Delete recordings older than", self.days)
         f.addRow("Keep the recordings under", self.gb)
-        note = QLabel("Clean-up only deletes recordings this program made (its file names and formats) in "
-                      "the recordings folder, never other files, and runs at start-up and hourly.")
+        note = QLabel("Clean-up only deletes recordings this program made (its file names and formats) "
+                      "directly in the recordings folder, never other files or one less than two minutes old. "
+                      "It runs at start-up, then hourly; with a size limit every five minutes and as soon as a "
+                      "recording takes the folder past it. (The limit is also under Radio → Settings, next to "
+                      "the recordings folder.)")
         note.setWordWrap(True)
         f.addRow(note)
         f.addRow("Instant replay keeps", self.replay)

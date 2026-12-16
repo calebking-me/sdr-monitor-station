@@ -55,8 +55,8 @@ steps between sets of channels and stops wherever something is heard.
 - **Transmission hold.** A short drop (such as a repeater's morse ID) stays in
   one recording and one log entry instead of creating a new file each time.
 - **Activity timeline** showing when each channel was active, and an
-  **activity log** (with CTCSS/DCS) that exports to CSV. Double-click a log row
-  to play its recording.
+  **activity log** (with CTCSS/DCS) that exports to CSV. It plays its recordings
+  inside the program, one at a time or one after another.
 - **View options:** dark/light theme; spectrum above or beside the channels;
   show/hide any panel; a **streamlined view** without the menu bar, toolbar and
   tabs; a **borderless window** mode, full screen, and always-on-top (for a
@@ -71,13 +71,70 @@ steps between sets of channels and stops wherever something is heard.
   digital buzz silenced), **ACARS** aircraft data-link messages, **ATIS**
   transmitter-identification bursts, and a
   **Signal / SNR** gauge. Each decoder lists what it finds in its own tab.
-- **Plugins.** Decoders are plugins, and you can add your own: a Python file (or
-  folder — which can be its own git repo) in a plugin folder adds a feature
-  without changing the program.
+- **Plugins.** Every decoder is a plugin: its own folder in `plugins/` (code,
+  README and tests), which can be its own git repository. You can add your own:
+  a Python file (or folder) in a plugin folder adds a feature without changing
+  the program.
 - **Recording:** per-transmission WAV files, and raw IQ (SigMF) for playback.
 - **Sources:** USB dongle, rtl_tcp, or IQ file playback (no hardware needed).
 - **Update check.** Optionally checks GitHub for a newer release at start-up
   (off with one click; nothing about you or your computer is sent).
+
+### New in 0.9.3
+
+- **ADS-B preset** (Channels > Add from preset): a muted 1090 MHz channel with the
+  ADS-B decoder attached; aircraft appear in its tab and on the Map.
+- **Mute and volume on every receiver.** The toolbar mute and the master volume
+  only reached an extra dongle's audio (e.g. P25 calls followed on a second
+  dongle) after stopping and restarting; they apply at once now. Temporary channel
+  mutes and instant replay (Ctrl+R) now cover the extra receivers too.
+- **Several dongles, your way.** Radio > Receivers turns each extra receiver on or
+  off with one click (it keeps its settings), or all of them at once; in
+  *Extra receivers…* tick or untick each one, and **Make main receiver** swaps a
+  dongle with the main one (each position keeps its job: the main one gets the
+  channel list and scanning, an extra one keeps its role, e.g. following trunked
+  calls). **View > Spectrum shows / Waterfall shows** (also on the spectrum's
+  right-click menu) picks the receiver each displays; they may differ, e.g. the
+  control channel's band on the spectrum and the voice dongle on the waterfall.
+- **Every plugin in its own folder.** The decoders moved out of the program into
+  `plugins/<name>` (`plugins/p25`, `plugins/pocsag`, …): one project each, with
+  its own README and tests, ready to become its own git repository (see
+  [Writing plugins](#writing-plugins)). They are still on by default, ship
+  inside the Windows download, and can now be edited and reloaded
+  (*Plugins → Plugins… → Reload*) like any plugin.
+- **Play the Activity log.** The log has a player: ▶ plays the selected
+  recording (or double-click a row), and *One after another* carries on through
+  the log, oldest or newest first, skipping transmissions that weren't recorded
+  or whose file is gone. Pause, stop, ⏮ / ⏭, and *Mute live audio* keeps the
+  receivers quiet while a recording plays (recordings and streams carry on). No
+  other program needed; the right-click menu still offers *Open with another
+  program*.
+- **Add all enabled channels to a list:** *Channels → Add all enabled channels to
+  list* (any list, or a new one), or *Add all enabled* in *Manage channel lists*.
+- **Report a bug** (*Help*, or **Ctrl+Shift+B**): describe the problem, and a
+  folder (and .zip) is saved with your words, a screenshot of the window, the
+  logs (Messages tab, errors, the program's output, recent activity), the
+  receivers, plugins and versions, and the settings, laid out in one REPORT.md
+  that's easy for a person or Claude to read. Passwords, tokens, keys and e-mail
+  addresses are left out, and nothing is sent anywhere.
+- **Storage limit for the recordings folder**, right under the folder in
+  *Radio → Radio settings* (also in *Preferences*), with how much the recordings
+  use now. Past the limit, the oldest recordings are deleted: checked every few
+  minutes and as soon as a recording takes the folder over, in the background.
+  Only recordings this program made, directly in the folder, are ever deleted,
+  never one less than two minutes old. The limit is yours (not in profiles); it
+  works in headless mode too.
+- **Several dongles: everything works on every one.** A soloed channel silences
+  the channels of the other dongles too, and a priority channel on air on one
+  dongle turns down the others. Audio streams (UDP / RTP / Icecast) carry the
+  channels of every dongle (they had only the main one's). Clicking the spectrum
+  to listen uses the dongle whose tuning covers that frequency (the one the
+  spectrum shows first), in the web API too, whose status now covers every
+  receiver. *Extra receivers…* has the main receiver's per-dongle options too:
+  bias tee (e.g. for an ADS-B amplifier), direct sampling, upconverter, DC spike
+  and I/Q correction. Extra receivers use the display FFT size, restart when a
+  profile is opened while receiving, start with a search, and stop when the main
+  receiver stops by itself.
 
 ### New in 0.9.2
 
@@ -145,7 +202,7 @@ steps between sets of channels and stops wherever something is heard.
 - **Alerts out** to MQTT, webhooks, Telegram or e-mail (Preferences > Alerts).
 - **More sources.** SoapySDR devices (Airspy, HackRF, SDRplay, LimeSDR... when
   SoapySDR is installed), SpyServer, KiwiSDR, and **several receivers at once**
-  (Radio > Extra receivers): channels are shared out by frequency.
+  (Radio > Receivers > Extra receivers): channels are shared out by frequency.
 - **Trunking.** DMR Tier III voice grants are followed on temporary channels
   (DMR decoder settings: follow + channel plan) — and P25 from 0.9; a **talkgroup list** with names,
   priorities, recording, output device, receiver and lock-out, CSV import
@@ -312,7 +369,9 @@ Ctrl+` for all channels.
 - Manage lists with **Channels → Manage channel lists…** (Ctrl+L): new, rename,
   duplicate, delete, and tick the channels that belong to each.
 - Add channels to lists from a channel's right-click menu, the channel dialog,
-  or the bulk editor.
+  or the bulk editor. **Channels → Add all enabled channels to list** puts every
+  enabled channel in a list (or a new one) at once; so does *Add all enabled* in
+  the lists dialog.
 - When adding a preset or importing a CSV you can put the new channels straight
   into a new list and start monitoring it.
 - New channels added while a list is active join that list.
@@ -362,6 +421,7 @@ Ctrl+` for all channels.
 | PMR446 (Europe) | 16 | NFM 12.5 kHz | yes |
 | Aviation (US common) | 11 | AM 8 kHz | yes; add your local tower/ATIS yourself |
 | ACARS aircraft data link | 6 | AM 10 kHz, ACARS decoder attached | spans 2.6 MHz: 129–131 MHz in two sets, turn on Scan |
+| ADS-B aircraft (1090 MHz) | 1 | ADS-B decoder attached, muted (data only) | yes; needs 2 MS/s or more; aircraft on the Map. With voice channels too, use an extra receiver |
 | SSB calling (6 m – 70 cm) | 4 | USB 2.7 kHz | no: hundreds of MHz apart, turn on Scan |
 | CB SSB (36–40) | 5 | LSB 2.7 kHz | yes |
 | HF marine distress/calling | 6 | USB 2.7 kHz | needs direct sampling or an upconverter; spans 14 MHz, so scan |
@@ -783,7 +843,7 @@ name, radio ID, frequency, slot, group/private, encrypted, emergency, status.
 **Following calls.** Each call is received on its voice channel as a temporary
 channel. A receiver that already covers the frequency takes it; otherwise a
 receiver set to **follow trunked voice calls** retunes to it. A typical set-up
-uses two dongles: the main one on the control channel, the second (Radio >
+uses two dongles: the main one on the control channel, the second (Radio > Receivers >
 Extra receivers > Add, *Use for: Follow trunked voice calls*) following the
 calls. With more call than voice receivers, the talkgroup list decides: a call
 with a better priority (1 = highest) takes a receiver from one with a worse
@@ -816,7 +876,7 @@ system):
    RadioReference…*, with the system's name and system ID). Select your nearest
    site and press *Add control channels of selected sites*: a channel is added
    for each control channel, decoded by *P25 trunking*.
-3. Radio > Extra receivers > *Add*, *Use for: Follow trunked voice calls* (the
+3. Radio > Receivers > Extra receivers… > *Add*, *Use for: Follow trunked voice calls* (the
    second dongle's device index).
 4. In Plugins → Plugins…, select *P25 trunking* and press *Settings…*: set the
    DSD-FME program and how encrypted calls are handled.
@@ -906,7 +966,9 @@ full level. **Solo** on any channel mutes every channel that isn't soloed.
 | Channel lists | CSV (*File → Import / Export channels*) |
 | Transmission recordings | `~/SDRScanner/recordings/` (configurable), `YYYYmmdd_HHMMSS_<channel>_<MHz>.wav` |
 | IQ recordings | Same folder, SigMF `cu8` (`.sigmf-data` + `.sigmf-meta`), about 4.8 MB/s at 2.4 MS/s |
-| Activity log | *File → Export activity log (CSV)* |
+| Activity log | *File → Export activity log (CSV)*; its player plays the recordings in the program |
+| Recordings storage limit | *Radio → Radio settings*, under the recordings folder (kept in your preferences) |
+| Bug reports | `~/SDRScanner/bug-reports/bug-report-<date>-<time>/` (REPORT.md, screenshot.png, report.json, settings.json) and a `.zip` of it (*Help → Report a bug…*, Ctrl+Shift+B) |
 | Plugin settings | `plugins.json` next to `last_profile.json` (which plugins are on, and their settings) |
 | Your plugins | The `plugins` folder next to `last_profile.json` (*Plugins → Open plugin folder*), a `plugins` folder next to the program, and `SDRSCANNER_PLUGIN_PATH`: `.py` files and plugin folders |
 | Decoder results | A decoder tab's *Export CSV…*; POCSAG can also save every message (see [POCSAG](#pocsag-pagers)) |
@@ -934,6 +996,7 @@ selected · F6 scan on/off · F7 hold · F8 / Shift+F8 next / previous scan set 
 Ctrl+Up / Ctrl+Down master volume · Ctrl+Shift+M mute all · click the spectrum to
 listen (Esc stops) · Shift+click Auto lowers the squelch 1 dB ·
 Ctrl+M streamlined view · Ctrl+B borderless · F11 full screen (Esc leaves) ·
+Ctrl+Shift+B report a bug ·
 Alt+drag move a borderless window · Ctrl+= zoom to channels · Ctrl+0 full band.
 They're also listed under *Help → Keyboard shortcuts*.
 
@@ -941,15 +1004,25 @@ They're also listed under *Help → Keyboard shortcuts*.
 
 ## Writing plugins
 
-A plugin is a Python file in a plugin folder. *Plugins → Open plugin folder*
+**The plugins that come with the program** are folders in the program's own
+`plugins/` folder (`plugins/p25`, `plugins/pocsag`, …): one self-contained
+project each, with its code, its own `README.md` and its own `tests/`. Each can
+become its own git repository: clone (or keep) the repository as a folder of
+`plugins/`, and the program loads it. These are on by default; *Plugins →
+Plugins… → Reload* loads a bundled plugin's files again after you edit them,
+and `python -m pytest plugins/p25` runs one plugin's tests. (In the Windows
+download they are in `_internal\plugins\` inside the program's folder.)
+
+A plugin of your own is a Python file in a plugin folder. *Plugins → Open plugin folder*
 opens the per-user one:
 
 - Windows: `%APPDATA%\SDRScanner\plugins\`
 - Linux: `~/.config/SDRScanner/plugins/`
 - macOS: `~/Library/Application Support/SDRScanner/plugins/`
 
-Plugins are also loaded from a `plugins` folder next to the program (the
-repository's own `plugins/` when running from source) and from any folders
+Plugins are also loaded from a `plugins` folder next to the program (when
+running from source, that is the repository's own `plugins/`, whose plugins
+count as the program's own) and from any folders
 listed in the `SDRSCANNER_PLUGIN_PATH` environment variable
 (`os.pathsep`-separated). Because a plugin folder is just a Python package, a
 third-party plugin can be **its own git repository** cloned into a plugin
@@ -1065,7 +1138,15 @@ run as a formula).
 An exception in a plugin is reported in *Messages* and doesn't stop the
 scanner. After 50 failures in a row, the plugin is turned off. Settings are
 checked against their kind and limits before the plugin sees them. The
-built-in decoders in `sdrscanner/plugins/builtin/` are complete examples.
+decoders in `plugins/` are complete examples.
+
+**Testing a plugin on its own.** `sdrscanner.plugins.testing` has what a
+plugin's tests need: `import_plugin_folder(folder, "name")` (import the plugin's
+folder under a name of your choosing, whatever the folder is called),
+`FakeHost` and `feed()` (feed blocks straight to the plugin and see what it
+publishes), and `run_self_test(PluginClass)` (load it into a plugin manager as
+the program does and run its `self_test`). Each bundled plugin's
+`tests/conftest.py` shows the three lines that set this up.
 
 **Distributing a plugin.** A plugin that imports nothing from `sdrscanner`
 except `sdrscanner.plugins` can be shared on its own: as a `.py` file or a
@@ -1077,9 +1158,9 @@ entry point (then it is found when installed with `pip`, running from source):
 level_log = "level_log:LevelLog"
 ```
 
-The built-in decoders are written that way, one self-contained package each, so
-they can move out of the program later; a test checks that each still works
-when copied into a plugin folder on its own.
+The bundled plugins are written that way, one self-contained package each, so
+each can be its own project; a test checks that each still works when copied
+into a plugin folder on its own.
 
 Running from source, a plugin can use any installed package. The Windows
 build includes NumPy, SciPy (signal processing), PySide6 and the commonly used
@@ -1207,8 +1288,9 @@ people, so they are treated as untrusted input:
   DMR and P25 voice decoders you enter yourself, run without a shell. The P25 decoder program talks to
   this program over two sockets bound to 127.0.0.1 (a random port each), which accept connections and
   datagrams from this computer only; no keys or other secrets are ever passed to it.
-- **Plugins** are code, and run with your rights. They are only loaded from your
-  own plugin folder, and new ones start turned off. Plugin settings (including
+- **Plugins** are code, and run with your rights. They are only loaded from the
+  program's own `plugins/` folder (on by default) and your plugin folders (new
+  ones start turned off). Plugin settings (including
   the DMR and P25 decoder programs) live in your user settings, never in profiles. A
   profile can only list which decoders a channel uses. Plugin settings are
   checked against each setting's type and limits, and plugin records are shown
@@ -1366,17 +1448,22 @@ sdrscanner/
   engine.py      reader/DSP threads, retuning, mixing, GUI snapshots
   native.py      librtlsdr DLL discovery (user-supplied DLL overrides the bundled one)
   selftest.py    --self-test installation check
-  plugins/       plugin API (api.py), loading and running plugins (manager.py)
-    builtin/     the decoders, one self-contained package each:
-      pocsag/    receiver (bit clock, soft bits), framer (sync, slips), code (errors and erasures), text
-      cw/        Morse
-      dmr/       DMR receiver and codes
+  plugins/       plugin API (api.py), loading and running plugins (manager.py), test helpers (testing.py)
   gui/           PySide6 + pyqtgraph interface (main window, spectrum, picker, themes, view settings, plugins)
   tools/gen_iq.py  synthetic multi-channel FM/AM test-signal generator
+plugins/         the plugins that come with the program, one project each (code, README, tests/):
+  p25/           P25 trunking (control channel, grants, follow, DSD-FME voice)
+  pocsag/        receiver (bit clock, soft bits), framer (sync, slips), code (errors and erasures), text
+  dmr/ cw/ acars/ adsb/ ais/ aprs/ atis/ dsc/ flex/ ism/ rds/ tones/ …
 packaging/       PyInstaller spec, launcher, icon, Windows build script
 ```
 
 ## Troubleshooting
+
+**Reporting a problem:** *Help → Report a bug…* (Ctrl+Shift+B) saves your
+description, a screenshot, the logs and the settings (without passwords, tokens
+or e-mail addresses) in one folder; attach its REPORT.md and screenshot.png, or
+its .zip, to a GitHub issue or a chat with Claude.
 
 | Symptom | Fix |
 |---|---|

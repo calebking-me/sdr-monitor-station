@@ -422,6 +422,7 @@ class RadioConfig:
     soapy_rate: float = 0.0               # SoapySDR sample rate (0 = the sample rate above)
     role: str = "channels"                # extra receivers: "channels" (share the channel list) or
     #                                       "voice" (retune to follow trunked voice calls)
+    enabled: bool = True                  # extra receivers: off = not used (kept configured)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], warnings: Optional[list[str]] = None) -> "RadioConfig":
@@ -461,6 +462,7 @@ class RadioConfig:
         rc.soapy_rate = fx.num(d.get("soapy_rate", 0.0), 0.0, 0.0, 61.44e6, "SoapySDR sample rate")
         role = str(d.get("role", "channels"))
         rc.role = role if role in RECEIVER_ROLES else "channels"
+        rc.enabled = fx.boolean(d.get("enabled", True), True, "receiver enabled")
         return rc
 
 
@@ -628,11 +630,12 @@ class AppConfig:
         ids = self.active_ids()
         return list(self.channels) if ids is None else [c for c in self.channels if c.id in ids]
 
-    def monitored_channels(self) -> list[ChannelConfig]:
-        """Channels that are received right now: enabled, not locked out, and in the active list."""
+    def monitored_channels(self, all_receivers: bool = False) -> list[ChannelConfig]:
+        """Channels that are received right now: enabled, not locked out, and in the active list (of this
+        receiver only, unless all_receivers)."""
         ids = self.active_ids()
         out = self.session_lockouts
-        if self.receiver_filter is not None:
+        if self.receiver_filter is not None and not all_receivers:
             ids = self.receiver_filter if ids is None else ids & self.receiver_filter
         return [c for c in self.channels if c.enabled and not c.lockout and c.id not in out
                 and (ids is None or c.id in ids)]

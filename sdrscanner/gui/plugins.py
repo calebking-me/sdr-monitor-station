@@ -432,7 +432,7 @@ class PluginsDialog(QDialog):
         folder = QPushButton("Open plugin folder")
         folder.clicked.connect(open_folder)
         self.reload_btn = QPushButton("Reload")
-        self.reload_btn.setToolTip("Load the plugin's file again after you edited it")
+        self.reload_btn.setToolTip("Load the plugin's files again after you edited them")
         self.reload_btn.clicked.connect(self.reload_selected)
         self.isolate_btn = QPushButton("Run in its own process")
         self.isolate_btn.setCheckable(True)
@@ -488,7 +488,10 @@ class PluginsDialog(QDialog):
             self.table.setItem(r, 0, on)
             self.table.setItem(r, 1, QTableWidgetItem(lp.name))
             self.table.setItem(r, 2, QTableWidgetItem(str(lp.cls.version)))
-            self.table.setItem(r, 3, QTableWidgetItem("built-in" if lp.builtin else lp.source))
+            src = QTableWidgetItem("built-in" if lp.builtin else lp.source)
+            if lp.from_folder:
+                src.setToolTip(lp.source)
+            self.table.setItem(r, 3, src)
             status = lp.error or ("on" if lp.enabled else "off")
             if lp.enabled and lp.dropped:
                 status += f" ({lp.dropped} blocks skipped: too slow)"
@@ -515,9 +518,8 @@ class PluginsDialog(QDialog):
             self.reload_btn.setEnabled(False)
             self.isolate_btn.setEnabled(False)
             return
-        own = not lp.builtin and not lp.source.startswith("package ")
-        self.reload_btn.setEnabled(own)
-        self.isolate_btn.setEnabled(own)
+        self.reload_btn.setEnabled(lp.from_folder)
+        self.isolate_btn.setEnabled(lp.from_folder and not lp.builtin)
         self.isolate_btn.setChecked(self.manager.store.isolated(lp.id))
         cls = lp.cls
         modes = ", ".join(cls.modes)
@@ -525,7 +527,9 @@ class PluginsDialog(QDialog):
         self.about.setText(f"<b>{html.escape(cls.name)}</b> {html.escape(str(cls.version))}{by}<br>"
                            f"{html.escape(cls.description)}<br>"
                            f"<span style='color:{theme.tokens()['muted']}'>Works on {html.escape(modes)} "
-                           f"channels.</span>" + self._permissions_html(cls))
+                           f"channels.</span>" + self._permissions_html(cls)
+                           + (f"<br><span style='color:{theme.tokens()['muted']}'>Files: "
+                              f"{html.escape(lp.source)}</span>" if lp.from_folder else ""))
         self.settings_btn.setEnabled(bool(cls.settings))
 
     @staticmethod

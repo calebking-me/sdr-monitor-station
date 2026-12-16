@@ -16,11 +16,30 @@ from ..config import (
 from ..sources import inspect_iq_file, list_rtlsdr_devices
 
 
+def format_bytes(n: float) -> str:
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "bytes" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def usage_text(directory) -> str:
+    """How much the recordings folder holds: this program's recordings, and other files it never deletes."""
+    from ..activity import recordings_usage
+    used, count, other = recordings_usage(directory)
+    text = f"Recordings now: {format_bytes(used)} in {count:,} file{'s' if count != 1 else ''}"
+    if other:
+        text += f"; other files (IQ recordings, your own): {format_bytes(other)}, never deleted"
+    return text
+
+
 class SettingsDialog(QDialog):
-    def __init__(self, cfg: AppConfig, parent=None):
+    def __init__(self, cfg: AppConfig, parent=None, prefs=None):
         super().__init__(parent)
         self.setWindowTitle("Radio settings")
         self.cfg = cfg
+        self.prefs = prefs                  # per-user preferences: the storage limit lives there
         r = cfg.radio
 
         self.source = QComboBox()
@@ -262,6 +281,21 @@ class SettingsDialog(QDialog):
         row.addWidget(self.rec_dir)
         row.addWidget(rd)
         f.addRow("Recordings folder", row)
+        self.limit = QDoubleSpinBox(decimals=1, minimum=0, maximum=100_000, singleStep=1.0, suffix=" GB")
+        self.limit.setSpecialValueText("no limit")
+        self.limit.setValue(prefs.retention_gb if prefs is not None else 0.0)
+        self.limit.setEnabled(prefs is not None)
+        self.limit.setToolTip("When the recordings pass this size, the oldest are deleted until they fit. "
+                              "Only transmission recordings this program made, directly in the folder, are "
+                              "ever deleted (never IQ recordings, sub-folders or other files, nor a recording "
+                              "less than two minutes old). Kept in your own settings, not in profiles.")
+        f.addRow("Storage limit", self.limit)
+        self.usage = QLabel("")
+        self.usage.setWordWrap(True)
+        self.usage.setTextFormat(Qt.PlainText)
+        f.addRow("", self.usage)
+        self.rec_dir.editingFinished.connect(self._show_usage)
+        self._show_usage()
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
@@ -331,6 +365,13 @@ class SettingsDialog(QDialog):
         d = QFileDialog.getExistingDirectory(self, "Recordings folder", self.rec_dir.text())
         if d:
             self.rec_dir.setText(d)
+            self._show_usage()
+
+    def _show_usage(self) -> None:
+        from pathlib import Path
+        folder = Path(self.rec_dir.text().strip()) if self.rec_dir.text().strip() else \
+            AppConfig(recordings_dir="").effective_recordings_dir()
+        self.usage.setText(usage_text(folder) if folder.is_dir() else "The folder doesn't exist yet")
 
     def apply(self) -> bool:
         """Write the dialog values back. Returns True if a restart is needed."""
@@ -359,6 +400,8 @@ class SettingsDialog(QDialog):
         r.auto_center = self.auto_center.isChecked()
         r.manual_center = self.manual_center.value() * 1e6
         self.cfg.recordings_dir = self.rec_dir.text().strip()
+        if self.prefs is not None:
+            self.prefs.retention_gb = self.limit.value()
         self.cfg.priority_duck_db = self.duck.value()
         self.cfg.alert_popup = self.alert_popup.isChecked()
         self.cfg.alert_sound = self.alert_sound.isChecked()

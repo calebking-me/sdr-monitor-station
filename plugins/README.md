@@ -1,33 +1,42 @@
 # Plugins folder
 
-SDR Scanner loads decoder/feature plugins from here, in addition to the
-per-user plugin folder (*Plugins → Open plugin folder*) and any folders listed
-in the `SDRSCANNER_PLUGIN_PATH` environment variable.
+The plugins that come with SDR Scanner live here, **one folder each**
+(`p25/`, `pocsag/`, `dmr/`, …). Each folder is a self-contained project:
 
-Because this folder sits next to the program, it is the convenient place to keep
-third-party plugins that you track as **separate git repositories**: each plugin
-is either a single `.py` file or a folder (a Python package with an
-`__init__.py`), so you can simply
+- the plugin itself, a Python package (`__init__.py` and its modules) that
+  imports nothing of the program but the public plugin API
+  (`sdrscanner.plugins`);
+- its own `README.md` (what it does, its settings, how to develop it);
+- its own `tests/` (`python -m pytest plugins/<name>` runs them).
+
+So each plugin can be **its own git repository**: keep (or clone) the repository
+as a folder here, and the program loads it:
 
 ```bash
 cd plugins
-git clone https://example.com/you/sdrscanner-myplugin.git myplugin
+git clone https://example.com/you/sdrscanner-p25.git p25
 ```
 
-and restart the scanner. The folder name has no meaning to the program; the
-plugin's `id` (inside the code) is what must be unique.
+The folder name has no meaning to the program; the plugin's `id` (inside the
+code) is what must be unique.
 
 ## What gets loaded
 
-- `*.py` files directly in a plugin folder.
 - Sub-folders that contain an `__init__.py` (a Python package). Folders whose
-  name starts with `.` or `_` are skipped.
+  name starts with `.` or `_` are skipped, and so is each plugin's `tests/`.
+- `*.py` files directly in this folder.
 - This `README.md` and any other non-Python files are ignored.
 
-A plugin should import only from `sdrscanner.plugins` (the stable plugin API),
-which lets it be developed and distributed on its own. See the **Writing
-plugins** section of the main `README.md`, and the built-in plugins under
-`sdrscanner/plugins/builtin/` for complete examples.
+Plugins in this folder are part of the program: they are on by default. Your
+own plugins can also go in the per-user plugin folder (*Plugins → Open plugin
+folder*) or any folder listed in the `SDRSCANNER_PLUGIN_PATH` environment
+variable; those start turned off. After editing a plugin, *Plugins → Plugins…
+→ Reload* runs the new version without restarting.
+
+The Windows download ships these plugins in `_internal\plugins\` inside the
+program's folder.
+
+See the **Writing plugins** section of the main `README.md`.
 
 > Plugins run with the same privileges as the program itself. Only add plugins
 > you trust.

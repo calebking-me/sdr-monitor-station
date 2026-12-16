@@ -304,51 +304,42 @@ def test_streams_are_not_part_of_profiles():
 
 # ---------------------------------------------------------------------------- transcription (#38)
 
-def test_transcription_with_a_stand_in_recogniser():
-    from plugin_helpers import FakeHost, feed
-    from sdrscanner.plugins.builtin.transcribe import TranscribePlugin
-    calls = []
 
-    def factory(name, model, lang):
-        def rec(audio):
-            calls.append(len(audio))
-            return "engine fire on main street"
-        return rec
-    TranscribePlugin.engine_factory = factory
-    TranscribePlugin.synchronous = True
+def test_live_gain_silences_the_speakers_only(monkeypatch, tmp_path):
+    """While the Activity log plays a recording, live audio is silent at the speakers, but recordings and the
+    instant-replay buffer still get it at full level."""
+    class Capture(_Audio):
+        mixes = []
+
+        def __init__(self, *a):
+            self.enabled = True
+
+        def write(self, key, mix):
+            Capture.mixes.append(float(np.abs(mix).max()))
+    monkeypatch.setattr(engine_mod, "AudioManager", Capture)
+    src = SimulatedSource([SimTransmitter(152.0e6, -40, bursts=[(0.5, 8.0)])], realtime=False, noise_db=-80)
+    monkeypatch.setattr(engine_mod, "make_source", lambda cfg: src)
+    cfg = AppConfig(channels=[ChannelConfig(name="Fire", frequency=152.0e6, squelch_db=-70, record=True,
+                                            hold_time=0.0)], recordings_dir=str(tmp_path))
+    eng = Engine(cfg)
+    eng.shared_audio.gain = 0.0
+    eng.start()
+    events = []
     try:
-        host = FakeHost(TranscribePlugin, keywords="fire, mayday", min_seconds=0.5)
-        p = TranscribePlugin(host)
-        t = np.arange(48_000 * 2) / 48_000
-        x = (0.3 * np.sin(2 * np.pi * 300 * t)).astype(np.float32)
-        feed(p, np.concatenate((x, np.zeros(9600, dtype=np.float32))), name="Fire", squelch=lambda i: i < len(x))
-        short = (0.3 * np.sin(2 * np.pi * 300 * t[:4800])).astype(np.float32)
-        feed(p, np.concatenate((short, np.zeros(9600, dtype=np.float32))), cid="c2", name="Short",
-             squelch=lambda i: i < len(short))
+        end = time.time() + 40
+        while time.time() < end and src.stream_time < 4.0:
+            time.sleep(0.05)
+            events += eng.poll().events
+        silent = list(Capture.mixes)
+        eng.shared_audio.gain = 1.0
+        n = len(Capture.mixes)
+        while time.time() < end and src.stream_time < 6.0:
+            time.sleep(0.05)
+        loud = Capture.mixes[n + 5:]
     finally:
-        TranscribePlugin.engine_factory = None
-        TranscribePlugin.synchronous = False
-    (row,) = host.final()
-    assert row["text"] == "engine fire on main street" and row["alert"] and row["channel"] == "Fire"
-    assert host.alerts and "fire" in host.alerts[0].lower()
-    assert len(calls) == 1                                        # the 0.1 s one was too short
-
-
-def test_transcription_without_a_recogniser_explains_once():
-    from plugin_helpers import FakeHost, feed
-    from sdrscanner.plugins.builtin.transcribe import TranscribePlugin
-
-    def factory(name, model, lang):
-        raise ImportError(name)
-    TranscribePlugin.engine_factory = factory
-    TranscribePlugin.synchronous = True
-    try:
-        host = FakeHost(TranscribePlugin)
-        p = TranscribePlugin(host)
-        x = np.full(48_000 * 2, 0.2, dtype=np.float32)
-        for k in range(3):
-            feed(p, np.concatenate((x, np.zeros(9600, dtype=np.float32))), cid=f"c{k}", squelch=lambda i: i < len(x))
-    finally:
-        TranscribePlugin.engine_factory = None
-        TranscribePlugin.synchronous = False
-    assert host.final() == [] and len(host.messages) == 1 and "pip install faster-whisper" in host.messages[0]
+        eng.stop()
+    events += eng.poll().events
+    assert silent and max(silent) == 0.0 and loud and max(loud) > 0.01
+    cid = cfg.channels[0].id
+    assert np.abs(eng.replay.take(cid, 3.0)[1]).max() > 0.01
+    assert [e for e in events if e.recording and Path(e.recording).stat().st_size > 10_000]
