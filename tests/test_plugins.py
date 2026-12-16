@@ -444,3 +444,29 @@ def test_blocks_carry_the_discriminator_scale_of_the_channel(manager):
         block_feed(pm, cfg)
     assert pm.wait_idle("level_meter")
     assert sorted(r["dev"] for r in pm.take_records("level_meter")) == [2500.0, 5000.0]
+
+
+def test_what_was_queued_before_a_stop_is_still_handled(manager):
+    """Stopping the plugins (closing the program, a receiver stopping) dropped whatever was still queued,
+    such as a channel's end, so a plugin could miss finishing its last transmission (e.g. logging a call)."""
+    class Slow(Plugin):
+        id = "slowend"
+        name = "Slow end"
+        api_version = 3
+        seen: list = []
+
+        def process(self, block):
+            time.sleep(0.01)
+            Slow.seen.append("block")
+
+        def channel_removed(self, cid):
+            Slow.seen.append(("removed", cid))
+
+    pm = manager(builtins=[Slow])
+    assert pm.get("slowend").enabled
+    cfg = ChannelConfig(name="A", frequency=150e6, decoders=["slowend"])
+    for _ in range(20):
+        pm.feed(cfg, None, np.zeros(2640, np.float32), 0.0, -40.0, True)
+    pm.channels_now(set())
+    pm.shutdown()                                     # straight away, with blocks still queued
+    assert Slow.seen.count("block") == 20 and Slow.seen[-1] == ("removed", cfg.id)
