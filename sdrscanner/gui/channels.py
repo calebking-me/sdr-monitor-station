@@ -27,7 +27,7 @@ from ..config import (
     ChannelConfig, ChannelGroup, clean_color, clean_decoders, clean_text,
 )
 from ..engine import ChannelStatus
-from . import theme
+from . import appearance, theme
 from .widgets import Led, SignalMeter
 
 DRAG_MIME = "application/x-sdrscanner-channels"
@@ -124,15 +124,18 @@ class ChannelStrip(QFrame):
         if compact:
             self.meter.setMinimumWidth(90)
         self.tone = QLabel()
+        self.tone.setObjectName("readout")
         self.tone.setTextFormat(Qt.PlainText)
         self.tone.setMinimumWidth(86)
         self.heard = QLabel()
+        self.heard.setObjectName("readout")
         self.heard.setTextFormat(Qt.PlainText)
         self.heard.setMinimumWidth(120 if not compact else 0)
 
         self.squelch = _slider(-110, 0, int(cfg.squelch_db), 90 if compact else 110)
         self.squelch.setToolTip("Squelch level (dBFS)")
         self.squelch_lbl = QLabel()
+        self.squelch_lbl.setObjectName("readout")
         self.squelch_lbl.setFixedWidth(46)
         self.auto_btn = QToolButton(text="Auto")
         self.fine = fine_tune_box(cfg.fine_tune_hz)
@@ -143,6 +146,7 @@ class ChannelStrip(QFrame):
         self.pan = _slider(-100, 100, int(cfg.pan * 100), 80)
         self.pan.setToolTip("Left / right fade (double-click to centre)")
         self.pan_lbl = QLabel()
+        self.pan_lbl.setObjectName("readout")
         self.pan_lbl.setFixedWidth(46)
         self.mute = QToolButton(text="M", checkable=True)
         self.mute.setToolTip("Mute")
@@ -248,7 +252,9 @@ class ChannelStrip(QFrame):
             badges += f" <span style='color:{t['good']}'>⌁ {html.escape(decoders)}</span>"
         summary = html.escape(channel_summary(c))
         sep = " " if self.compact else "<br>"
-        self.name.setText(f"<b>{name}</b>{badges}{sep}<span style='color:{t['muted']}'>{summary}</span>")
+        nf, numf = appearance.font_css("names"), appearance.font_css("numbers")
+        self.name.setText(f"<b style=\"{nf}\">{name}</b>{badges}{sep}"
+                          f"<span style=\"color:{t['muted']};{numf}\">{summary}</span>")
         # Screen readers: the strip and its meter are named after the channel (#48).
         self.setAccessibleName(f"Channel {self.cfg.name}")
         self.meter.setAccessibleName(f"{self.cfg.name} signal level")

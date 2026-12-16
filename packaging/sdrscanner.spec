@@ -19,7 +19,9 @@ IS_WIN = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
 
 datas = [(os.path.join(ROOT, "sdrscanner", "gui", "icon.png"), "sdrscanner/gui"),
-         (os.path.join(ROOT, "sdrscanner", "i18n"), "sdrscanner/i18n")]
+         (os.path.join(ROOT, "sdrscanner", "i18n"), "sdrscanner/i18n"),
+         # Fonts of the appearances (View > Appearance), with their licences.
+         (os.path.join(ROOT, "sdrscanner", "gui", "fonts"), "sdrscanner/gui/fonts")]
 binaries = []
 
 # librtlsdr shipped by pyrtlsdrlib (statically linked against libusb on Windows).

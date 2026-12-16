@@ -50,10 +50,16 @@ def color(token: str) -> QColor:
     return QColor(THEMES[_current][token])
 
 
+def is_light() -> bool:
+    """The current theme has a light background (an appearance's own theme too)."""
+    c = QColor(THEMES[_current]["base"])
+    return 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue() > 150
+
+
 def channel_text_color(hex_color: str) -> QColor:
     """Channel colour made readable as text on the current background."""
     c = QColor(hex_color or "#888888")
-    if _current == "light":
+    if is_light():
         c = c.darker(170)
     return c
 

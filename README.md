@@ -80,6 +80,17 @@ steps between sets of channels and stops wherever something is heard.
 - **Update check.** Optionally checks GitHub for a newer release at start-up
   (off with one click; nothing about you or your computer is sent).
 
+### New in 0.9.4
+
+- **Appearances** (*View → Appearance*): five new looks besides the **Original**,
+  each restyling every part of the program (menus, toolbar, tabs, buttons,
+  fields, sliders, tables, scrollbars, channel rows, spectrum, waterfall, meters
+  and timeline): **Tidepool**, **Meadow Morning**, **Mission Control**,
+  **Midnight Mica** and **Sunset Arcade**.
+- **Fonts** (*View → Fonts…*): choose the font and size of each kind of text:
+  the interface, channel names, numbers and readouts, and logs and decoder text.
+  The fonts the appearances use come with the program.
+
 ### New in 0.9.3
 
 - **ADS-B preset** (Channels > Add from preset): a muted 1090 MHz channel with the
@@ -480,13 +491,15 @@ spreadsheet.
 
 | View menu | What it does |
 |---|---|
-| Theme | Dark or light |
+| Appearance | The look of the whole program: colours, shapes and fonts of every control, the spectrum, waterfall, meters and timeline. **Original** (the classic look, with its themes), **Tidepool** (dark teal, tonal surfaces, pill-shaped controls), **Meadow Morning** (light and calm, flat header bar, forest green), **Mission Control** (crisp white panels under a navy bar), **Midnight Mica** (layered charcoal, thin outlines, sky-blue underlines), **Sunset Arcade** (plum and tangerine, chunky controls, monospaced readouts) |
+| Fonts… | A font and size for each kind of text: the interface, channel names, numbers and readouts (frequencies, levels, status bar), and logs and decoder text. *Appearance's own* follows the appearance; Inter, Inter Display, JetBrains Mono, Carlito and DejaVu come with the program |
+| Theme (Original appearance) | Dark, light or high contrast (picking one switches back to the Original appearance) |
 | Layout | Spectrum above the channels, or side by side (good for wide screens) |
 | Show spectrum / waterfall / channel panel / toolbars / status bar | Hide what you don't need (one panel always stays visible) |
 | Streamlined view (Ctrl+M) | Hides the menu bar, toolbars and panel tabs for a clean second-monitor display |
 | Compact channel strips | One line per channel, for long lists such as the 40 CB channels |
 | Channel labels | Names on the spectrum for all channels, active channels only, or none |
-| Waterfall colours | Inferno, magma, plasma, viridis, cividis, turbo, grayscale |
+| Waterfall colours | The appearance's own, inferno, magma, plasma, viridis, cividis, turbo, grayscale |
 | Peak hold | Slowly decaying maximum trace on the spectrum |
 | Zoom to channels (Ctrl+=) / Show full band (Ctrl+0) | The mouse wheel zooms and dragging pans too |
 | Window mode | **Normal**, **Borderless** (Ctrl+B) or **Full screen** (F11; Esc leaves) |

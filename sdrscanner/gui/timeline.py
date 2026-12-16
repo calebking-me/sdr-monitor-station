@@ -86,7 +86,7 @@ class ActivityTimeline(QWidget):
             if end_t < t0:
                 continue
             x1, x2 = tx(max(start, t0)), tx(end_t)
-            col = theme.channel_text_color(self._channels[i].color) if theme.name() == "light" \
+            col = theme.channel_text_color(self._channels[i].color) if theme.is_light() \
                 else QColor(self._channels[i].color or "#4fc3f7")
             if end is None:
                 col = col.lighter(130)

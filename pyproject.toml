@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sdrscanner"
-version = "0.9.3"
+version = "0.9.4"
 description = "Multi-channel FM voice scanner for RTL-SDR"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -29,7 +29,7 @@ sdrscanner = "sdrscanner.__main__:main"
 include = ["sdrscanner*"]
 
 [tool.setuptools.package-data]
-"sdrscanner.gui" = ["icon.png"]
+"sdrscanner.gui" = ["icon.png", "fonts/*"]
 
 [tool.pytest.ini_options]
 # The program's tests, and each plugin's own (plugins/<name>/tests).

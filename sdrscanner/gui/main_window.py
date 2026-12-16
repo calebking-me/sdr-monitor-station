@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QByteArray, QEvent, QPoint, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QFont, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout, QHeaderView,
     QInputDialog,
@@ -31,7 +31,7 @@ from ..engine import LISTEN_ID, Engine
 from ..planner import plan_center, plan_scan
 from ..plugins.api import WORD_WRAP
 from ..plugins.manager import PluginManager, PluginStore, plugin_search_dirs, user_plugin_dir
-from . import theme
+from . import appearance, theme
 from .bulk import BulkEditDialog
 from .channels import ChannelDialog, ChannelList, ChannelStrip, fine_tune_box
 from .lists import ListsDialog
@@ -368,7 +368,17 @@ class MainWindow(QMainWindow):
             m.addAction(a)
 
         m = mb.addMenu("&View")
-        sub = m.addMenu("Theme")
+        sub = m.addMenu("Appearance")
+        self.appearance_group = QActionGroup(self)
+        self.appearance_actions = {}
+        for key, info in appearance.APPEARANCES.items():
+            a = A(info["label"], checkable=True, tip=info["blurb"])
+            a.triggered.connect(lambda _=False, k=key: self.set_appearance(k))
+            self.appearance_group.addAction(a)
+            sub.addAction(a)
+            self.appearance_actions[key] = a
+        m.addAction(A("Fonts…", self.open_fonts, tip="Choose the font of each kind of text"))
+        sub = m.addMenu("Theme (Original appearance)")
         self.theme_group = QActionGroup(self)
         self.theme_actions = {}
         for key, label in (("dark", "Dark"), ("light", "Light"), ("contrast", "High contrast")):
@@ -633,14 +643,10 @@ class MainWindow(QMainWindow):
     def _apply_view(self, initial: bool = False) -> None:
         v = self.view
         self.theme_actions[v.theme].setChecked(True)
+        self.appearance_actions[v.appearance].setChecked(True)
         pct = min(self.scale_actions, key=lambda k: abs(k / 100 - v.text_scale))
         self.scale_actions[pct].setChecked(True)
-        app = QApplication.instance()
-        if not hasattr(self, "_base_point_size"):
-            self._base_point_size = app.font().pointSizeF()
-        f = app.font()
-        f.setPointSizeF(self._base_point_size * v.text_scale)
-        app.setFont(f)
+        self._apply_look()
         self.act_smeter.blockSignals(True)
         self.act_smeter.setChecked(v.smeter)
         self.act_smeter.blockSignals(False)
@@ -670,7 +676,10 @@ class MainWindow(QMainWindow):
         self.tabs.tabBar().setVisible(not v.streamlined)
         self.statusBar().setVisible(v.show_statusbar)
         self._update_app_filter()
-        self.spectrum.set_colormap(v.colormap)
+        if v.colormap == "appearance":
+            self.spectrum.set_colormap_stops(appearance.APPEARANCES[v.appearance].get("waterfall"))
+        else:
+            self.spectrum.set_colormap(v.colormap)
         self.spectrum.set_options(v.averaging, v.waterfall_speed, v.auto_levels, v.level_min,
                                   v.level_max, v.peak_hold, v.channel_labels)
         for e in self.pool.engines:                     # every receiver's spectrum and waterfall
@@ -776,9 +785,49 @@ class MainWindow(QMainWindow):
             self._listen_cfg = ChannelConfig(name="Listen", frequency=b[0], mode=b[2])
         self.listen_at(b[0])
 
-    def set_theme(self, name: str) -> None:
+    def _apply_look(self) -> None:
+        """Appearance, theme and fonts: the palette, the style sheet and every kind of text's font."""
+        v = self.view
+        app = QApplication.instance()
+        if not hasattr(self, "_base_font"):
+            appearance.load_fonts()
+            self._base_font = QFont(app.font())
+            self._base_point_size = self._base_font.pointSizeF()
+        theme.apply(app, v.theme if v.appearance == "original" else v.appearance)
+        point = self._base_font.pointSizeF() * v.text_scale
+        fonts = appearance.effective_fonts(v.appearance, v.fonts)
+        appearance.set_current(fonts, point)
+        f = QFont(self._base_font)
+        fam, scale = fonts["ui"]
+        if fam:
+            f.setFamily(fam)
+        f.setPointSizeF(point * scale)
+        app.setFont(f)
+        sheet = appearance.style_sheet(v.appearance) + appearance.font_style_sheet(fonts, point)
+        if app.styleSheet() != sheet:                   # re-styling every widget is slow: only on a change
+            app.setStyleSheet(sheet)
+        self.timeline.setFont(appearance.font_for("names", f))
+
+    def set_appearance(self, key: str) -> None:
+        """A whole new look; the waterfall takes the appearance's own colours."""
+        if key not in appearance.APPEARANCES:
+            return
+        self.view.appearance = key
+        self.view.colormap = "appearance"
+        self.set_theme(self.view.theme, keep_appearance=True)
+
+    def open_fonts(self) -> None:
+        from .fontsdialog import FontsDialog
+        dlg = FontsDialog(self.view.appearance, self.view.fonts, self)
+        if dlg.exec():
+            self.view.fonts = dlg.result_fonts()
+            self.set_theme(self.view.theme, keep_appearance=True)
+
+    def set_theme(self, name: str, keep_appearance: bool = False) -> None:
         self.view.theme = name
-        theme.apply(QApplication.instance(), name)
+        if not keep_appearance:
+            self.view.appearance = "original"          # the themes are the Original appearance's
+        self._apply_look()
         self.spectrum.apply_theme()
         self.spectrum.set_bookmarks(self.config.bookmarks)
         self.channel_list.refresh_all()

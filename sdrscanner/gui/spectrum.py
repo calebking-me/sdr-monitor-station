@@ -42,7 +42,7 @@ class ChannelBands(pg.GraphicsObject):
         if self._bands:
             self._xr = (min(b[0] for b in self._bands), max(b[1] for b in self._bands))
         # Colours and pens are made here, not in every paint (the spectrum repaints ~20 times a second).
-        light = theme.name() == "light"
+        light = theme.is_light()
         self._styles = []
         for lo, hi, color, active in self._bands:
             base = QColor(color)
@@ -193,6 +193,14 @@ class SpectrumView(QWidget):
         for m in self._markers.values():
             m["label"].setColor(theme.channel_text_color(m["color"]))
         self._refresh_bands()
+
+    def set_colormap_stops(self, stops) -> None:
+        """A waterfall colour scale from colours, lowest level first (None: the classic Inferno)."""
+        if not stops:
+            self.set_colormap("inferno")
+            return
+        import numpy as np
+        self.wf_img.setColorMap(pg.ColorMap(np.linspace(0.0, 1.0, len(stops)), list(stops)))
 
     def set_colormap(self, name: str) -> None:
         try:
