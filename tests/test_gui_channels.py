@@ -236,21 +236,25 @@ def test_alerts_learn_tone_temp_mute_and_heard(window, monkeypatch):
     assert win.log_table.item(1, 6).text() == "DCS 023N" and win.log_table.item(0, 6).text() == "CTCSS 100.0"
 
 
-def test_log_double_click_opens_recording(window, tmp_path, monkeypatch):
+def test_log_double_click_plays_recording_and_menu_opens_it_outside(window, tmp_path, monkeypatch):
     from sdrscanner.gui import main_window as mw
-    opened = []
+    opened, played = [], []
     monkeypatch.setattr(mw.QDesktopServices, "openUrl", lambda url: opened.append(url.toLocalFile()))
     rec = tmp_path / "x.wav"
     rec.write_bytes(b"RIFF")
     win = window()
+    monkeypatch.setattr(win.log_player, "play", lambda row=None: played.append(row) or True)
     t = time.time()
     win._add_event(ActivityEvent("id", "A", 1e8, t - 1, t, -40.0, None, str(rec)))
     win._log_double_clicked(0, 3)
+    assert played == [0] and not opened                        # plays inside the program
+    win._open_log_recording_outside(0)
     # Compare as paths: on Windows QUrl.toLocalFile() uses '/' separators.
     assert len(opened) == 1 and Path(opened[0]) == rec
     win._add_event(ActivityEvent("id", "A", 1e8, t - 1, t, -40.0, None, ""))
     win._log_double_clicked(0, 3)
-    assert len(opened) == 1
+    win._open_log_recording_outside(0)
+    assert played == [0] and len(opened) == 1
 
 
 def test_channel_dialog_dcs_and_lists(window):

@@ -42,7 +42,8 @@ class ListsDialog(QDialog):
 
         self.members = QListWidget()
         for c in config.channels:
-            item = QListWidgetItem(f"{c.name}  ({c.frequency / 1e6:.4f} MHz {c.mode})")
+            off = "" if c.enabled else "  — disabled"
+            item = QListWidgetItem(f"{c.name}  ({c.frequency / 1e6:.4f} MHz {c.mode}){off}")
             item.setData(Qt.UserRole, c.id)
             item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
             item.setCheckState(Qt.Unchecked)
@@ -51,6 +52,9 @@ class ListsDialog(QDialog):
         all_b, none_b = QPushButton("All"), QPushButton("None")
         all_b.clicked.connect(lambda: self._check_all(True))
         none_b.clicked.connect(lambda: self._check_all(False))
+        self.enabled_b = QPushButton("Add all enabled")
+        self.enabled_b.setToolTip("Add every enabled channel to this list (the ones already in it stay)")
+        self.enabled_b.clicked.connect(self.add_all_enabled)
         self.members_label = QLabel()
         self.members_label.setTextFormat(Qt.PlainText)
         right = QVBoxLayout()
@@ -59,6 +63,7 @@ class ListsDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(all_b)
         row.addWidget(none_b)
+        row.addWidget(self.enabled_b)
         row.addStretch(1)
         right.addLayout(row)
 
@@ -101,6 +106,7 @@ class ListsDialog(QDialog):
             item.setFlags((Qt.ItemIsUserCheckable | Qt.ItemIsEnabled) if g else Qt.NoItemFlags)
         self._updating = False
         self.members_label.setText(f"Channels in '{g.name}'" if g else "Create a list to choose its channels")
+        self.enabled_b.setEnabled(g is not None)
 
     def _member_changed(self, item) -> None:
         g = self._current()
@@ -116,6 +122,19 @@ class ListsDialog(QDialog):
     def _check_all(self, on: bool) -> None:
         for i in range(self.members.count()):
             self.members.item(i).setCheckState(Qt.Checked if on else Qt.Unchecked)
+
+    def add_all_enabled(self) -> int:
+        """Tick every enabled channel in the current list. Returns how many were added."""
+        if self._current() is None:
+            return 0
+        enabled = {c.id for c in self.config.channels if c.enabled}
+        added = 0
+        for i in range(self.members.count()):
+            item = self.members.item(i)
+            if item.data(Qt.UserRole) in enabled and item.checkState() != Qt.Checked:
+                item.setCheckState(Qt.Checked)
+                added += 1
+        return added
 
     def _ask_name(self, title: str, initial: str = "") -> str:
         text, ok = QInputDialog.getText(self, title, "List name:", text=initial)

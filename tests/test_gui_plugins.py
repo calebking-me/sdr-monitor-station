@@ -10,12 +10,12 @@ pytest.importorskip("PySide6.QtWidgets", reason="Qt libraries not available")
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from sdrscanner.plugins.builtin import BUILTIN_PLUGINS  # noqa: E402
-
-BUILTIN_IDS = {c.id for c in BUILTIN_PLUGINS}
 from sdrscanner.config import AppConfig, ChannelConfig  # noqa: E402
-from sdrscanner.plugins.builtin import PocsagPlugin  # noqa: E402
-from sdrscanner.plugins.manager import PluginManager, PluginStore  # noqa: E402
+from sdrscanner.plugins.manager import PluginManager, PluginStore, bundled_plugin_classes  # noqa: E402
+
+BUILTIN_PLUGINS = bundled_plugin_classes()
+BUILTIN_IDS = {c.id for c in BUILTIN_PLUGINS}
+PocsagPlugin = next(c for c in BUILTIN_PLUGINS if c.id == "pocsag")
 
 
 @pytest.fixture(scope="module")

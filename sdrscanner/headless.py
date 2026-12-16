@@ -67,7 +67,7 @@ def run(profile: Optional[str] = None, port: Optional[int] = None, allow_remote:
 
     def apply(action: str, args: dict) -> None:
         with lock:
-            apply_to_engine(engine, cfg, action, args)
+            apply_to_engine(engine, cfg, action, args, pool)
             if action == "channel":
                 pool.sync()
             elif action == "start":
@@ -76,6 +76,7 @@ def run(profile: Optional[str] = None, port: Optional[int] = None, allow_remote:
                 pool.stop()
 
     services = Services(engine, lambda: cfg, plugins, report=lambda t: print(t, flush=True), apply=apply)
+    services.extra_engines = lambda: list(pool.extra)
     services.open_log(Path(cfg.effective_recordings_dir()))
     if services.configure(prefs):
         stored = UserPrefs.load()             # save only the new token, not this run's port/remote overrides
@@ -105,10 +106,20 @@ def run(profile: Optional[str] = None, port: Optional[int] = None, allow_remote:
     engine.start()
     pool.start()
     end = time.time() + seconds if seconds > 0 else None
+    from .activity import RecordingsCleaner
+    cleaner = RecordingsCleaner()               # the recordings clean-up settings (age, storage limit)
+    clean_due = 0.0
     try:
         while not stop.is_set() and (end is None or time.time() < end):
             services.tick()
             router.tick()
+            if time.time() >= clean_due:
+                clean_due = time.time() + (300 if prefs.retention_gb > 0 else 3600)
+                cleaner.start(cfg.effective_recordings_dir(), prefs.retention_days, prefs.retention_gb)
+            for n, freed, _used, error in cleaner.take_results():
+                if error or n:
+                    print(f"Recording clean-up: {error}" if error else
+                          f"Recording clean-up: deleted {n} old recording(s), {freed / 1e6:.1f} MB", flush=True)
             for snap in [engine.poll()] + pool.poll_extra():
                 for line in snap.messages:
                     print(line, flush=True)

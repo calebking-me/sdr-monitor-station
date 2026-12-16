@@ -71,5 +71,5 @@ def test_adsb_preset():
     assert [c.frequency for c in chans] == [1_090_000_000]
     assert chans[0].decoders == ["adsb"] and chans[0].mute and chans[0].mode in ("AM", "FM")
     assert not any(c.mute for c in PRESETS_BY_KEY["air"].make_channels())
-    from sdrscanner.plugins.builtin.adsb import AdsbPlugin
-    assert chans[0].mode in AdsbPlugin.modes
+    from sdrscanner.plugins.testing import import_bundled
+    assert chans[0].mode in import_bundled("adsb").AdsbPlugin.modes

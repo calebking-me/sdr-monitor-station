@@ -19,6 +19,7 @@ import socket
 import struct
 import threading
 import time
+from collections import deque
 from typing import Callable, Optional
 
 import numpy as np
@@ -29,6 +30,7 @@ RATE = 48_000
 PACKET_S = 0.02
 QUEUE_BLOCKS = 200
 RECONNECT_S = 5.0
+SIDE_MAX = RATE                 # an extra receiver's audio kept for mixing in (1 s)
 
 
 def _decimate(x: np.ndarray, rate: int) -> np.ndarray:
@@ -88,21 +90,58 @@ class AudioStreamer:
         self.dropped = 0
         self.error = ""
         self._stop = threading.Event()
+        self._side: dict[str, deque] = {}             # extra receivers' audio waiting to be mixed in
+        self._side_n: dict[str, int] = {}
+        self._side_lock = threading.Lock()
         self._t = threading.Thread(target=self._run, name=f"stream-{cfg.kind}", daemon=True)
         self._t.start()
 
     def wants(self, channel_id: str) -> bool:
         return not self.cfg.channels or channel_id in self.cfg.channels
 
-    def push(self, mono48k: np.ndarray) -> None:
-        """Audio at 48 kHz from the DSP thread (never blocks)."""
+    def push(self, mono48k: np.ndarray, source: Optional[str] = None) -> None:
+        """Audio at 48 kHz from a DSP thread (never blocks).
+
+        The main receiver's audio (source None) sets the pace of the stream; an extra receiver's (source =
+        its name) waits here and is mixed into the main receiver's next blocks, so the stream carries the
+        channels of every dongle.
+        """
+        x = np.asarray(mono48k, dtype=np.float32)
+        if source is not None:
+            with self._side_lock:
+                q = self._side.setdefault(source, deque())
+                q.append(x)
+                n = self._side_n.get(source, 0) + len(x)
+                while n > SIDE_MAX and q:               # the main receiver isn't taking it: keep the latest
+                    n -= len(q.popleft())
+                self._side_n[source] = n
+            return
+        if self._side:
+            with self._side_lock:
+                for src, q in self._side.items():
+                    if not q:
+                        continue
+                    if x is mono48k or not x.flags.writeable:
+                        x = x.copy()
+                    got = 0
+                    while got < len(x) and q:
+                        a = q[0]
+                        k = min(len(x) - got, len(a))
+                        x[got:got + k] += a[:k]
+                        got += k
+                        if k == len(a):
+                            q.popleft()
+                        else:
+                            q[0] = a[k:]
+                    self._side_n[src] = max(0, self._side_n.get(src, 0) - got)
+            x = np.clip(x, -1.0, 1.0)
         try:
-            self.q.put_nowait(np.asarray(mono48k, dtype=np.float32))
+            self.q.put_nowait(x)
         except queue.Full:
             self.dropped += 1
             try:
                 self.q.get_nowait()
-                self.q.put_nowait(np.asarray(mono48k, dtype=np.float32))
+                self.q.put_nowait(x)
             except (queue.Empty, queue.Full):
                 pass
 

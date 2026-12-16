@@ -32,4 +32,5 @@ include = ["sdrscanner*"]
 "sdrscanner.gui" = ["icon.png"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+# The program's tests, and each plugin's own (plugins/<name>/tests).
+testpaths = ["tests", "plugins"]

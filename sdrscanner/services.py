@@ -26,6 +26,7 @@ class Services:
         self.apply = apply                         # (action, args) -> None, on the host thread
         self.datalog: Optional[DataLog] = None
         self.backend = QueuedBackend(positions=plugins.positions_snapshot if plugins is not None else None)
+        self.extra_engines: Callable[[], list] = lambda: []    # the extra receivers (set by the owner)
         self.metrics = Metrics(gauges_from(self.backend.snapshot))
         self.metrics.attach(engine.bus)
         self.notifier = Notifier(report)
@@ -76,7 +77,7 @@ class Services:
         if self.api is None:
             return
         try:
-            self.backend.set_snapshot(build_snapshot(self.engine, self.config_fn()))
+            self.backend.set_snapshot(build_snapshot(self.engine, self.config_fn(), self.extra_engines()))
         except Exception:
             pass
         for action, args in self.backend.take():
@@ -95,8 +96,9 @@ class Services:
             self.datalog = None
 
 
-def apply_to_engine(engine, config, action: str, args: dict) -> None:
-    """Remote controls for headless mode (the GUI routes them through its own actions instead)."""
+def apply_to_engine(engine, config, action: str, args: dict, pool=None) -> None:
+    """Remote controls for headless mode (the GUI routes them through its own actions instead). With the
+    receiver pool, listening uses whichever receiver's tuning covers the frequency."""
     from .config import ChannelConfig, DEFAULT_BANDWIDTH, guess_mode
     if action == "start":
         engine.start()
@@ -115,11 +117,16 @@ def apply_to_engine(engine, config, action: str, args: dict) -> None:
         engine.channels_changed()
     elif action == "listen":
         mode = args.get("mode") or guess_mode(args["frequency"])
-        engine.set_listen(ChannelConfig(name="Listen", frequency=args["frequency"], mode=mode,
+        target = (pool.engine_covering(args["frequency"]) if pool is not None else None) or engine
+        for e in (pool.engines if pool is not None else [engine]):
+            if e is not target:
+                e.set_listen(None)
+        target.set_listen(ChannelConfig(name="Listen", frequency=args["frequency"], mode=mode,
                                         bandwidth=DEFAULT_BANDWIDTH[mode], squelch_db=-150.0, hang_time=0.0,
                                         hold_time=0.0, deemphasis_us=750.0 if mode == "FM" else 0.0))
     elif action == "stop_listen":
-        engine.set_listen(None)
+        for e in (pool.engines if pool is not None else [engine]):
+            e.set_listen(None)
     elif action == "scan_step":
         engine.scan_step(args["step"])
     elif action == "scan_hold":

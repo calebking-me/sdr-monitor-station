@@ -6,6 +6,8 @@
 # SDRSCANNER_ONEFILE=1 for a single self-extracting .exe instead (slower to
 # start, more often flagged by antivirus). Works on Linux too (for testing).
 
+import ast
+import importlib.util
 import os
 import sys
 
@@ -34,6 +36,54 @@ try:
 except Exception as e:  # without it recordings fall back to WAV
     print(f"WARNING: libsndfile not bundled ({e})")
 
+# The plugins that come with the program: each folder of plugins/ ships as files (the program loads them
+# from there at run time, like plugins a user adds: see bundled_plugin_dir()), without their tests.
+PLUGINS = os.path.join(ROOT, "plugins")
+
+
+def _plugin_dirs():
+    for dirpath, dirnames, filenames in os.walk(PLUGINS):
+        dirnames[:] = sorted(d for d in dirnames if d not in ("__pycache__", "tests") and not d.startswith("."))
+        yield dirpath, filenames
+
+
+def _plugin_files():
+    return [(os.path.join(dirpath, f), os.path.relpath(dirpath, ROOT))
+            for dirpath, filenames in _plugin_dirs()
+            for f in sorted(filenames) if not f.endswith((".pyc", ".pyo")) and not f.startswith(".")]
+
+
+def _module_exists(name):
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError, AttributeError):
+        return False
+
+
+def _plugin_imports():
+    """What the bundled plugins import (PyInstaller can't see it: they are loaded from files). Modules that
+    aren't installed here are optional ones the plugins cope without."""
+    names = set()
+    for dirpath, filenames in _plugin_dirs():
+        for f in filenames:
+            if not f.endswith(".py"):
+                continue
+            try:
+                with open(os.path.join(dirpath, f), encoding="utf-8") as fh:
+                    tree = ast.parse(fh.read())
+            except (OSError, SyntaxError, UnicodeDecodeError):
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names.update(a.name for a in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                    names.add(node.module)
+                    names.update(f"{node.module}.{a.name}" for a in node.names)
+    return sorted(n for n in names if _module_exists(n))
+
+
+datas += _plugin_files()
+
 hiddenimports = [
     "rtlsdr", "rtlsdr.librtlsdr",
     "pyrtlsdrlib", "pyrtlsdrlib.lib", "pyrtlsdrlib.lib.custom_build", "pyrtlsdrlib.platform",
@@ -41,9 +91,10 @@ hiddenimports = [
     "sdrscanner.tools.gen_iq", "sdrscanner.tools.sim_source",     # used by --self-test
     "sdrscanner.update",                                          # loaded lazily by the update check
     "soundfile", "_soundfile_data",
-    # Every module of the program, including the built-in decoder plugins (loaded when the program starts)
-    # and the parts imported lazily (web API, alerts, sources, trunking...).
+    # Every module of the program, including the parts imported lazily (web API, alerts, sources,
+    # trunking...), and everything the bundled plugins use.
     *[m for m in collect_submodules("sdrscanner") if ".tests" not in m],
+    *_plugin_imports(),
     # Standard library modules the program itself doesn't use but users' plugins (.py files in the
     # plugin folder) may want: saving, databases, network alerts, e-mail.
     "json", "csv", "sqlite3", "wave", "statistics", "zipfile", "xml.etree.ElementTree", "logging",

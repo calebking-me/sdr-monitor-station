@@ -10,11 +10,14 @@ import pytest
 import sdrscanner.engine as engine_mod
 from sdrscanner.config import AppConfig, ChannelConfig
 from sdrscanner.engine import Engine
-from sdrscanner.plugins.builtin.dmr import codec as C
-from sdrscanner.plugins.builtin.cw import morse_audio
-from sdrscanner.plugins.builtin.pocsag import encode, fsk
 from sdrscanner.plugins.manager import PluginManager, PluginStore
+from sdrscanner.plugins.testing import import_bundled
 from sdrscanner.tools.sim_source import SimTransmitter, SimulatedSource
+
+# Signal makers of the plugins that come with the program (plugins/<name>).
+C = import_bundled("dmr").codec
+morse_audio = import_bundled("cw").morse_audio
+encode, fsk = import_bundled("pocsag").encode, import_bundled("pocsag").fsk
 
 
 class CaptureAudio:
@@ -194,7 +197,8 @@ def test_master_mute_and_volume_reach_extra_receivers_while_running(monkeypatch)
 
 
 def test_adsb_preset_decodes_aircraft_in_the_receiver(monkeypatch):
-    from sdrscanner.plugins.builtin.adsb.modes import encode_ident, encode_position, modulate
+    import_bundled("adsb")
+    from adsb.modes import encode_ident, encode_position, modulate
     from sdrscanner.presets import PRESETS_BY_KEY
     from sdrscanner.sources import IQSource
 
@@ -252,3 +256,99 @@ def test_adsb_preset_decodes_aircraft_in_the_receiver(monkeypatch):
         pm.shutdown()
     hit = [r for r in rows if r.get("callsign") == "PRESET1"]
     assert hit and str(hit[-1].get("position", "")).startswith("36.1")
+
+
+def _extra_receiver_level(monkeypatch, cfg_changes, during=None):
+    """Run only the extra receiver (channel 'far' at 460 MHz) and return its loudest output before and after
+    `cfg_changes(cfg, main)` is applied; `during(main)` is called while measuring the second level."""
+    from sdrscanner.config import RadioConfig
+    from sdrscanner.receivers import ReceiverPool
+    monkeypatch.setattr(engine_mod, "AudioManager", CaptureAudio)
+    CaptureAudio.instances = []
+    near = ChannelConfig(name="near", frequency=151.0e6, squelch_db=-60)
+    far = ChannelConfig(name="far", frequency=460.0e6, squelch_db=-60)
+    far2 = ChannelConfig(name="far2", frequency=460.1e6, squelch_db=-60)     # the extra takes the busier band
+    cfg = AppConfig(channels=[near, far, far2])
+    cfg.receivers = [RadioConfig(device_index=1, auto_center=True)]
+    main = Engine(cfg)
+    pool = ReceiverPool(main, cfg)
+    pool.sync()
+    extra = pool.extra[0]
+    assert extra.config.receiver_filter == {far.id, far2.id} and cfg.receiver_filter == {near.id}
+    src = SimulatedSource([SimTransmitter(460.0e6, -35, bursts=[(0.0, 30.0)])], realtime=True, noise_db=-75)
+    extra.source_factory = lambda c: src
+    extra.start()
+    try:
+        def level(after, active=False):
+            end = time.time() + 15
+            while time.time() < end and src.stream_time < after:
+                if active and during is not None:
+                    during(main)
+                time.sleep(0.05)
+            audio = [a for a in CaptureAudio.instances if a.mixes]
+            return float(np.abs(np.concatenate(audio[-1].mixes[-5:])).max())
+        before = level(1.0)
+        cfg_changes(cfg, main)
+        extra.channels_changed()
+        time.sleep(0.4)
+        after = level(src.stream_time + 0.8, active=True)
+    finally:
+        extra.stop()
+    return before, after
+
+
+def test_solo_on_one_dongle_silences_the_others(monkeypatch):
+    """Solo on a channel of the main receiver only silenced that receiver's other channels: a second
+    dongle's channels kept playing."""
+    def solo_near(cfg, main):
+        cfg.channels[0].solo = True
+    before, after = _extra_receiver_level(monkeypatch, solo_near)
+    assert before > 0.01 and after == 0.0
+
+
+def test_priority_on_one_dongle_ducks_the_others(monkeypatch):
+    """A priority channel on air on the main receiver turns down the channels of the extra receivers too."""
+    import time as _t
+    before, after = _extra_receiver_level(monkeypatch, lambda cfg, main: None,
+                                          during=lambda main: main.shared_audio.note_priority("", True, _t.time()))
+    duck = 10 ** (-15 / 20)
+    assert before > 0.01 and 0.5 * duck * before < after < 2 * duck * before
+
+
+def test_streams_carry_every_receivers_audio():
+    """A stream used to carry only the main receiver's channels; an extra dongle's audio is mixed in now."""
+    from sdrscanner.prefs import StreamConfig
+    from sdrscanner.streaming import SIDE_MAX, AudioStreamer
+    s = AudioStreamer(StreamConfig(kind="udp", enabled=True, host="127.0.0.1", port=9))
+    s.stop()                                                 # only the mixing is tested
+    s.push(np.full(100, 0.25, np.float32), source="Receiver 2")
+    s.push(np.full(60, 0.5, np.float32), source="Receiver 2")
+    s.push(np.full(120, 0.1, np.float32))                     # the main receiver sets the pace
+    got = s.q.get_nowait()
+    assert len(got) == 120 and np.allclose(got[:100], 0.35) and np.allclose(got[100:], 0.6)
+    s.push(np.full(120, 0.1, np.float32))
+    got = s.q.get_nowait()
+    assert np.allclose(got[:40], 0.6) and np.allclose(got[40:], 0.1)          # what was left, then silence
+    s.push(np.full(120, 0.9, np.float32), source="Receiver 2")
+    s.push(np.full(120, 0.9, np.float32))
+    assert s.q.get_nowait().max() == 1.0                      # clipped
+    for _ in range(5):
+        s.push(np.zeros(SIDE_MAX // 2, np.float32), source="Receiver 3")
+    assert s._side_n["Receiver 3"] <= SIDE_MAX                  # an unread receiver doesn't pile up
+
+
+def test_extra_receivers_share_streams_solo_and_audio_state():
+    from sdrscanner.config import RadioConfig
+    from sdrscanner.receivers import ReceiverPool
+    from sdrscanner.streaming import StreamHub
+    cfg = AppConfig(channels=[ChannelConfig(name="a", frequency=151e6)])
+    cfg.receivers = [RadioConfig(device_index=1), RadioConfig(device_index=2, role="voice")]
+    main = Engine(cfg)
+    main.streams = StreamHub()
+    pool = ReceiverPool(main, cfg)
+    pool.sync()
+    for n, e in enumerate(pool.extra):
+        assert e.streams is main.streams and e.stream_source == f"Receiver {n + 2}"
+        assert e.shared_audio is main.shared_audio and e.mute_until is main.mute_until
+    assert main.stream_source is None
+    assert [c.name for c in pool.extra[0].config.monitored_channels(all_receivers=True)] == ["a"]

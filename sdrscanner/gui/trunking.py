@@ -79,6 +79,21 @@ class ReceiversDialog(QDialog):
         self.agc = QCheckBox("Automatic gain")
         self.gain = QDoubleSpinBox(decimals=1, minimum=0, maximum=60, suffix=" dB")
         self.ppm = QSpinBox(minimum=-500, maximum=500, suffix=" ppm")
+        # The same per-dongle radio options the main receiver has (Radio > Radio settings).
+        self.direct = QComboBox()
+        for label, key in (("Off", "off"), ("I branch", "i"), ("Q branch (RTL-SDR Blog V3)", "q"),
+                           ("Automatic: Q branch below 24 MHz", "auto")):
+            self.direct.addItem(label, key)
+        self.direct.setToolTip("Direct sampling receives HF (about 0.5-28.8 MHz) without an upconverter on "
+                               "dongles wired for it, such as the RTL-SDR Blog V3 (Q branch)")
+        self.upconv = QDoubleSpinBox(decimals=3, minimum=0, maximum=2000, singleStep=1, suffix=" MHz")
+        self.upconv.setSpecialValueText("none")
+        self.upconv.setToolTip("Offset of an external upconverter (e.g. 125 MHz for a Ham It Up)")
+        self.bias = QCheckBox("Bias tee: power an LNA or active antenna")
+        self.bias.setToolTip("Puts about 4.5 V on this dongle's antenna connector (RTL-SDR Blog dongles), e.g. "
+                             "for an ADS-B LNA. Only with equipment made to be powered this way.")
+        self.dcfix = QCheckBox("Remove the DC spike at the centre")
+        self.iqfix = QCheckBox("Correct I/Q imbalance (mirror images)")
         self.role = QComboBox()
         for key, label in RECEIVER_ROLES.items():
             self.role.addItem(label, key)
@@ -95,6 +110,11 @@ class ReceiversDialog(QDialog):
         form.addRow("", self.agc)
         form.addRow("Gain", self.gain)
         form.addRow("Correction", self.ppm)
+        form.addRow("Direct sampling (HF)", self.direct)
+        form.addRow("Upconverter offset", self.upconv)
+        form.addRow("", self.bias)
+        form.addRow("", self.dcfix)
+        form.addRow("", self.iqfix)
         note = QLabel("Tick a receiver to use it, untick to turn it off (it keeps its settings). "
                       "Each extra receiver takes the band with the most channels it can cover; the main "
                       "receiver keeps the rest (and scans them if scanning is on). Trunked calls go to whichever "
@@ -176,7 +196,7 @@ class ReceiversDialog(QDialog):
     def _sync(self) -> None:
         on = self._current >= 0
         for w in (self.role, self.source, self.device, self.host, self.port, self.args, self.rate, self.agc,
-                  self.gain, self.ppm, self.make_main):
+                  self.gain, self.ppm, self.direct, self.upconv, self.bias, self.dcfix, self.iqfix, self.make_main):
             w.setEnabled(on)
 
     def _store(self) -> None:
@@ -192,6 +212,11 @@ class ReceiversDialog(QDialog):
         r.agc = self.agc.isChecked()
         r.gain_db = self.gain.value()
         r.ppm = self.ppm.value()
+        r.direct_sampling = self.direct.currentData()
+        r.upconverter_hz = float(round(self.upconv.value() * 1e6))
+        r.bias_tee = self.bias.isChecked()
+        r.dc_correction = self.dcfix.isChecked()
+        r.iq_correction = self.iqfix.isChecked()
         r.role = self.role.currentData()
         it = self.list.item(self._current)
         if it is not None:
@@ -219,6 +244,11 @@ class ReceiversDialog(QDialog):
         self.agc.setChecked(r.agc)
         self.gain.setValue(r.gain_db)
         self.ppm.setValue(r.ppm)
+        self.direct.setCurrentIndex(max(0, self.direct.findData(r.direct_sampling)))
+        self.upconv.setValue(r.upconverter_hz / 1e6)
+        self.bias.setChecked(r.bias_tee)
+        self.dcfix.setChecked(r.dc_correction)
+        self.iqfix.setChecked(r.iq_correction)
         self.role.setCurrentIndex(max(0, self.role.findData(r.role)))
 
     def _add(self) -> None:

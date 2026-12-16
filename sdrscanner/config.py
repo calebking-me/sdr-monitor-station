@@ -630,11 +630,12 @@ class AppConfig:
         ids = self.active_ids()
         return list(self.channels) if ids is None else [c for c in self.channels if c.id in ids]
 
-    def monitored_channels(self) -> list[ChannelConfig]:
-        """Channels that are received right now: enabled, not locked out, and in the active list."""
+    def monitored_channels(self, all_receivers: bool = False) -> list[ChannelConfig]:
+        """Channels that are received right now: enabled, not locked out, and in the active list (of this
+        receiver only, unless all_receivers)."""
         ids = self.active_ids()
         out = self.session_lockouts
-        if self.receiver_filter is not None:
+        if self.receiver_filter is not None and not all_receivers:
             ids = self.receiver_filter if ids is None else ids & self.receiver_filter
         return [c for c in self.channels if c.enabled and not c.lockout and c.id not in out
                 and (ids is None or c.id in ids)]

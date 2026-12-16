@@ -103,8 +103,18 @@ def test_hot_reload_picks_up_an_edited_file(tmp_path):
     (folder / "peakx.py").write_text("raise SystemError('oops')")
     assert "oops" in pm.reload("peakx")                    # broken edit: the old version keeps running
     assert pm.get("peakx").enabled
-    assert pm.reload("pocsag") is not None                 # built-ins can't be reloaded
+    # The plugins that come with the program are folders too (plugins/<name>), so they can be edited and
+    # reloaded like any other; they stay the program's own (on by default, not isolated).
+    lp = pm.get("pocsag")
+    old_cls = lp.cls
+    assert lp.bundled and lp.enabled and pm.reload("pocsag") is None
+    assert lp.cls is not old_cls and lp.enabled and lp.builtin
+    assert pm.set_isolated("pocsag", True) is not None
     pm.shutdown()
+    fixed = PluginManager(PluginStore(persist=False), builtins=[old_cls])
+    fixed.discover()
+    assert fixed.reload("pocsag") is not None              # a class handed in (not a folder) can't be reloaded
+    fixed.shutdown()
 
 
 def test_isolated_plugin_runs_in_its_own_process(tmp_path):

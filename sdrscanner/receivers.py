@@ -64,6 +64,16 @@ class ReceiverPool:
             return self.extra[i]
         return None
 
+    def engine_covering(self, freq: float, prefer=None):
+        """The running receiver whose tuning covers `freq` (`prefer` first), else None. A receiver that
+        retunes for trunked calls is never chosen (its tuning changes with every call)."""
+        for e in [prefer, self.main] + list(self.extra):
+            if e is None or not e.running or getattr(e, "follow_tune", False):
+                continue
+            if e.sample_rate > 0 and abs(freq - e.center) <= e.sample_rate * USABLE_FRACTION / 2:
+                return e
+        return None
+
     def _sub_config(self, radio: RadioConfig) -> AppConfig:
         return dataclasses.replace(self.config, radio=radio, scan=ScanConfig(enabled=False), receiver_filter=set())
 
@@ -95,6 +105,9 @@ class ReceiverPool:
                 e.shared = cfg
                 e.mute_until = self.main.mute_until
                 e.replay = self.main.replay
+                e.shared_audio = self.main.shared_audio
+                e.streams = self.main.streams
+                e.stream_source = e.name
                 e.source_factory = self.main.source_factory
                 e.follow_tune = r.role == "voice"
                 self.extra.append(e)
@@ -103,6 +116,10 @@ class ReceiverPool:
             e.shared = cfg
             e.mute_until = self.main.mute_until
             e.replay = self.main.replay
+            e.shared_audio = self.main.shared_audio
+            e.streams = self.main.streams         # their audio joins the main receiver's in the streams
+            e.stream_source = e.name
+            e.spectrum_fft = self.main.spectrum_fft
             e.config.radio.enabled = r.enabled
             if not r.enabled and e.running:
                 e.stop()                           # turned off: only this receiver stops

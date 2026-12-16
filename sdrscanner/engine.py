@@ -131,6 +131,29 @@ class _OpenEvent:
     trigger: str = "squelch"  # keep the recording: always (squelch) / if a tone was decoded / if decoded
 
 
+class SharedAudio:
+    """Audio state shared by every receiver (the main engine and the extra ones hold the same object).
+
+    `gain` is a gain on live audio at the speakers, lowered while the Activity log plays a recording (streams,
+    recordings and instant replay keep full level). note_priority() tells every receiver when a priority
+    channel is on air on any of them, so it turns down the channels of the other dongles too.
+    """
+
+    PRIORITY_HOLD_S = 0.3
+
+    def __init__(self) -> None:
+        self.gain = 1.0
+        self._priority: dict[str, float] = {}         # receiver -> priority audible until (time)
+
+    def note_priority(self, receiver: str, on: bool, now: float) -> bool:
+        """This receiver has a priority channel audible (or not). True if any receiver has one now."""
+        if on:
+            self._priority[receiver] = now + self.PRIORITY_HOLD_S
+            return True
+        self._priority.pop(receiver, None)
+        return any(until > now for until in list(self._priority.values()))
+
+
 class Engine:
     def __init__(self, config: AppConfig, bus: Optional[EventBus] = None, name: str = ""):
         self.config = config
@@ -224,6 +247,9 @@ class Engine:
         self.replay = ReplayStore(self.prefs.replay_seconds)
         self.streams = None                                 # streaming.StreamHub
         self._replay_play: dict[str, deque] = {}            # device key -> float32 blocks to play
+        self.shared_audio = SharedAudio()                   # shared with extra receivers
+        self.stream_source: Optional[str] = None            # extra receivers: their audio joins the main one's
+        self._all_monitored: list = []                      # every receiver's channels (solo across dongles)
         self._preroll: dict[str, deque] = {}                # channel id -> recent pre-gate frames
         self._pending_close: list[dict] = []                 # recordings waiting for a decoder (#39)
         self._decodes = self.bus.subscribe(["decode"], maxlen=500)
@@ -709,6 +735,7 @@ class Engine:
                  replan: bool = True) -> ChannelBank:
         tunable = self._source_tunable
         enabled = self.config.monitored_channels()
+        self._all_monitored = self.config.monitored_channels(all_receivers=True)
         if self.search is not None:
             # Searching: the search decides the tuning; receive whatever channels it covers.
             self._scan_plan, self._scan, self._scan_on = None, None, False
@@ -1117,7 +1144,8 @@ class Engine:
                     if not f.open[i] and not any(fr.any() for fr in q) and not out[i].any():
                         del delay[cfg.id]          # the transmission has played out
 
-            any_solo = any(c.solo for c in cfgs)
+            # A soloed channel silences the others on every receiver, not just on its own dongle.
+            any_solo = any(c.solo for c in cfgs) or any(c.solo for c in self._all_monitored)
             audible = [(f.open[i] or c.id in delay or i in replaced) and not c.mute and c.id not in muted
                        and (c.solo or not any_solo or c.id == LISTEN_ID) and c.volume > 0
                        for i, c in enumerate(cfgs)]
@@ -1130,14 +1158,17 @@ class Engine:
                     sel = [i for i, c in enumerate(cfgs) if audible[i] and s.wants(c.id)]
                     mono = (np.sum([out[i] * c_vol for i, c_vol in ((i, cfgs[i].volume) for i in sel)], axis=0)
                             * master) if sel else np.zeros(hop, dtype=np.float32)
-                    s.push(np.clip(mono, -1.0, 1.0))
+                    s.push(np.clip(mono, -1.0, 1.0), source=self.stream_source)
+            # A priority channel on air on any receiver turns down the others' channels.
+            priority_on = self.shared_audio.note_priority(
+                self.name, any(audible[i] and cfgs[i].priority for i in range(C)), now)
             if self.audio and self.audio.enabled:
-                priority_on = any(audible[i] and cfgs[i].priority for i in range(C))
                 gl = np.zeros(C, dtype=np.float32)
                 gr = np.zeros(C, dtype=np.float32)
+                local = master * float(self.shared_audio.gain)
                 for i, c in enumerate(cfgs):
                     if audible[i]:
-                        g = master * c.volume * (duck if priority_on and not c.priority else 1.0)
+                        g = local * c.volume * (duck if priority_on and not c.priority else 1.0)
                         left, right = pan_gains(c.pan)
                         gl[i], gr[i] = g * left, g * right
                 for key in devices:

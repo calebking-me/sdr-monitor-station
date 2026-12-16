@@ -53,6 +53,7 @@ SCAN_STATE_TEXT = {"scanning": "scanning", "active": "active", "dwell": "dwell �
 LISTEN_STEP_HZ = {MODE_FM: 1_250.0, MODE_AM: 1_000.0, MODE_USB: 100.0, MODE_LSB: 100.0}
 MANAGE_LISTS = "__manage__"
 MAX_LOG_ROWS = 5000
+CLEANUP_LIMIT_S = 300            # how often the storage limit is checked (besides after each recording)
 RESIZE_MARGIN = 6
 APP_TITLE = "SDR Multi-Channel Scanner"
 
@@ -70,6 +71,7 @@ SHORTCUTS = (
     ("F6", "Scan on/off (step between sets of channels too far apart for one tuning)"),
     ("F7", "Hold on the current scan set"), ("F8 / Shift+F8", "Next / previous scan set"),
     ("Ctrl+Up / Ctrl+Down", "Master volume up / down"), ("Ctrl+Shift+M", "Mute all channels on/off"),
+    ("Ctrl+Shift+B", "Report a bug: screenshot, logs and your description saved together"),
     ("Click spectrum", "Listen there without adding a channel (Esc stops)"),
     ("Auto (on a channel)", "Squelch from the noise floor; again: +1 dB; Shift+click: -1 dB"),
     ("Ctrl+0", "Show the full captured band"), ("Ctrl+=", "Zoom to the enabled channels"),
@@ -125,9 +127,13 @@ class MainWindow(QMainWindow):
         if persist_view:
             self.streams.configure(self.prefs.streams)
         self._cleanup_due = 0.0
+        from ..activity import RecordingsCleaner
+        self.cleaner = RecordingsCleaner()              # recordings clean-up, off the GUI thread
+        self._rec_bytes: Optional[int] = None           # our recordings' size at the last clean-up
         from ..services import Services
         self.services = Services(self.engine, lambda: self.config, self.plugins,
                                  report=lambda text: self.engine._message(text), apply=self._remote_control)
+        self.services.extra_engines = lambda: list(self.pool.extra)     # the web API sees every receiver
         if persist_view:
             if self.prefs.data_log:
                 self.services.open_log(self.config.effective_recordings_dir())
@@ -145,6 +151,7 @@ class MainWindow(QMainWindow):
         self._app_filter = False
         self._last_scan = None          # engine.ScanStatus from the last poll
         self._listen_cfg: ChannelConfig | None = None
+        self._listen_engine = self.engine               # the receiver that listens (click on the spectrum)
         self._scan_tip_key = None
         theme.apply(QApplication.instance(), self.view.theme)
         self.menuBar().setNativeMenuBar(False)       # keep it in-window (needed for borderless dragging)
@@ -221,6 +228,9 @@ class MainWindow(QMainWindow):
         self.act_streamlined = A("Streamlined view (hide bars)", lambda v: self._set_view("streamlined", v),
                                  "Ctrl+M", checkable=True,
                                  tip="Hide the menu bar, toolbars and panel tabs - press Ctrl+M to bring them back")
+        self.act_bug = A("Report a bug…", self.report_bug, "Ctrl+Shift+B",
+                         tip="Save a screenshot, the logs and your description of the problem in one folder "
+                             "(Ctrl+Shift+B)")
         self.act_mute_all = A("🔊", self.set_master_mute, "Ctrl+Shift+M", checkable=True,
                               tip="Mute all channels (Ctrl+Shift+M)")
         self.act_vol_up = A("Master volume up", lambda: self.nudge_master_volume(0.05), "Ctrl+Up")
@@ -318,6 +328,8 @@ class MainWindow(QMainWindow):
         m.addAction(self.act_export_ch)
         m.addSeparator()
         m.addAction(self.act_lists)
+        self.add_enabled_menu = m.addMenu("Add all enabled channels to list")
+        self.add_enabled_menu.aboutToShow.connect(self._fill_add_enabled_menu)
         m.addSeparator()
         for a in (self.act_select_all, self.act_edit_sel, self.act_move_up, self.act_move_down,
                   self.act_move_top, self.act_move_bottom, self.act_duplicate, self.act_delete_sel):
@@ -469,6 +481,8 @@ class MainWindow(QMainWindow):
         m.addAction(A("Open plugin &folder", self.open_plugin_folder))
 
         m = mb.addMenu("&Help")
+        m.addAction(self.act_bug)
+        m.addSeparator()
         m.addAction(A("Keyboard shortcuts", self.show_shortcuts))
         m.addAction(A("Check for updates…", self.check_updates_now))
         m.addAction(A("About", self.show_about))
@@ -525,6 +539,12 @@ class MainWindow(QMainWindow):
         self.log_table.verticalHeader().setVisible(False)
         self.log_table.cellDoubleClicked.connect(self._log_double_clicked)
         self.log_table.setToolTip("Double-click a row with a recording to play it")
+        self.log_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.log_table.customContextMenuRequested.connect(self._log_menu)
+        from .logplayer import LogPlayer
+        self.log_player = LogPlayer(self.log_table, live_gain=lambda: self.engine.shared_audio,
+                                    device_of=self._device_of_channel,
+                                    volume=lambda: self.config.master_volume)
         export = QPushButton("Export CSV…")
         export.clicked.connect(self.export_log)
         clear = QPushButton("Clear")
@@ -533,7 +553,7 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(log_box)
         lay.setContentsMargins(2, 2, 2, 2)
         row = QHBoxLayout()
-        row.addStretch(1)
+        row.addWidget(self.log_player, 1)
         row.addWidget(clear)
         row.addWidget(export)
         lay.addLayout(row)
@@ -653,7 +673,8 @@ class MainWindow(QMainWindow):
         self.spectrum.set_colormap(v.colormap)
         self.spectrum.set_options(v.averaging, v.waterfall_speed, v.auto_levels, v.level_min,
                                   v.level_max, v.peak_hold, v.channel_labels)
-        self.engine.spectrum_fft = v.fft_size
+        for e in self.pool.engines:                     # every receiver's spectrum and waterfall
+            e.spectrum_fft = v.fft_size
         if initial:
             if v.geometry:
                 self.restoreGeometry(QByteArray.fromBase64(v.geometry.encode("ascii")))
@@ -1098,14 +1119,24 @@ class MainWindow(QMainWindow):
                             bandwidth=DEFAULT_BANDWIDTH[mode], squelch_db=-150.0, hang_time=0.0,
                             deemphasis_us=750.0 if mode == MODE_FM else 0.0, hold_time=0.0)
         self._listen_cfg = cfg
-        self.engine.set_listen(cfg)
+        engine = self._engine_for_listen(cfg.frequency)
+        if engine is not self._listen_engine:
+            self._listen_engine.set_listen(None)       # the other dongle stops listening
+            self._listen_engine = engine
+        engine.set_listen(cfg)
         self._sync_listen_bar()
+
+    def _engine_for_listen(self, freq: float):
+        """The receiver to listen with: the one the spectrum shows if its tuning covers `freq`, else any
+        other receiver whose tuning does (not one that retunes for trunked calls), else the main one."""
+        shown = self.pool.engine_for(self._display_receiver(self.view.spectrum_receiver))
+        return self.pool.engine_covering(freq, prefer=shown) or self.engine
 
     def stop_listening(self) -> None:
         if self._listen_cfg is None:
             return
         self._listen_cfg = None
-        self.engine.set_listen(None)
+        self._listen_engine.set_listen(None)
         self._sync_listen_bar()
 
     def _listen_mode_changed(self) -> None:
@@ -1115,7 +1146,7 @@ class MainWindow(QMainWindow):
         mode = self.listen_mode.currentData()
         cfg.mode, cfg.bandwidth = mode, DEFAULT_BANDWIDTH[mode]
         cfg.deemphasis_us = 750.0 if mode == MODE_FM else 0.0
-        self.engine.set_listen(cfg)                 # a new mode needs a new DSP chain
+        self._listen_engine.set_listen(cfg)         # a new mode needs a new DSP chain
         self._sync_listen_bar()
 
     def _listen_fine_changed(self, value: int) -> None:
@@ -1326,6 +1357,33 @@ class MainWindow(QMainWindow):
         text, ok = QInputDialog.getText(self, "New channel list", "List name:")
         if ok and text.strip():
             self._add_to_list(ids, text)
+
+    def _enabled_ids(self) -> list[str]:
+        return [c.id for c in self.config.channels if c.enabled]
+
+    def _fill_add_enabled_menu(self) -> None:
+        menu = self.add_enabled_menu
+        menu.clear()
+        ids = self._enabled_ids()
+        for g in self.config.groups:
+            new = len(set(ids) - set(g.ids))
+            a = menu.addAction(f"{menu_text(g.name)} (+{new})", lambda name=g.name: self.add_enabled_to_list(name))
+            a.setEnabled(new > 0)
+        if self.config.groups:
+            menu.addSeparator()
+        a = menu.addAction("New list…", lambda: self._new_list_from(self._enabled_ids()))
+        a.setEnabled(bool(ids))
+
+    def add_enabled_to_list(self, name: str) -> int:
+        """Add every enabled channel to a monitor list (made if it doesn't exist). Returns how many were new."""
+        ids = self._enabled_ids()
+        g = self.config.group(name)
+        new = len(set(ids) - set(g.ids)) if g is not None else len(ids)
+        if ids:
+            self._add_to_list(ids, name)
+        self.statusBar().showMessage(f"Added {new} enabled channel{'s' if new != 1 else ''} to '{name}'"
+                                     if ids else "No channels are enabled", 5000)
+        return new
 
     def _remove_from_active_list(self, ids: list[str]) -> None:
         g = self.config.group(self.config.active_group)
@@ -1731,10 +1789,14 @@ class MainWindow(QMainWindow):
             self.pool.stop()
             self.act_iq.setChecked(False)
         else:
-            self.pool.sync(self.config)
-            self.engine.start()
-            self.pool.start()
+            self._start_all()
         self._sync_run_state()
+
+    def _start_all(self) -> None:
+        """Start the main receiver and the extra ones that are turned on."""
+        self.pool.sync(self.config)
+        self.engine.start()
+        self.pool.start()
 
     def _sync_run_state(self) -> None:
         running = self.engine.running
@@ -1746,10 +1808,18 @@ class MainWindow(QMainWindow):
             self._update_plan_preview()
 
     def open_settings(self) -> None:
-        dlg = SettingsDialog(self.config, self)
+        dlg = SettingsDialog(self.config, self, prefs=self.prefs)
         if not dlg.exec():
             return
+        limit = self.prefs.retention_gb
         restart = dlg.apply()
+        if self.prefs.retention_gb != limit:          # the storage limit is a per-user preference
+            if self._persist_view:
+                try:
+                    self.prefs.save()
+                except OSError as e:
+                    self._notify("Storage limit", f"Could not save the preferences:\n{e}", QMessageBox.Warning)
+            self._cleanup_due = 0.0
         if self.engine.running:
             if restart:
                 self.engine.stop()
@@ -1791,6 +1861,7 @@ class MainWindow(QMainWindow):
             snap.messages += extra.messages
         if self._was_running and not snap.running:
             self.engine.stop()               # ended by itself (file finished, error): release devices
+            self.pool.stop()                 # and the extra receivers stop with it
             self.act_iq.setChecked(False)
         if snap.running != self._was_running:
             self._was_running = snap.running
@@ -1821,7 +1892,14 @@ class MainWindow(QMainWindow):
             state = "receiving" if snap.source_ok else "waiting for source"
             self.status_src.setText(f"{state} · {snap.center / 1e6:.4f} MHz · {snap.sample_rate / 1e6:.3f} MS/s"
                                     + (" · ● IQ REC" if snap.iq_recording else ""))
-            self.status_load.setText(f"DSP load {snap.dsp_load * 100:.0f}%  dropped {snap.dropped}")
+            running = [x for x in extras if x.running]
+            if running:                             # every receiver's load: main / extra ones
+                loads = " / ".join(f"{x.dsp_load * 100:.0f}%" for x in [snap] + running)
+                dropped = snap.dropped + sum(x.dropped for x in running)
+                self.status_load.setText(f"DSP load {loads}  dropped {dropped}")
+                self.status_load.setToolTip("DSP load of the main receiver / the extra receivers")
+            else:
+                self.status_load.setText(f"DSP load {snap.dsp_load * 100:.0f}%  dropped {snap.dropped}")
             scanning = snap.scan is not None and snap.scan.state != "single"
             if not scanning:
                 self._show_plan(snap.plan)
@@ -1943,7 +2021,7 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------------- search (#13, #14)
     def start_search(self, settings) -> None:
         if not self.engine.running:
-            self.engine.start()
+            self._start_all()
             self._sync_run_state()
         if self.act_scan.isChecked():
             self.act_scan.setChecked(False)        # searching replaces scanning
@@ -2047,11 +2125,13 @@ class MainWindow(QMainWindow):
             self.replay(args["id"], args["seconds"])
 
     def _maybe_cleanup(self) -> None:
+        self._collect_cleanup()
         now = time.time()
         if now < self._cleanup_due or not self._persist_view:
             return
-        self._cleanup_due = now + 3600
         p = self.prefs
+        # With a storage limit, check every few minutes (and straight after a recording passes it).
+        self._cleanup_due = now + (CLEANUP_LIMIT_S if p.retention_gb > 0 else 3600)
         if self.services.datalog is not None:
             # The database keeps what the recordings keep, and at most a year.
             days = min(p.retention_days, 365.0) if p.retention_days > 0 else 365.0
@@ -2059,13 +2139,38 @@ class MainWindow(QMainWindow):
                 self.services.datalog.prune(days)
             except Exception:
                 pass
-        if p.retention_days <= 0 and p.retention_gb <= 0:
+        self.clean_recordings_now()
+
+    def clean_recordings_now(self) -> bool:
+        """Apply the clean-up settings (age, storage limit) on a worker thread. False if there are none or a
+        clean-up is already running."""
+        p = self.prefs
+        return self.cleaner.start(self.config.effective_recordings_dir(), p.retention_days, p.retention_gb)
+
+    def _collect_cleanup(self) -> None:
+        for n, freed, used, error in self.cleaner.take_results():
+            if used is not None:
+                self._rec_bytes = used[0]
+            stamp = f"[{datetime.now():%H:%M:%S}]"
+            if error:
+                self.messages.appendPlainText(f"{stamp} Recording clean-up failed: {error}")
+            elif n:
+                limit = (f", keeping them under {self.prefs.retention_gb:g} GB"
+                         if self.prefs.retention_gb > 0 else "")
+                self.messages.appendPlainText(f"{stamp} Recording clean-up: deleted {n} old recording(s), "
+                                              f"{freed / 1e6:.1f} MB{limit}")
+
+    def _note_recording(self, path: str) -> None:
+        """A new recording: if it takes the folder past the storage limit, clean up at the next tick."""
+        limit = self.prefs.retention_gb
+        if limit <= 0 or not path or self._rec_bytes is None:
             return
-        from ..activity import cleanup_recordings
-        n, freed = cleanup_recordings(self.config.effective_recordings_dir(), p.retention_days, p.retention_gb)
-        if n:
-            self.messages.appendPlainText(f"[{datetime.now():%H:%M:%S}] Recording clean-up: deleted {n} "
-                                          f"old recording(s), {freed / 1e6:.1f} MB")
+        try:
+            self._rec_bytes += Path(path).stat().st_size
+        except OSError:
+            return
+        if self._rec_bytes > limit * 1024 ** 3:
+            self._cleanup_due = 0.0
 
     def replay(self, cid: Optional[str], seconds: float = 30.0) -> None:
         got, length = self.engine.replay_now(cid, seconds)
@@ -2382,23 +2487,57 @@ class MainWindow(QMainWindow):
             item = QTableWidgetItem(v)
             if i == 0:
                 item.setData(Qt.UserRole, ev.recording)
+                item.setData(Qt.UserRole + 1, ev.channel_id)
             self.log_table.setItem(0, i, item)
         if self.log_table.rowCount() > MAX_LOG_ROWS:
             self.log_table.removeRow(self.log_table.rowCount() - 1)
         self._note_heard(ev)
         self._refresh_heard()
+        if ev.recording:
+            self._note_recording(ev.recording)
 
-    def _log_double_clicked(self, row: int, _col: int) -> None:
+    def _log_recording(self, row: int) -> Optional[Path]:
+        """The recording of a log row, if it was recorded and is still on disk (says why not otherwise)."""
         item = self.log_table.item(row, 0)
         path = item.data(Qt.UserRole) if item is not None else ""
         if not path:
             self.statusBar().showMessage("That transmission was not recorded", 4000)
-            return
+            return None
         p = Path(path)
         if not p.is_file():
             self.statusBar().showMessage(f"Recording not found: {p.name}", 5000)
-            return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+            return None
+        return p
+
+    def _log_double_clicked(self, row: int, _col: int) -> None:
+        if self._log_recording(row) is not None:
+            self.log_player.play(row)
+
+    def _device_of_channel(self, cid: str) -> str:
+        ch = self.config.channel(cid) if cid else None
+        return ch.audio_device if ch is not None else ""
+
+    def _log_menu(self, pos) -> None:
+        row = self.log_table.rowAt(pos.y())
+        menu = QMenu(self)
+        if row >= 0:
+            item = self.log_table.item(row, 0)
+            has = bool(item is not None and item.data(Qt.UserRole))
+            a = menu.addAction("Play", lambda: self._log_recording(row) and self.log_player.play(row))
+            a.setEnabled(has)
+            a = menu.addAction("Open with another program",
+                               lambda: self._open_log_recording_outside(row))
+            a.setEnabled(has)
+            menu.addSeparator()
+        if self.log_player.playing:
+            menu.addAction("Stop playing", self.log_player.stop)
+        menu.addAction("Open recordings folder", self.open_recordings_folder)
+        menu.exec(self.log_table.viewport().mapToGlobal(pos))
+
+    def _open_log_recording_outside(self, row: int) -> None:
+        p = self._log_recording(row)
+        if p is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
 
     def open_recordings_folder(self) -> None:
         d = self.config.effective_recordings_dir()
@@ -2410,6 +2549,7 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))
 
     def _clear_log(self) -> None:
+        self.log_player.stop()
         self.events.clear()
         self.log_table.setRowCount(0)
 
@@ -2427,6 +2567,100 @@ class MainWindow(QMainWindow):
         box = QMessageBox(QMessageBox.NoIcon, "Keyboard shortcuts", f"<table>{rows}</table>", QMessageBox.Ok, self)
         box.setTextFormat(Qt.RichText)
         box.exec()
+
+    # ================================================================ bug report
+    def report_bug(self) -> None:
+        """Ask what went wrong, then save it with a screenshot, the logs and the program's state."""
+        from .bugreport import BugReportDialog, png_bytes
+        shot = self.grab()                          # before the dialog covers the window
+        dlg = BugReportDialog(shot, self)
+        if not dlg.exec():
+            return
+        saved = self.save_bug_report(dlg.comments(), png_bytes(shot) if dlg.include_shot.isChecked() else None,
+                                     logs=dlg.include_logs.isChecked(), settings=dlg.include_settings.isChecked())
+        if saved is None:
+            return
+        folder, archive = saved
+        box = QMessageBox(QMessageBox.Information, "Report a bug",
+                          f"Saved to:\n{folder}\n\nShare REPORT.md and screenshot.png from that folder, or "
+                          f"the whole report as {archive.name}. Nothing has been sent anywhere.",
+                          QMessageBox.Ok, self)
+        box.setTextFormat(Qt.PlainText)
+        open_b = box.addButton("Open folder", QMessageBox.ActionRole)
+        box.exec()
+        if box.clickedButton() is open_b:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def save_bug_report(self, comments: dict, screenshot_png: Optional[bytes] = None, logs: bool = True,
+                        settings: bool = True, folder: Optional[Path] = None):
+        """Write a bug report; returns (folder, zip) or None (after saying why)."""
+        from ..bugreport import write_report
+        try:
+            report, conf = self._bug_report_data(logs, settings)
+            report["comments"] = dict(comments)
+            out = write_report(report, conf, screenshot_png, folder=folder)
+        except OSError as e:
+            self._notify("Report a bug", f"Could not save the report:\n{e}", QMessageBox.Warning)
+            return None
+        self.statusBar().showMessage(f"Bug report saved: {out[0]}", 8000)
+        return out
+
+    def _bug_report_data(self, logs: bool, settings: bool) -> tuple[dict, dict]:
+        from dataclasses import asdict
+        from ..bugreport import environment, tail
+        from ..config import RECEIVER_ROLES, user_config_dir
+        from .trunking import describe_radio
+        cfg = self.config
+        enabled = [c for c in cfg.channels if c.enabled]
+        summary = {
+            "Receiving": "yes" if self.engine.running else "no",
+            "Channels": f"{len(cfg.channels)} ({len(enabled)} enabled)",
+            "Monitoring": f"list '{cfg.active_group}'" if cfg.active_group else "all channels",
+            "Channel lists": len(cfg.groups),
+            "Scanning": "on" if cfg.scan.enabled else "off",
+            "Master volume": f"{cfg.master_volume:.2f}" + (" (muted)" if cfg.master_mute else ""),
+            "Spectrum / waterfall show receiver": f"{self.view.spectrum_receiver} / {self.view.waterfall_receiver}",
+            "Window": f"{self.view.window_mode}, layout {self.view.layout}, theme {self.view.theme}",
+        }
+        engines = [(1, self.engine, cfg.radio, "main: channels and scanning")]
+        extras = list(self.pool.extra)
+        for n, r in enumerate(cfg.receivers):
+            e = extras[n] if n < len(extras) else None
+            engines.append((n + 2, e, r, RECEIVER_ROLES.get(r.role, r.role)))
+        receivers = []
+        for number, e, r, role in engines:
+            receivers.append({
+                "number": number, "source": describe_radio(r), "role": role,
+                "enabled": "yes" if (number == 1 or r.enabled) else "no",
+                "running": "yes" if e is not None and e.running else "no",
+                "sample_rate": f"{r.sample_rate / 1e6:.3f} MS/s", "gain": f"{r.gain_db:g} dB",
+                "dsp_load": f"{100 * getattr(e, '_dsp_load', 0.0):.0f} %" if e is not None else "",
+                "dropped": getattr(e, "_dropped", 0) if e is not None else ""})
+        plugins = [{"id": lp.id, "version": lp.cls.version, "enabled": "yes" if lp.enabled else "no",
+                    "status": lp.error or ("on" if lp.enabled else "off"), "skipped": lp.dropped,
+                    "source": "built-in" if lp.builtin else lp.source} for lp in self.plugins.plugins()]
+        report = {"environment": environment(),
+                  "state": {"summary": summary, "receivers": receivers, "plugins": plugins,
+                            "plugin_problems": [f"{p.source}: {p.error}" for p in self.plugins.problems]}}
+        if logs:
+            report["messages"] = self.messages.toPlainText()[-60_000:]
+            report["activity"] = "\n".join(
+                f"{datetime.fromtimestamp(ev.start):%Y-%m-%d %H:%M:%S}  {ev.channel_name}  "
+                f"{ev.frequency / 1e6:.4f} MHz  {ev.duration:.1f} s  {ev.peak_dbfs:.0f} dBFS"
+                + (f"  {ev.tone_text}" if ev.tone_text else "")
+                + (f"  {Path(ev.recording).name}" if ev.recording else "")
+                for ev in reversed(self.events[-40:]))
+            folder = user_config_dir()
+            report["crash_log"] = tail(folder / "crash.txt")
+            report["output_log"] = tail(folder / "log.txt")
+        conf: dict = {}
+        if settings:
+            view = asdict(self.view)
+            for k in ("geometry", "splitter"):          # window layout blobs, no help in a report
+                view.pop(k, None)
+            conf = {"profile": cfg.to_dict(), "preferences": self.prefs.to_dict(), "view": view,
+                    "plugin_settings": {lp.id: self.plugins.settings_of(lp.id) for lp in self.plugins.plugins()}}
+        return report, conf
 
     def show_about(self) -> None:
         self._notify("About", f"{APP_TITLE} {__version__}\n\nMonitors several FM/AM voice channels at once "
@@ -2446,6 +2680,7 @@ class MainWindow(QMainWindow):
         self.engine.prefs = old.prefs
         self.engine.replay = old.replay
         self.engine.streams = old.streams
+        self.engine.shared_audio = old.shared_audio      # e.g. live audio kept quiet while a recording plays
         self.engine.source_factory = old.source_factory
         self.engine.spectrum_fft = self.view.fft_size
         old._decodes.close()
@@ -2455,6 +2690,8 @@ class MainWindow(QMainWindow):
         self.pool = ReceiverPool(self.engine, cfg, self.plugins)
         self.pool.sync(cfg)
         self.timeline_minutes.setValue(cfg.timeline_minutes)
+        self._listen_cfg, self._listen_engine = None, self.engine
+        self._sync_listen_bar()
         self._last_band = None
         self._last_scan = None
         self._heard.clear()
@@ -2468,6 +2705,7 @@ class MainWindow(QMainWindow):
         self._show_load_warnings(cfg)
         if was_running:
             self.engine.start()
+            self.pool.start()                           # the extra receivers too
         self._sync_run_state()
 
     def open_profile(self) -> None:
@@ -2503,6 +2741,7 @@ class MainWindow(QMainWindow):
             self.save_profile()
 
     def closeEvent(self, ev) -> None:
+        self.log_player.close_player()
         self.engine.stop()
         self.pool.stop()
         self.streams.stop()
