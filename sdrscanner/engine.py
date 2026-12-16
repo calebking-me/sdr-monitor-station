@@ -190,6 +190,10 @@ class Engine:
         self.follow_ended: deque = deque(maxlen=500)       # (follow id, reason), taken by the follow router
         # A receiver for trunked voice calls: it retunes to cover its follow channels (set by ReceiverPool).
         self.follow_tune = False
+        # Extra receivers: the main receiver's config, for the settings every receiver shares and that
+        # change while running (master volume and mute, priority ducking, noise blanker, tone
+        # pre-buffering, recordings folder). None = this engine's own config (the main receiver).
+        self.shared: Optional[AppConfig] = None
         self.scan_hold = False
         self._iq_request: Optional[str] = None      # path to start, "" to stop
         self._iq_rec: Optional[IqRecorder] = None
@@ -381,6 +385,10 @@ class Engine:
 
     def stop_iq_recording(self) -> None:
         self._iq_request = ""
+
+    def _settings(self) -> AppConfig:
+        """Where the settings shared by every receiver are read (live, every block)."""
+        return self.shared if self.shared is not None else self.config
 
     def _message(self, text: str) -> None:
         if self.name:
@@ -665,8 +673,9 @@ class Engine:
                     continue                   # the next chunks come from the new tuning
 
             x = chunk.samples
-            if self.config.noise_blanker > 0:
-                x = self._nb.process(x, self.config.noise_blanker)
+            nb = self._settings().noise_blanker
+            if nb > 0:
+                x = self._nb.process(x, nb)
             iq_ids = self._feed_iq(chunk, x, bank)
             any_open, tone_wait = self._process_frames(chz, bank, x, chunk.pos, iq_ids)
             if self._scan_on:
@@ -964,12 +973,13 @@ class Engine:
                     if pm.replaces_audio(c):
                         replaced.append(i)
         parts: dict[int, tuple[list, list]] = {i: ([], []) for i, *_ in feeds}
-        rec_dir = self.config.effective_recordings_dir()
+        shared = self._settings()
+        rec_dir = shared.effective_recordings_dir()
         frame_dur = chz.frame_seconds
         hop = chz.hop_c
         open_events = self._open_events
         pre, pre_since, delay = self._pre, self._pre_since, self._delay
-        prebuffer = self.config.tone_prebuffer
+        prebuffer = shared.tone_prebuffer
         max_pre = int(PREBUFFER_MAX_S / frame_dur) + 1
         last = None
         devices = sorted({c.audio_device for c in cfgs})
@@ -977,8 +987,8 @@ class Engine:
                     for k in devices}
         now0 = time.time()
         muted = {cid for cid, until in list(self.mute_until.items()) if until > now0}
-        duck = float(10 ** (self.config.priority_duck_db / 20.0))
-        master = 0.0 if self.config.master_mute else float(self.config.master_volume)
+        duck = float(10 ** (shared.priority_duck_db / 20.0))
+        master = 0.0 if shared.master_mute else float(shared.master_volume)
         any_open = False
         for frame_index, X in chz.frames(x):
             if C == 0:

@@ -79,6 +79,15 @@ steps between sets of channels and stops wherever something is heard.
 - **Update check.** Optionally checks GitHub for a newer release at start-up
   (off with one click; nothing about you or your computer is sent).
 
+### New in 0.9.3
+
+- **ADS-B preset** (Channels > Add from preset): a muted 1090 MHz channel with the
+  ADS-B decoder attached; aircraft appear in its tab and on the Map.
+- **Mute and volume on every receiver.** The toolbar mute and the master volume
+  only reached an extra dongle's audio (e.g. P25 calls followed on a second
+  dongle) after stopping and restarting; they apply at once now. Temporary channel
+  mutes and instant replay (Ctrl+R) now cover the extra receivers too.
+
 ### New in 0.9.2
 
 - **Two dongles with P25 fixed.** With an extra receiver, each receiver's report of
@@ -362,6 +371,7 @@ Ctrl+` for all channels.
 | PMR446 (Europe) | 16 | NFM 12.5 kHz | yes |
 | Aviation (US common) | 11 | AM 8 kHz | yes; add your local tower/ATIS yourself |
 | ACARS aircraft data link | 6 | AM 10 kHz, ACARS decoder attached | spans 2.6 MHz: 129–131 MHz in two sets, turn on Scan |
+| ADS-B aircraft (1090 MHz) | 1 | ADS-B decoder attached, muted (data only) | yes; needs 2 MS/s or more; aircraft on the Map. With voice channels too, use an extra receiver |
 | SSB calling (6 m – 70 cm) | 4 | USB 2.7 kHz | no: hundreds of MHz apart, turn on Scan |
 | CB SSB (36–40) | 5 | LSB 2.7 kHz | yes |
 | HF marine distress/calling | 6 | USB 2.7 kHz | needs direct sampling or an upconverter; spans 14 MHz, so scan |

@@ -73,6 +73,11 @@ class ReceiverPool:
                 e = Engine(self._sub_config(r), bus=self.main.bus, name=f"Receiver {n + 2}")
                 e.plugins = self.plugins
                 e.prefs = self.main.prefs
+                # Volume, mute and the like are read live from the main config, temporary mutes and
+                # instant replay are shared: they used to be copies taken when reception started.
+                e.shared = cfg
+                e.mute_until = self.main.mute_until
+                e.replay = self.main.replay
                 e.source_factory = self.main.source_factory
                 e.follow_tune = r.role == "voice"
                 self.extra.append(e)
@@ -89,6 +94,10 @@ class ReceiverPool:
         spans = [0.0 if r.role == "voice" else r.sample_rate * USABLE_FRACTION for r in cfg.receivers]
         groups = assign(monitored, spans)
         taken = set().union(*groups) if groups else set()
+        for e in self.extra:
+            e.shared = cfg
+            e.mute_until = self.main.mute_until
+            e.replay = self.main.replay
         for e, ids in zip(self.extra, groups):
             sub = e.config
             # Follow the main config's lists (they may have been replaced) but keep this receiver's radio.

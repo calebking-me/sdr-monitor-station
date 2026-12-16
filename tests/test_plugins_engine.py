@@ -154,3 +154,101 @@ def test_second_receiver_does_not_drop_the_first_receivers_plugin_channels(monke
     assert Watch.blocks.count(ch.id) > 10
     assert removed_while_running == []                 # the idle receiver never dropped it
     assert Watch.removed == [ch.id]                    # ...only its own receiver did, when it stopped
+
+
+def test_master_mute_and_volume_reach_extra_receivers_while_running(monkeypatch):
+    """The toolbar mute (and the volume) only reached a second dongle's audio after a stop and
+    restart: extra receivers worked from a copy of those settings taken when reception started."""
+    from sdrscanner.config import RadioConfig
+    from sdrscanner.receivers import ReceiverPool
+    monkeypatch.setattr(engine_mod, "AudioManager", CaptureAudio)
+    CaptureAudio.instances = []
+    cfg = AppConfig(channels=[ChannelConfig(name="far", frequency=460.0e6, squelch_db=-60)])
+    cfg.receivers = [RadioConfig(device_index=1, auto_center=True)]
+    main = Engine(cfg)
+    pool = ReceiverPool(main, cfg)
+    pool.sync()
+    extra = pool.extra[0]
+    assert extra.mute_until is main.mute_until and extra.replay is main.replay
+    src = SimulatedSource([SimTransmitter(460.0e6, -35, bursts=[(0.0, 30.0)])], realtime=True, noise_db=-75)
+    extra.source_factory = lambda c: src
+    extra.start()
+    try:
+        def level(after):
+            end = time.time() + 15
+            while time.time() < end and src.stream_time < after:
+                time.sleep(0.05)
+            audio = [a for a in CaptureAudio.instances if a.mixes]
+            assert audio, "the extra receiver played nothing"
+            return float(np.abs(np.concatenate(audio[-1].mixes[-5:])).max())
+        loud = level(1.0)
+        cfg.master_mute = True                         # the toolbar button, while receiving
+        time.sleep(0.4)
+        muted = level(src.stream_time + 0.6)
+        cfg.master_mute, cfg.master_volume = False, 0.25
+        time.sleep(0.4)
+        quieter = level(src.stream_time + 0.6)
+    finally:
+        extra.stop()
+    assert loud > 0.01 and muted == 0.0 and 0.1 * loud < quieter < 0.5 * loud
+
+
+def test_adsb_preset_decodes_aircraft_in_the_receiver(monkeypatch):
+    from sdrscanner.plugins.builtin.adsb.modes import encode_ident, encode_position, modulate
+    from sdrscanner.presets import PRESETS_BY_KEY
+    from sdrscanner.sources import IQSource
+
+    icao = 0xABC123
+    burst = modulate([encode_ident(icao, "PRESET1"), encode_position(icao, 36.1, -86.7, 12000, False),
+                      encode_position(icao, 36.1, -86.7, 12000, True)])
+    gap = np.zeros(240_000, np.complex64)
+    loop = np.concatenate((burst.astype(np.complex64), gap))
+
+    class AdsbSource(IQSource):
+        def __init__(self):
+            super().__init__()
+            self.pos = 0
+            self.rng = np.random.default_rng(0)
+
+        def open(self, center):
+            self.center, self.sample_rate = center, 2.4e6
+
+        def read(self, n):
+            idx = (self.pos + np.arange(n)) % len(loop)
+            self.pos += n
+            time.sleep(n / 2.4e6 * 0.2)
+            noise = (self.rng.standard_normal(n) + 1j * self.rng.standard_normal(n)) * 0.003
+            return (loop[idx] + noise).astype(np.complex64)
+
+        def close(self):
+            pass
+
+        def set_center(self, c):
+            self.center = c
+
+        def set_gain(self, agc, g):
+            pass
+
+        def set_ppm(self, p):
+            pass
+
+        def set_bias_tee(self, on):
+            pass
+    monkeypatch.setattr(engine_mod, "AudioManager", CaptureAudio)
+    monkeypatch.setattr(engine_mod, "make_source", lambda cfg: AdsbSource())
+    pm = PluginManager(PluginStore(persist=False))
+    pm.discover()
+    eng = Engine(AppConfig(channels=PRESETS_BY_KEY["adsb"].make_channels()))
+    eng.plugins = pm
+    eng.start()
+    rows = []
+    try:
+        end = time.time() + 30
+        while time.time() < end and not any(r.get("callsign") == "PRESET1" and r.get("position") for r in rows):
+            time.sleep(0.2)
+            rows += pm.take_records("adsb")
+    finally:
+        eng.stop()
+        pm.shutdown()
+    hit = [r for r in rows if r.get("callsign") == "PRESET1"]
+    assert hit and str(hit[-1].get("position", "")).startswith("36.1")
