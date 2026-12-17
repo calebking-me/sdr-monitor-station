@@ -53,8 +53,8 @@ and works without a dongle too, on IQ recordings.
 
 **Decode**
 
-- **19 decoders** come with the program, each a plugin: POCSAG and FLEX pagers,
-  Morse, DMR, **P25 trunking** (follows calls), ACARS, ADS-B, AIS, APRS, marine
+- **20 decoders** come with the program, each a plugin: POCSAG and FLEX pagers,
+  Morse, DMR, **P25 trunking** and **NXDN** (both follow trunked calls), ACARS, ADS-B, AIS, APRS, marine
   DSC, ATIS, RDS, DTMF / 5-tone / SELCAL, an ISM-band analyser, digital-mode
   identifiers, signal meters, and speech-to-text **transcription** (Vosk comes
   with the program). See [Decoders](#decoders).
@@ -85,6 +85,10 @@ It never transmits, and never decrypts anything.
 
 ### New in 0.9.6
 
+- **NXDN decoder.** A new *NXDN* decoder, modelled on *P25 trunking*, for NXDN48
+  (Kenwood NEXEDGE 4800, 6.25 kHz) and NXDN96 (12.5 kHz): Type-C trunking control
+  channels (calls followed on a spare dongle, using your channel plan) and
+  conventional channels, with voice through DSD-FME. See [NXDN](#nxdn).
 - **P25 Advanced mode.** The *P25 trunking* decoder can now gather everything a
   system sends in the clear: talkgroup affiliations, registrations, unit status,
   messages, call alerts, radio checks and inhibits, data and phone calls,
@@ -106,7 +110,7 @@ Earlier releases: see the [changelog](CHANGELOG.md).
   [audio](#audio), [presets](#preset-lists), [CSV import](#importing-channels-from-csv)
 - [Tuning and scanning](#tuning-and-scanning) · [Several dongles](#several-dongles)
 - [Decoders](#decoders): [POCSAG](#pocsag-pagers), [Morse](#morse-code-cw),
-  [DMR](#dmr), [P25 trunking](#p25-trunking), [ACARS](#acars), [ATIS](#atis),
+  [DMR](#dmr), [P25 trunking](#p25-trunking), [NXDN](#nxdn), [ACARS](#acars), [ATIS](#atis),
   [Signal / SNR](#signal--snr), [Transcription](#transcription)
 - [Recordings, logs and data](#recordings-logs-and-data) ·
   [Look and feel](#look-and-feel) · [Remote control, alerts and streams](#remote-control-alerts-and-streams)
@@ -527,6 +531,7 @@ with the program:
 | [Morse (CW)](#morse-code-cw) | any mode | Morse text; finds the pitch and speed by itself |
 | [DMR](#dmr) | FM 12.5 kHz | Calls with talkgroup, radio ID, slot, talker alias; encrypted calls flagged; the digital buzz silenced |
 | [P25 trunking](#p25-trunking) | a P25 control channel | System, sites and every grant; a call log and CSV; follows calls on a spare dongle |
+| [NXDN](#nxdn) | FM 6.25 kHz (NXDN48, NEXEDGE 4800) or 12.5 kHz (NXDN96) | Type-C trunked and conventional calls: talkgroup, unit ID, encryption; follows calls; voice through DSD-FME |
 | P25 / NXDN / dPMR | FM | Identifies the mode; P25 NAC and frame types |
 | TETRA / VDL2 identifier | FM, AM | Recognises TETRA and VDL Mode 2 carriers |
 | [ACARS](#acars) | AM 10 kHz, 131.550 / 131.725 MHz | Aircraft data-link messages, CRC-checked |
@@ -560,8 +565,8 @@ with its own README (settings and details) and tests.
 - Each decoder runs on its own thread, so a slow one can't hold up the audio. If
   one can't keep up, it skips blocks, and *Plugins…* says how many.
 
-Nothing is ever decrypted. NXDN, dPMR, TETRA and VDL2 are identified, not
-decoded; FLEX page contents and specific ISM sensor formats aren't decoded yet;
+Nothing is ever decrypted. dPMR, TETRA and VDL2 are identified, not
+decoded (NXDN is decoded by *NXDN*); FLEX page contents and specific ISM sensor formats aren't decoded yet;
 DMR Capacity Plus is recognised but not followed. Voice in DMR and P25 uses
 proprietary codecs, so it is played through a decoder program you install
 yourself.
@@ -736,6 +741,35 @@ PPM correction, and give the control channel a strong signal. The decoder was
 checked on off-air TACN recordings (simulcast CQPSK) and synthetic control
 channels; DSD-FME itself couldn't be run in testing, so the voice path was
 tested against a stand-in program.
+
+### NXDN
+
+Decodes **NXDN**, the digital mode of Kenwood NEXEDGE and Icom IDAS radios, in both
+widths: **NXDN48** (2400 symbols/s on 6.25 kHz channels, which Kenwood calls
+NEXEDGE 4800) and **NXDN96** (4800 symbols/s, 12.5 kHz). It is modelled on
+*P25 trunking* and works the same way:
+
+- Put an FM channel (6.25 or 12.5 kHz) on a **Type-C trunking control channel** or
+  on a **conventional** NXDN channel and attach *NXDN*. It finds the symbol rate
+  and the kind of channel by itself; *Messages* shows the system, site and RAN.
+- **Calls** are listed with the talkgroup (or the unit called), the calling unit's
+  ID, the channel and frequency, emergency and encryption (scrambler, DES or AES,
+  and the key ID), in its tab and a daily `nxdn-calls-YYYY-MM-DD.csv`.
+- **Following calls.** Type-C control channels send channel numbers, so give the
+  plugin their frequencies (*Channel plan* in its settings, e.g. `1=451.0125,
+  2=451.0250` or `1-40=451.0125/6.25`). Calls are then followed like P25 calls: on
+  a dongle that covers the frequency, or on an extra one set to *follow trunked
+  voice calls*.
+- **Voice** goes through your own **DSD-FME** (`-fi` for NXDN48, `-fn` for NXDN96),
+  on followed calls and on conventional channels, where it replaces the digital
+  noise. **Encrypted calls** are muted or ignored, never decrypted.
+- **Advanced mode** adds priority, channel, RAN, system and encryption columns, and
+  site, service, control channel, adjacent site, registration and disconnect rows.
+
+It was tested end to end with synthetic NXDN signals but not yet with off-air
+recordings; if frames are found but nothing decodes, *Messages* says so and asks
+for a short IQ recording (*Radio → Record IQ*). Details:
+[plugins/nxdn/README.md](plugins/nxdn/README.md).
 
 ### ACARS
 
@@ -1223,7 +1257,7 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-About 710 tests: the program's own (`tests/`) and each plugin's
+About 730 tests: the program's own (`tests/`) and each plugin's
 (`plugins/<name>/tests/`). On a headless Linux box, set
 `QT_QPA_PLATFORM=offscreen`. They cover:
 

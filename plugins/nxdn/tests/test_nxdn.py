@@ -1,0 +1,294 @@
+"""NXDN: the demodulator, the frame layer (LICH, scrambling, coded channels, the flywheel), messages,
+the channel plan, and the plugin on control channels, followed traffic channels and conventional
+channels, with a synthetic NXDN transmitter built from the same definitions."""
+
+from __future__ import annotations
+
+import csv
+import random
+import time
+
+import numpy as np
+import pytest
+
+from sdrscanner.plugins.api import ChannelBlock
+from sdrscanner.plugins.testing import FakeHost
+from nxdn import NXDNPlugin
+from nxdn import frames as F
+from nxdn import messages as M
+from nxdn.demod import FSK4Demod, modulate, slice_dibits
+from nxdn.plugin import BASE_COLUMNS, DETAIL_COLUMNS, EVENT_COLUMNS, parse_plan
+
+RAN = 9
+LOC = (0 << 22) | (123 << 12) | 45                   # global location: system 123, site 45
+
+
+def cac_info(msg: bytes, ran: int = RAN) -> list[int]:
+    return F.bits_of(3, 2) + F.bits_of(ran, 6) + F.bits_of(int.from_bytes(msg[:18].ljust(18, b"\0"), "big"), 144)
+
+
+def facch_info(msg: bytes) -> list[int]:
+    return F.bits_of(int.from_bytes(msg[:10].ljust(10, b"\0"), "big"), 80)
+
+
+def sacch_superframe(msg: bytes, ran: int = RAN) -> list[list[int]]:
+    """A 72-bit message as the four SACCH parts of a superframe (positions 3, 2, 1, 0)."""
+    bits = F.bits_of(int.from_bytes(msg[:9].ljust(9, b"\0"), "big"), 72)
+    return [F.bits_of(sr, 2) + F.bits_of(ran, 6) + bits[18 * i:18 * i + 18] for i, sr in enumerate((3, 2, 1, 0))]
+
+
+def control_signal(*msgs: bytes, repeats: int = 3, baud: int = 2400, snr: float = 22.0, seed: int = 0):
+    dib = []
+    for _ in range(repeats):
+        for m in (M.build_site(LOC, (7,)),) + msgs:
+            dib += F.cac_frame(cac_info(m))
+    return modulate(np.array(dib), baud=baud, snr_db=snr, offset_hz=150.0, timing=0.3, seed=seed)
+
+
+def traffic_signal(vcall: bytes, frames: int = 8, release: bytes = b"", rf: int = F.RTCH, baud: int = 2400,
+                   facch: bool = True, seed: int = 1):
+    """A call on a traffic (or conventional) channel: a FACCH1 VCALL, voice frames with the VCALL in the
+    SACCH superframe, then a release."""
+    dib = []
+    parts = sacch_superframe(vcall)
+    if facch:
+        dib += F.traffic_frame(parts[0], facch_info(vcall), rf=rf)
+    for i in range(frames):
+        dib += F.traffic_frame(parts[(i + (1 if facch else 0)) % 4], rf=rf, voice_fill=i & 1)
+    if release:
+        dib += F.traffic_frame(parts[0], facch_info(release), rf=rf)
+        dib += F.traffic_frame(parts[1], facch_info(release), rf=rf)
+    return modulate(np.array(dib), baud=baud, snr_db=22.0, offset_hz=-120.0, timing=0.6, seed=seed)
+
+
+def feed(p, x, cid="cc", name="CC", freq=451.0e6, block=2400):
+    for i in range(0, len(x), block):
+        p.process(ChannelBlock(cid, name, freq, "FM", 48_000, x[i:i + block], time.time(), -40.0, True, i, True,
+                               iq_center=freq))
+
+
+class Host(FakeHost):
+    def __init__(self, *a, lookup=None, **k):
+        super().__init__(NXDNPlugin, *a, **k)
+        self.follows, self.ended, self._lookup = [], [], lookup or {}
+
+    def follow(self, frequency, mode="FM", bandwidth=12500.0, label="", record=False, audio_device="", hold=2.0,
+               decoders=(), talkgroup=None, source=None):
+        self.follows.append({"freq": frequency, "bw": bandwidth, "label": label, "tg": talkgroup,
+                             "decoders": list(decoders)})
+        return f"n-{len(self.follows)}"
+
+    def end_follow(self, fid):
+        self.ended.append(fid)
+
+    def lookup(self, kind, key):
+        return self._lookup.get((kind, key))
+
+
+# ---------------------------------------------------------------------------- physical and frame layers
+@pytest.mark.parametrize("baud", [2400, 4800])
+def test_demod_recovers_symbols(baud):
+    rng = np.random.default_rng(baud)
+    d = rng.integers(0, 4, 3000)
+    x = modulate(d, baud=baud, snr_db=16, offset_hz=-400, timing=0.45, seed=2, deviation_scale=0.85)
+    dm = FSK4Demod(48_000, baud)
+    got = slice_dibits(np.concatenate([dm.push(x[i:i + 1000]) for i in range(0, len(x), 1000)]))
+    lag = max(range(-30, 30), key=lambda k: np.mean(got[400 + k:2000 + k] == d[400:2000]))
+    assert np.mean(got[400 + lag:2600 + lag] == d[400:2600]) > 0.999
+    assert abs(dm.offset_hz + 400) < 60
+
+
+def test_lich_and_scrambling():
+    for rf in range(4):
+        for fct in range(4):
+            dib = F.lich_dibits(rf, fct, 2, 1)
+            soft = [F.DIBIT_LEVEL[d] for d in dib]
+            assert F.lich_decode(soft) == {"rf": rf, "fct": fct, "option": 2, "direction": 1,
+                                           "raw": F.lich_decode(soft)["raw"]}
+    bad = [F.DIBIT_LEVEL[d] for d in F.lich_dibits(F.RCCH, 0)]
+    bad[0] = -bad[0]                                         # one bit wrong: the parity catches it
+    assert F.lich_decode(bad) is None
+    pn = F.pn_sequence(511 + 20)
+    assert pn[:20] == pn[511:531] and 200 < sum(pn[:511]) < 300   # a maximal-length 9-bit sequence
+    d = [random.Random(1).randrange(4) for _ in range(F.PAYLOAD_SYMBOLS)]
+    assert F.scramble_dibits(F.scramble_dibits(d)) == d
+
+
+@pytest.mark.parametrize("name", ["sacch", "facch1", "cac"])
+def test_coded_channels(name):
+    rng = random.Random(len(name))
+    info = [rng.randrange(2) for _ in range(F.INFO_BITS[name])]
+    sent = F.encode_channel(name, info)
+    assert len(sent) == {"sacch": 60, "facch1": 144, "cac": 300}[name]
+    assert F.decode_channel(name, sent) == info
+    bad = sent[:]
+    for i in rng.sample(range(len(bad)), 2):
+        bad[i] ^= 1
+    assert F.decode_channel(name, bad) == info                  # corrected
+    noise = [[rng.randrange(2) for _ in sent] for _ in range(200)]
+    assert not any(F.decode_channel(name, n, F.MAX_ERRORS[name]) for n in noise)
+
+
+def test_the_flywheel_ignores_lone_syncs_and_noise():
+    got = []
+    rx = F.FrameReceiver(lambda k, i: got.append(k))
+    one = F.cac_frame(cac_info(M.build_site(LOC)))
+    rx.push(np.array([F.DIBIT_LEVEL[d] for d in one + [0] * 300], np.float32))
+    assert got == []                                         # one frame alone: not confirmed
+    rx.push(np.array([F.DIBIT_LEVEL[d] for d in one], np.float32))
+    assert got.count("lich") == 0                            # 300 symbols later: not a frame apart
+    rx2 = F.FrameReceiver(lambda k, i: got.append(k))
+    rx2.push(np.array([F.DIBIT_LEVEL[d] for d in one * 3], np.float32))
+    assert got.count("lich") == 3 and got.count("cac") == 3
+    got.clear()
+    noise = np.random.default_rng(5).normal(0, 2.2, 200_000).astype(np.float32)
+    rx3 = F.FrameReceiver(lambda k, i: got.append(k))
+    rx3.push(noise)
+    assert got == []
+    got.clear()                                              # an inverted signal (spectrum flipped) decodes too
+    rx4 = F.FrameReceiver(lambda k, i: got.append(k))
+    rx4.push(-np.array([F.DIBIT_LEVEL[d] for d in one * 3], np.float32))
+    assert got.count("cac") == 3 and rx4.inverted
+
+
+# ---------------------------------------------------------------------------- messages and the plan
+def test_messages():
+    g = M.parse(M.build_grant(2001, 1000, 517, emergency=True, timer=5))
+    assert g == {"kind": "grant", "data": False, "emergency": True, "visitor": False, "priority": 0, "call_type": 1,
+                 "group": True, "duplex": False, "mode": 0, "source": 2001, "destination": 1000, "timer": 5,
+                 "channel": 517}
+    v = M.parse(M.build_vcall(2001, 3002, group=False, cipher=2, key=5))
+    assert (v["kind"], v["group"], v["cipher"], v["key"], v["destination"]) == ("vcall", False, 2, 5, 3002)
+    assert M.parse(M.build_release(2001, 1000))["kind"] == "release"
+    site = M.parse(M.build_site(LOC, (7,)))
+    assert (site["kind"], site["system"], site["site"], site["category"], site["channels"]) == ("site", 123, 45, 0, [7])
+    adj = M.parse(M.build_adjacent((LOC + 1, 9), ((2 << 22) | (5 << 8) | 3, 11)))
+    assert [(a["site"], a["channel"]) for a in adj["sites"]] == [(46, 9), (3, 11)]
+    assert adj["sites"][1]["system"] == 5 and adj["sites"][1]["category"] == 2
+    assert M.parse(M.build_group_registration(2001, 1000)) == {"kind": "group_registration", "result": 0,
+                                                               "source": 2001, "group": 1000}
+    other = M.parse(bytes([0x3E, 1, 2, 3]))
+    assert other == {"kind": "other", "type": 0x3E, "raw": "3e010203"}
+    assert M.parse(bytes([M.VCALL_ASSGN, 0])) is None
+
+
+def test_channel_plan():
+    plan, bad = parse_plan("1=451.0125, 2=451.025; 10-12=452.000/6.25, junk, 5-3=451, 20=9999")
+    assert plan == {1: 451_012_500.0, 2: 451_025_000.0, 10: 452_000_000.0, 11: 452_006_250.0, 12: 452_012_500.0}
+    assert bad == ["junk", "5-3=451", "20=9999"]
+
+
+# ---------------------------------------------------------------------------- the plugin
+def test_control_channel_calls_follow_and_csv(tmp_path):
+    host = Host(data_dir=tmp_path, channel_plan="5=451.5000", call_timeout=1.0,
+                lookup={("talkgroup", 1000): {"name": "Fire Ops"}})
+    p = NXDNPlugin(host)
+    feed(p, control_signal(M.build_grant(2001, 1000, 5), M.build_grant(2002, 1100, 6)))
+    assert host.follows and host.follows[0]["freq"] == 451_500_000.0 and host.follows[0]["bw"] == 6_250.0
+    assert host.follows[0]["tg"] == 1000 and "Fire Ops" in host.follows[0]["label"] and len(host.follows) == 1
+    rows = {r["talkgroup"]: r for r in host.final()}
+    assert rows[1000]["source"] == 2001 and rows[1000]["tg_name"] == "Fire Ops" and rows[1000]["site"] == "123-45"
+    assert rows[1000]["status"] == "following" and rows[1000]["frequency"] == 451.5
+    assert rows[1100]["status"] == "channel 6 (not in the channel plan)"
+    assert any("system 123 site 45" in m and "RAN 9" in m for m in host.messages)
+    assert any("channel 6 isn't in the channel plan" in m for m in host.messages)
+    time.sleep(1.2)
+    feed(p, control_signal(repeats=2))                       # no more grants: the calls end
+    assert host.ended == ["n-1"]
+    p.stop()
+    (log,) = tmp_path.glob("nxdn-calls-*.csv")
+    lines = list(csv.DictReader(log.open(encoding="utf-8")))
+    by = {r["talkgroup"]: r for r in lines}
+    assert by["1000"]["unit"] == "2001" and by["1000"]["talkgroup_name"] == "Fire Ops" and by["1000"]["ran"] == "9"
+    assert by["1000"]["frequency_mhz"] == "451.50000" and by["1100"]["channel"] == "6"
+
+
+def test_nxdn96_found_automatically():
+    host = Host(follow=False, csv=False, channel_plan="5=452.0")
+    p = NXDNPlugin(host)
+    feed(p, control_signal(M.build_grant(2001, 1000, 5), baud=4800))
+    assert any(r["talkgroup"] == 1000 and r["frequency"] == 452.0 for r in host.final())
+    assert next(iter(p._sites.values())).link.baud == 4800
+    assert any("NXDN96 control channel" in m for m in host.messages)
+
+
+def _followed(tmp_path, **settings):
+    host = Host(data_dir=tmp_path, csv=False, channel_plan="5=451.5000", **settings)
+    p = NXDNPlugin(host)
+    feed(p, control_signal(M.build_grant(2001, 1000, 5)))
+    assert host.follows
+    return host, p
+
+
+def test_followed_call_details_and_release(tmp_path):
+    host, p = _followed(tmp_path)
+    feed(p, traffic_signal(M.build_vcall(2003, 1000), release=M.build_release(2003, 1000)), cid="follow:n-1")
+    rows = [r for r in host.final() if r["talkgroup"] == 1000]
+    assert rows[-1]["source"] == 2003 and rows[-1]["status"] == "ended" and host.ended == ["n-1"]
+    assert not p._follows
+
+
+@pytest.mark.parametrize("mode", ["mute", "ignore"])
+def test_encrypted_followed_calls(tmp_path, mode):
+    host, p = _followed(tmp_path, encrypted=mode)
+    feed(p, traffic_signal(M.build_vcall(2003, 1000, cipher=3, key=12)), cid="follow:n-1")
+    row = [r for r in host.final() if r["talkgroup"] == 1000][-1]
+    assert "ENCRYPTED" in row["flags"]
+    if mode == "mute":
+        assert row["status"] == "encrypted (muted)" and p._follows["n-1"].muted
+        p._decoded("n-1", np.ones(160, np.float32) * 0.1)
+        assert not host.audio
+    else:
+        assert row["status"] == "encrypted (ignored)" and host.ended == ["n-1"] and not p._follows
+
+
+def test_conventional_channel(tmp_path):
+    host = Host(data_dir=tmp_path, alert_tgs="77", lookup={("talkgroup", 77): {"name": "Yard"}})
+    p = NXDNPlugin(host)
+    x = traffic_signal(M.build_vcall(4001, 77), frames=12, rf=F.RDCH, facch=False,
+                       release=M.build_release(4001, 77))
+    seen_voice = []
+    for i in range(0, len(x), 2400):
+        p.process(ChannelBlock("conv", "Conv", 452.1e6, "FM", 48_000, x[i:i + 2400], time.time(), -40.0, True, i,
+                               True, iq_center=452.1e6))
+        seen_voice.append(p.wants_audio_for("conv"))
+    rows = [r for r in host.final() if r.get("talkgroup") == 77]
+    assert rows and rows[-1]["source"] == 4001 and rows[-1]["tg_name"] == "Yard"
+    assert rows[-1]["type"] == "group (conventional)" and rows[-1]["status"] == "ended" and rows[-1]["alert"]
+    assert host.alerts and "talkgroup 77" in host.alerts[0]
+    assert any(seen_voice)                              # its noise is replaced by the decoded voice meanwhile
+    assert any("conventional" in m for m in host.messages)
+
+
+def test_basic_and_advanced_columns_and_rows(tmp_path):
+    host = Host(data_dir=tmp_path, follow=False, advanced=True, channel_plan="5=451.5")
+    p = NXDNPlugin(host)
+    feed(p, control_signal(M.build_grant(2001, 1000, 5), M.build_adjacent((LOC + 1, 9)),
+                           M.build_group_registration(2005, 1000), bytes([0x3E, 1, 2])))
+    rows = host.final()
+    by = {}
+    for r in rows:
+        by.setdefault(r.get("event"), []).append(r)
+    assert by["Site"][0]["details"].startswith("system 123 site 45 (global)") and len(by["Site"]) == 1
+    assert "channel 9" in by["Adjacent site"][0]["details"]
+    assert by["Group registration"][0]["source"] == 2005 and by["Group registration"][0]["talkgroup"] == 1000
+    assert "Not decoded" not in by                       # off unless asked for
+    call = by["Call"][-1]
+    assert (call["channel"], call["ran"], call["system"]) == (5, 9, 123)
+    setting = lambda k: host.setting(k)                  # noqa: E731
+    assert set(NXDNPlugin.visible_columns(setting)) == set(BASE_COLUMNS) | set(EVENT_COLUMNS) | set(DETAIL_COLUMNS)
+    p.stop()
+    assert list(tmp_path.glob("nxdn-events-*.csv"))
+    basic = Host(follow=False, csv=False)
+    assert NXDNPlugin.visible_columns(lambda k: basic.setting(k)) == BASE_COLUMNS
+    q = NXDNPlugin(basic)
+    feed(q, control_signal(M.build_adjacent((LOC + 1, 9))))
+    assert not any("event" in r for r in basic.final())
+
+
+def test_frames_that_never_decode_are_reported(monkeypatch):
+    host = Host(follow=False, csv=False)
+    p = NXDNPlugin(host)
+    monkeypatch.setattr(F, "MAX_ERRORS", {"sacch": -1, "facch1": -1, "cac": -1})     # as if the coding differed
+    feed(p, control_signal(repeats=70))
+    assert any("none of their contents decoded" in m for m in host.messages)

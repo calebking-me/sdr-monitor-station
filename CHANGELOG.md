@@ -6,6 +6,16 @@ the [README](README.md) describes the program as it is now.
 
 ## 0.9.6
 
+- **NXDN decoder.** A new *NXDN* plugin, modelled on *P25 trunking*: NXDN48
+  (Kenwood NEXEDGE 4800, 6.25 kHz) and NXDN96 (12.5 kHz), Type-C trunking control
+  channels and conventional channels. It lists calls (talkgroup or unit called,
+  calling unit, channel and frequency, emergency, encryption type and key ID) in
+  its tab and a daily CSV file, follows trunked calls on a spare dongle using
+  your channel plan, reads the calls' signalling on the traffic channel, plays
+  the voice through your own DSD-FME (on followed calls and conventional
+  channels), mutes or ignores encrypted calls, and has an Advanced mode (site,
+  service, control channel, adjacent site, registration rows). Tested with
+  synthetic NXDN signals; not yet with off-air recordings.
 - **P25 Advanced mode.** A new setting of the *P25 trunking* decoder gathers all
   the metadata a system sends in the clear, with a tick box per kind:
   - talkgroup affiliations and location registrations;
