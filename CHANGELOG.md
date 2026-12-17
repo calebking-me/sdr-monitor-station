@@ -41,7 +41,26 @@ the [README](README.md) describes the program as it is now.
 - **Choose a decoder table's columns:** right-click the column titles. The choice
   is kept, and *Export CSV…* writes the columns on screen.
 - **Plugin API 5:** `Plugin.visible_columns()` picks the columns to show for the
-  current settings.
+  current settings; `Plugin.trunking` adds the program's trunking tabs to a
+  plugin's settings, with `lookup("system", …)`, talkgroup and site lookups per
+  system, and `follow(…, system=…)`.
+- **System configurations for trunking.** *Radio → Talkgroups & trunking* moved to
+  tabs in the settings of the *P25 trunking*, *NXDN* and *DMR* decoders
+  (*Plugins → Plugins… → Settings…*): *Systems*, *Talkgroups*, *Sites* (NXDN:
+  *Channel plans*) and *Following*. Talkgroups and sites are now named lists, and
+  a system configuration pairs one talkgroup list with one site list, so several
+  systems can be set up at once; each control channel uses the configuration its
+  frequency or system ID belongs to, and new talkgroups are added to its list.
+  Earlier profiles' talkgroups and sites become the first configuration.
+- Edit several talkgroups or sites at once (select them, *Edit selected…*; only the
+  ticked settings change), change a talkgroup's number, and *Export CSV…* for
+  talkgroup and site lists (the files import back as they were).
+- **NXDN channel plans from RadioReference.** The *Channel plan* setting became the
+  *Channel plans* tab: paste a site's frequencies as copied from RadioReference
+  (`453.400c 452.4375 453.125 …`, numbered in the order given, `c` for the control
+  channel) or a whole site table. Each control channel uses its own site's plan.
+- A talkgroup missing from the list is no longer followed when *Follow unknown
+  talkgroups* is off and *Add talkgroups not in the list* is off too.
 - Fix: in plugin settings, apostrophes and some other characters in the help
   text showed as codes ("can&#x27;t" instead of "can't").
 - Fix: on a channel with a CTCSS tone or DCS code, a transmission with the right

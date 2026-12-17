@@ -138,12 +138,27 @@ def _runner(pm, lp):
     count = [0]
 
     def run(samples, mode: str = "FM", settings: dict | None = None, rate: float | None = None,
-            frequency: float | None = None) -> list[dict]:
-        """Feed a test signal. IQ plugins get complex samples at `rate` (default: the plugin's iq_rate)."""
-        from .plugins.api import INPUT_IQ
+            frequency: float | None = None, trunk_systems: dict | None = None) -> list[dict]:
+        """Feed a test signal. IQ plugins get complex samples at `rate` (default: the plugin's iq_rate).
+        trunk_systems: the user's trunking data while it runs (talkgroup lists, site lists and system
+        configurations, as saved in a profile), for host.lookup()."""
         count[0] += 1
         if settings:
             pm.set_settings(lp.id, settings)
+        old_lookup = pm.lookup_fn
+        if trunk_systems is not None:
+            from types import SimpleNamespace
+
+            from .trunking import TrunkLibrary, make_lookup
+            data = SimpleNamespace(trunk_systems=TrunkLibrary.from_dict(trunk_systems))
+            pm.lookup_fn = make_lookup(lambda: data)
+        try:
+            return _feed(samples, mode, settings, rate, frequency)
+        finally:
+            pm.lookup_fn = old_lookup
+
+    def _feed(samples, mode, settings, rate, frequency) -> list[dict]:
+        from .plugins.api import INPUT_IQ
         freq = frequency or 150e6 + count[0] * 25e3
         cfg = ChannelConfig(name=f"Self-test {count[0]}", frequency=freq, mode=mode, decoders=[lp.id])
         t0 = time.time()

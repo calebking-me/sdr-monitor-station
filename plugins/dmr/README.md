@@ -21,7 +21,7 @@ Change them in *Plugins → Plugins… → Settings…*. They are kept per user 
 | Decoder output sample rate (Hz) | 8000 | — |
 | Decoder output channels | Mono | — |
 | Decode while the squelch is closed | off | Normally only blocks with the squelch open are decoded |
-| Follow Tier III voice grants (trunking) | off | On a DMR Tier III control channel, receive each voice call on its traffic channel as a temporary channel (needs the channel plan below; see Radio > Talkgroups & trunking) |
+| Follow Tier III voice grants (trunking) | off | On a DMR Tier III control channel, receive each voice call on its traffic channel as a temporary channel (needs the channel plan below). The Talkgroups tab of the plugin's settings names talkgroups and locks them out; the Following tab sets how calls are received |
 | Trunking channel plan | (empty) | Logical channel numbers and their frequencies in MHz, e.g. 1=451.0125, 2=451.5125 |
 | Wrap long text in the table | off | Long messages wrap onto several lines instead of being cut off at the column edge |
 

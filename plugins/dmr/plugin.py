@@ -490,6 +490,7 @@ class DmrPlugin(Plugin):
     input = INPUT_DISCRIMINATOR
     modes = ("FM",)
     replaces_audio = True
+    trunking = ("talkgroups", "following")         # the program's tabs in the settings (API 5; ignored before)
     columns = (("time", "Time"), ("channel", "Channel"), ("slot", "Slot"), ("cc", "CC"), ("type", "Call"),
                ("to", "To (talkgroup / ID)"), ("from", "From (radio ID)"), ("alias", "Talker alias"),
                ("duration", "Seconds"), ("status", "Status"))
@@ -511,7 +512,8 @@ class DmrPlugin(Plugin):
                 "Normally only blocks with the squelch open are decoded"),
         Setting("follow", "Follow Tier III voice grants (trunking)", "bool", False,
                 "On a DMR Tier III control channel, receive each voice call on its traffic channel as a "
-                "temporary channel (needs the channel plan below; see Radio > Talkgroups & trunking)"),
+                "temporary channel (needs the channel plan below). The Talkgroups tab names talkgroups and locks "
+                "them out; the Following tab sets how calls are received"),
         Setting("channel_plan", "Trunking channel plan", "text", "",
                 "Logical channel numbers and their frequencies in MHz, e.g. 1=451.0125, 2=451.5125"),
         word_wrap_setting(False),

@@ -227,7 +227,8 @@ class P25Plugin(Plugin):
                    "program doesn't include). Encrypted calls are muted or ignored, never decrypted.")
     version = "2.1"
     author = "SDR Scanner"
-    api_version = 3
+    api_version = 5
+    trunking = ("talkgroups", "sites", "following")
     input = INPUT_IQ
     iq_rate = 48_000.0
     modes = ("FM",)
@@ -241,7 +242,7 @@ class P25Plugin(Plugin):
     settings = (
         Setting("follow", "Follow voice calls", "bool", True,
                 "Receive each call on its voice channel (on a receiver that covers it, or on an extra receiver "
-                "set to follow trunked voice calls). Talkgroups locked out in Radio > Talkgroups are not followed."),
+                "set to follow trunked voice calls). Talkgroups locked out in the Talkgroups tab are not followed."),
         Setting("decoder", "DSD-FME program", "text", "",
                 "Full path of your dsd-fme executable (e.g. C:\\dsd-fme\\dsd-fme.exe). It decodes the voice; "
                 "without it calls are logged and followed but not heard. Only enter programs you trust."),
@@ -454,7 +455,8 @@ class P25Plugin(Plugin):
         text = f"system {s.sysid:03X}" + (f" (WACN {s.wacn:05X})" if s.wacn is not None else "")
         if s.site is not None:
             text += f", RFSS {s.rfss} site {s.site}"
-            info = self._lookup("site", (s.sysid, s.rfss, s.site))
+            info = self._lookup("site", {"system": self._system(s), "sysid": s.sysid, "rfss": s.rfss,
+                                         "site": s.site})
             if info and info.get("name"):
                 text += f" — {info['name']}"
         if s.nac is not None:
@@ -462,6 +464,15 @@ class P25Plugin(Plugin):
         if text != s.announced:
             s.announced = text
             self.host.message(f"{s.name}: {text}")
+
+    def _system(self, s: _Site) -> Optional[str]:
+        """The id of the user's system configuration this control channel belongs to (its talkgroups and
+        sites), found by its frequency, system ID and site; None without any."""
+        info = self._lookup("system", {"frequency": s.freq, "sysid": s.sysid, "rfss": s.rfss, "site": s.site})
+        return info.get("id") if info else None
+
+    def _tg_info(self, s: _Site, tg: int) -> Optional[dict]:
+        return self._lookup("talkgroup", {"tg": tg, "system": self._system(s)})
 
     def _lookup(self, kind: str, key) -> Optional[dict]:
         fn = getattr(self.host, "lookup", None)
@@ -514,7 +525,7 @@ class P25Plugin(Plugin):
         tg = e.get("talkgroup")
         name = ""
         if tg:
-            info = self._lookup("talkgroup", tg)
+            info = self._tg_info(s, tg)
             name = (info or {}).get("name", "")
         freq = None
         if e.get("channel"):
@@ -625,7 +636,8 @@ class P25Plugin(Plugin):
         if k == "data_channel":
             return {"key": (), "channel": m["channel"], "details": "data (SNDCP) channel of this site"}
         if k == "adjacent":
-            info = self._lookup("site", (m["sysid"], m["rfss"], m["site"]))
+            info = self._lookup("site", {"system": self._system(s), "sysid": m["sysid"], "rfss": m["rfss"],
+                                         "site": m["site"]})
             name = f" ({info['name']})" if info and info.get("name") else ""
             return {"key": (m["sysid"], m["rfss"], m["site"]), "channel": m["channel"],
                     "details": f"system {m['sysid']:03X} RFSS {m['rfss']} site {m['site']}{name}: "
@@ -671,7 +683,7 @@ class P25Plugin(Plugin):
             call.last = now
             if call.freq is None and freq is not None:          # the band plan has arrived since
                 call.freq, call.slot = freq, slot
-                call.status = self._maybe_follow(s, call, self._lookup("talkgroup", tg) if group else None)
+                call.status = self._maybe_follow(s, call, self._tg_info(s, tg) if group else None)
                 call.shown = 0.0
             if g.get("source"):
                 call.source = g["source"]
@@ -682,7 +694,7 @@ class P25Plugin(Plugin):
             if not call.fid and call.unfollowed_at and call.status in FOLLOWING and call.freq is not None \
                     and now - call.unfollowed_at >= REFOLLOW_S:
                 call.unfollowed_at = 0.0                   # its follow ended but the call goes on
-                call.status = self._maybe_follow(s, call, self._lookup("talkgroup", tg) if group else None)
+                call.status = self._maybe_follow(s, call, self._tg_info(s, tg) if group else None)
                 call.shown = 0.0
             self._show(s, call, now)
             return
@@ -691,7 +703,7 @@ class P25Plugin(Plugin):
         if freq is None and g["channel"] not in s.no_plan_warned:
             s.no_plan_warned.add(g["channel"])
         self._calls_n += 1
-        info = self._lookup("talkgroup", tg) if group else None
+        info = self._tg_info(s, tg) if group else None
         call = _Call(self._calls_n, key, tg, group, g.get("source"), g["channel"], freq, slot, now, now,
                      encrypted=bool(g.get("encrypted")), emergency=bool(g.get("emergency")),
                      patch=bool(g.get("patch")), name=(info or {}).get("name", "") if info else "")
@@ -732,7 +744,7 @@ class P25Plugin(Plugin):
             label += f" ← {call.source}"
         fid = self.host.follow(call.freq, "FM", 12_500.0, label=label[:64], hold=VOICE_HOLD_S,
                                decoders=[self.id], talkgroup=call.tg if call.group else None,
-                               source=call.source)
+                               source=call.source, system=self._system(s))
         if not fid:
             return "not followed (no receiver free)"
         f = _Follow(fid, call.freq, 2 if call.slot is not None else 1, s.cid, channel_id=FOLLOW_PREFIX + fid)

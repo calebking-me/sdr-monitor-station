@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
     QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
     QScrollArea, QSpinBox, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 
 from ..activity import csv_safe
@@ -463,12 +463,13 @@ def _set_widget_value(s: Setting, w, value) -> None:
 
 
 class PluginSettingsDialog(QDialog):
-    """A form built from a plugin's Setting list."""
+    """A form built from a plugin's Setting list, and the program's trunking tabs (Plugin.trunking)."""
 
-    def __init__(self, title: str, settings: tuple, values: dict, parent=None):
+    def __init__(self, title: str, settings: tuple, values: dict, parent=None, trunk=None, pages: tuple = ()):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.settings = list(settings)
+        self.trunk_tabs = None
         self.widgets = {}
         body = QWidget()
         form = QFormLayout(body)
@@ -504,12 +505,36 @@ class PluginSettingsDialog(QDialog):
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setWidget(body)
         lay = QVBoxLayout(self)
-        lay.addWidget(scroll)
-        lay.addWidget(buttons)
         self.setMinimumWidth(560)
         screen = QApplication.primaryScreen()
-        tall = screen.availableGeometry().height() if screen is not None else 900
-        self.resize(600, min(int(tall * 0.8), body.sizeHint().height() + 90))
+        avail = screen.availableGeometry() if screen is not None else None
+        tall = avail.height() if avail is not None else 900
+        if trunk is not None and pages:
+            from .trunkpages import TrunkTabs
+            self.trunk_tabs = TrunkTabs(trunk, tuple(pages))
+            self.tabs = QTabWidget()
+            if self.settings:
+                self.tabs.addTab(scroll, "Settings")
+            for name, page in self.trunk_tabs.pages:
+                self.tabs.addTab(page, name)
+            lay.addWidget(self.tabs, 1)
+            wide = avail.width() if avail is not None else 1400
+            self.resize(min(1060, int(wide * 0.9)), min(int(tall * 0.85), 700))
+        else:
+            self.tabs = None
+            lay.addWidget(scroll)
+            self.resize(600, min(int(tall * 0.8), body.sizeHint().height() + 90))
+        lay.addWidget(buttons)
+
+    def show_tab(self, name: str) -> None:
+        if self.tabs is not None:
+            for i in range(self.tabs.count()):
+                if self.tabs.tabText(i) == name:
+                    self.tabs.setCurrentIndex(i)
+
+    def trunk_result(self):
+        """The edited trunking data (TrunkEdit), or None when the plugin has no trunking tabs."""
+        return self.trunk_tabs.commit() if self.trunk_tabs is not None else None
 
     def press(self, s: Setting) -> None:
         """A setting's button: the plugin's function, which may give the setting a new value."""
@@ -542,10 +567,13 @@ class PluginsDialog(QDialog):
 
     COLUMNS = ["On", "Plugin", "Version", "From", "Status"]
 
-    def __init__(self, manager: PluginManager, open_folder: Callable[[], None], parent=None):
+    def __init__(self, manager: PluginManager, open_folder: Callable[[], None], parent=None,
+                 trunk: Optional[tuple] = None):
         super().__init__(parent)
         self.setWindowTitle("Plugins")
         self.manager = manager
+        # (make(plugin id) -> TrunkEdit, apply(TrunkEdit)): the program's trunking data for Plugin.trunking tabs
+        self.trunk = trunk
         self.table = QTableWidget(0, len(self.COLUMNS))
         self.table.setHorizontalHeaderLabels(self.COLUMNS)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -561,7 +589,7 @@ class PluginsDialog(QDialog):
         self.about.setWordWrap(True)
         self.about.setTextFormat(Qt.RichText)
         self.settings_btn = QPushButton("Settings…")
-        self.settings_btn.clicked.connect(self.edit_settings)
+        self.settings_btn.clicked.connect(lambda: self.edit_settings())
         folder = QPushButton("Open plugin folder")
         folder.clicked.connect(open_folder)
         self.reload_btn = QPushButton("Reload")
@@ -663,7 +691,7 @@ class PluginsDialog(QDialog):
                            f"channels.</span>" + self._permissions_html(cls)
                            + (f"<br><span style='color:{palette.tokens()['muted']}'>Files: "
                               f"{html.escape(lp.source)}</span>" if lp.from_folder else ""))
-        self.settings_btn.setEnabled(bool(cls.settings))
+        self.settings_btn.setEnabled(bool(cls.settings) or bool(self._pages(cls)))
 
     @staticmethod
     def _permissions_html(cls) -> str:
@@ -723,11 +751,31 @@ class PluginsDialog(QDialog):
                                     "\n\nNew plugins are loaded when the program starts next time "
                                     "(an updated one can be reloaded here).")
 
-    def edit_settings(self) -> None:
+    def _pages(self, cls) -> tuple:
+        pages = getattr(cls, "trunking", ()) or ()
+        return tuple(p for p in pages if isinstance(p, str)) if self.trunk is not None else ()
+
+    def settings_dialog(self, lp: LoadedPlugin) -> Optional[PluginSettingsDialog]:
+        pages = self._pages(lp.cls)
+        if not lp.cls.settings and not pages:
+            return None
+        edit = self.trunk[0](lp.id) if pages else None
+        return PluginSettingsDialog(f"{lp.name} settings", lp.cls.settings, self.manager.settings_of(lp.id), self,
+                                    trunk=edit, pages=pages)
+
+    def apply_settings(self, lp: LoadedPlugin, dlg: PluginSettingsDialog) -> None:
+        self.manager.set_settings(lp.id, dlg.values())
+        edit = dlg.trunk_result()
+        if edit is not None:
+            self.trunk[1](edit)
+        self.settingsChanged.emit(lp.id)
+
+    def edit_settings(self, tab: str = "") -> None:
         lp = self.selected()
-        if lp is None or not lp.cls.settings:
+        dlg = self.settings_dialog(lp) if lp is not None else None
+        if dlg is None:
             return
-        dlg = PluginSettingsDialog(f"{lp.name} settings", lp.cls.settings, self.manager.settings_of(lp.id), self)
+        if tab:
+            dlg.show_tab(tab)
         if dlg.exec() == QDialog.Accepted:
-            self.manager.set_settings(lp.id, dlg.values())
-            self.settingsChanged.emit(lp.id)
+            self.apply_settings(lp, dlg)

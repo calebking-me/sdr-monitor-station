@@ -22,7 +22,7 @@ from p25 import voice as V
 from p25.demod import SymbolDemod, fsk4_audio, modulate, slice_dibits
 from sdrscanner.receivers import ReceiverPool
 from sdrscanner.tools.sim_source import SimTransmitter, SimulatedSource
-from sdrscanner.trunking import FollowRouter, SiteDB, Talkgroup, TalkgroupDB, make_lookup
+from sdrscanner.trunking import FollowRouter, SiteDB, Talkgroup, TalkgroupDB, TrunkLibrary, make_lookup
 from sdrscanner.plugins.testing import FakeHost
 
 NAC = 0x2A0
@@ -48,22 +48,36 @@ def _feed_iq(plugin, x, cid="cc", name="CC", freq=851.0e6, block=2400):
                                     True, iq_center=freq))
 
 
+
+def user_lookup(entries: dict | None):
+    """The program's own lookup over one P25 system configuration holding the talkgroups in `entries`
+    ({("talkgroup", number): {"name", "lockout"...}}), as the user would have set them up."""
+    from types import SimpleNamespace
+
+    from sdrscanner.trunking import Talkgroup, TrunkLibrary, make_lookup
+    groups = [Talkgroup(k[1], name=v.get("name", ""), lockout=bool(v.get("lockout")))
+              for k, v in (entries or {}).items() if k[0] == "talkgroup"]
+    data = SimpleNamespace(trunk_systems=TrunkLibrary.single("p25", groups))
+    look = make_lookup(lambda: data)
+    return lambda kind, key: look(kind, key, "p25")
+
 class _Host(FakeHost):
     def __init__(self, *a, lookup=None, **k):
         super().__init__(P25Plugin, *a, **k)
         self.follows, self.ended = [], []
-        self._lookup = lookup or {}
+        self._look = user_lookup(lookup)
 
     def follow(self, frequency, mode="FM", bandwidth=12500.0, label="", record=False, audio_device="", hold=2.0,
-               decoders=(), talkgroup=None, source=None):
-        self.follows.append({"freq": frequency, "label": label, "tg": talkgroup, "decoders": list(decoders)})
+               decoders=(), talkgroup=None, source=None, system=None):
+        self.follows.append({"freq": frequency, "label": label, "tg": talkgroup, "decoders": list(decoders),
+                             "system": system})
         return f"p25-{len(self.follows)}"
 
     def end_follow(self, fid):
         self.ended.append(fid)
 
     def lookup(self, kind, key):
-        return self._lookup.get((kind, key))
+        return self._look(kind, key)
 
 
 # ---------------------------------------------------------------------------- demodulator
@@ -326,7 +340,8 @@ def _req(fid, freq, tg):
 
 def test_router_sends_calls_to_the_voice_receiver_by_priority():
     cfg = AppConfig()
-    cfg.talkgroups = TalkgroupDB([Talkgroup(1, name="Fire", priority=1), Talkgroup(2, name="Ops", priority=6)])
+    cfg.trunk_systems = TrunkLibrary.single("p25", [Talkgroup(1, name="Fire", priority=1),
+                                                    Talkgroup(2, name="Ops", priority=6)])
     main, voice = _FakeEngine(851e6), _FakeEngine(146e6, tune=True)
     pm = _PM()
     r = FollowRouter(pm, lambda: [main, voice], lambda: cfg, lambda t: None)
@@ -426,15 +441,15 @@ def test_radioreference_sites_and_lookup():
     n, _ = sd.import_text(RR_SITES.replace("Morristown", "Morristown East"), "TACN", 0x2A5)
     assert [s.name for s in sd.sites].count("Morristown East") == 1 and len(sd.sites) == 2   # replaced
     cfg = AppConfig()
-    cfg.sites = sd
-    cfg.talkgroups = TalkgroupDB([Talkgroup(17500, name="THP", lockout=True)])
+    cfg.trunk_systems = TrunkLibrary.single("p25", [Talkgroup(17500, name="THP", lockout=True)], sd.sites, "TACN")
     look = make_lookup(lambda: cfg)
-    assert look("site", (0x2A5, 1, 10))["name"] == "Knoxville Simulcast"
-    assert look("talkgroup", 17500) == {"name": "THP", "tag": "", "category": "", "priority": 5,
-                                        "lockout": True, "encrypted": False}
-    assert look("talkgroup", "x") is None and look("site", "bad") is None
+    assert look("site", (0x2A5, 1, 10), "p25")["name"] == "Knoxville Simulcast"
+    assert look("talkgroup", 17500, "p25") == {"name": "THP", "tag": "", "category": "", "priority": 5,
+                                               "lockout": True, "encrypted": False}
+    assert look("talkgroup", 17500, "nxdn") is None                 # another plugin's lists
+    assert look("talkgroup", "x", "p25") is None and look("site", "bad", "p25") is None
     back = AppConfig.from_dict(cfg.to_dict())
-    assert back.sites.lookup(0x2A5, 1, 28).county == "Hamblen"
+    assert back.trunk_systems.find_site("p25", sysid=0x2A5, rfss=1, site=28).county == "Hamblen"
     assert SiteDB.from_list([{"site": "x"}, {"site": 3, "freqs": [1e20, 851e6]}]).sites[0].freqs == [851e6]
 
 

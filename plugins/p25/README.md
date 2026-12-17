@@ -6,8 +6,7 @@ emergency flags, writes a CSV call log, and follows calls on a spare receiver. V
 through your own DSD-FME program (P25 voice uses proprietary codecs this program doesn't include).
 Encrypted calls are muted or ignored, never decrypted.
 
-- **Plugin id:** `p25` (version 2.1, by SDR Scanner; needs plugin API 3 or newer; its extra columns are
-  hidden outside Advanced mode from SDR Scanner 0.9.6, plugin API 5)
+- **Plugin id:** `p25` (version 2.1, by SDR Scanner; needs plugin API 5, SDR Scanner 0.9.6 or newer)
 - **Works on:** FM channels; it reads the channel's IQ samples at 48 kHz.
 - **Declares that it:** starts other programs, accepts network connections, reads or writes files outside its data folder (shown before you turn it on).
 - **Audio:** it may play its own audio for the channels it decodes.
@@ -18,7 +17,7 @@ Change them in *Plugins → Plugins… → Settings…*. They are kept per user 
 
 | Setting | Default | What it does |
 |---|---|---|
-| Follow voice calls | on | Receive each call on its voice channel (on a receiver that covers it, or on an extra receiver set to follow trunked voice calls). Talkgroups locked out in Radio > Talkgroups are not followed. |
+| Follow voice calls | on | Receive each call on its voice channel (on a receiver that covers it, or on an extra receiver set to follow trunked voice calls). Talkgroups locked out in the Talkgroups tab are not followed. |
 | DSD-FME program | (empty) | Full path of your dsd-fme executable (e.g. C:\dsd-fme\dsd-fme.exe). It decodes the voice; without it calls are logged and followed but not heard. Only enter programs you trust. |
 | Extra DSD-FME options | (empty) | Added to the command line, e.g. -N for its text interface. Leave empty normally. |
 | Encrypted calls | Mute (follow and log, no audio) | Encrypted calls can't be heard. Mute: follow and log them, play nothing. Ignore: log them but don't follow them (keeps receivers free for calls you can hear). |
@@ -39,6 +38,33 @@ Change them in *Plugins → Plugins… → Settings…*. They are kept per user 
 | Advanced: system information | on | System time, services, this and adjacent sites, control and data channels, band plans, patches and the station's call sign (each time it changes) |
 | Advanced: messages not decoded | off | Other messages as hex, for study |
 | Wrap long text in the table | off | Long messages wrap onto several lines instead of being cut off at the column edge |
+
+## Talkgroups, sites and systems
+
+The settings dialog has more tabs than *Settings*:
+
+- **Talkgroups:** named talkgroup lists. *Paste from RadioReference…* takes the talkgroup table
+  copied from a system's page (with its header row; category headings and the encrypted modes DE /
+  TE are kept), *Import CSV…* a RadioReference export or a list saved here. Edit names, tags and
+  priorities in the table; select several rows (Ctrl or Shift) and press *Edit selected…* (or
+  right-click) to change their tag, category, priority, recording, alert, lock-out, encrypted flag,
+  receiver or output device together: only what you tick changes. Double-click a talkgroup's number
+  to change it. *Export CSV…* saves the list (or what the filter shows) in columns that import back.
+- **Sites:** named site lists, pasted from the RadioReference site table (RFSS, Site, Name, County,
+  Freqs; control channels end in `c`) with the system's name and ID. Edit one site, or several
+  together (system, system ID, RFSS, county); *Export CSV…*; *Add control channels* adds a channel
+  for each control channel of the selected sites, decoded by this plugin.
+- **Systems:** a system configuration for each P25 system you listen to: a talkgroup list and a site
+  list, ticked when in use. A control channel belongs to the ticked configuration whose sites have
+  its frequency or its system ID and site (or else the first one), so each call's name, priority,
+  lock-out and recording come from its own system's list, and new talkgroups heard are added to that
+  list. *New system…* makes empty lists for it (or uses lists no system has yet); pick shared lists
+  in the table instead if two systems share talkgroups.
+- **Following:** how followed calls are received (their squelch, how many at once, when a call
+  ends, and talkgroups that aren't in the list), shared by every trunking decoder.
+
+The lists and systems are kept in the profile; *Radio → Talkgroups & trunking* of earlier versions
+moved here, and its lists become the first system configuration.
 
 ## Advanced mode
 

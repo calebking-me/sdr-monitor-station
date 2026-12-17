@@ -21,7 +21,7 @@ from sdrscanner.sources_net import (
     KiwiSource, SpyServerSource, Upsampler, kiwi_iq, spy_hello, spy_setting, ws_client_frame,
 )
 from sdrscanner.tools.sim_source import SimTransmitter, SimulatedSource
-from sdrscanner.trunking import FollowRouter, TalkgroupDB, Talkgroup, TrunkSettings
+from sdrscanner.trunking import FollowRouter, TalkgroupDB, Talkgroup, TrunkLibrary, TrunkSettings
 
 
 class _Audio:
@@ -88,17 +88,21 @@ def test_pool_shares_channels_between_receivers(monkeypatch):
 def test_profile_keeps_receivers_talkgroups_and_trunking(tmp_path):
     cfg = AppConfig()
     cfg.receivers = [RadioConfig(source=SOURCE_SPYSERVER, tcp_host="10.0.0.5", tcp_port=5555)]
-    cfg.talkgroups = TalkgroupDB([Talkgroup(9, name="Local", priority=2, record=True)])
+    cfg.trunk_systems = TrunkLibrary.single("dmr", [Talkgroup(9, name="Local", priority=2, record=True)])
     cfg.trunking = TrunkSettings(max_follows=2, record_unknown=True)
     save_profile(cfg, tmp_path / "p.json")
     back = load_profile(tmp_path / "p.json")
     assert back.receivers[0].source == SOURCE_SPYSERVER and back.receivers[0].tcp_host == "10.0.0.5"
-    assert back.talkgroups.get(9).name == "Local" and back.talkgroups.get(9).record
+    tg = back.trunk_systems.find_talkgroup("dmr", 9)
+    assert tg.name == "Local" and tg.record
     assert back.trunking.max_follows == 2 and back.trunking.record_unknown
+    # A profile from before system configurations: its one talkgroup list carries over (junk dropped).
     junk = AppConfig.from_dict({"talkgroups": [{"tg": "x"}, {"tg": -1}, {"tg": 5, "priority": 99, "name": "a\x00b"}],
                                 "trunking": {"max_follows": 1000, "hold_s": "nan"},
                                 "receivers": [{"source": "evil"}] * 10})
-    assert list(junk.talkgroups.by_tg) == [5] and junk.talkgroups.get(5).priority == 10
+    (tl,) = junk.trunk_systems.talkgroup_lists
+    assert list(tl.groups.by_tg) == [5] and tl.groups.get(5).priority == 10 and tl.plugin == "p25"
+    assert junk.trunk_systems.systems[0].talkgroups == tl.id
     assert junk.trunking.max_follows == 16 and len(junk.receivers) == 3
 
 
@@ -179,10 +183,10 @@ def _req(fid, freq=452e6, tg=None, label="call"):
 
 def test_router_applies_the_talkgroup_list():
     cfg = AppConfig()
-    cfg.talkgroups = TalkgroupDB([Talkgroup(100, name="Fire", priority=1, record=True, audio_device="Left"),
-                                  Talkgroup(200, name="Noise", lockout=True),
-                                  Talkgroup(300, name="Ops", priority=8),
-                                  Talkgroup(400, name="Rcv3 only", receiver=2)])
+    cfg.trunk_systems = TrunkLibrary.single("dmr", [
+        Talkgroup(100, name="Fire", priority=1, record=True, audio_device="Left"),
+        Talkgroup(200, name="Noise", lockout=True), Talkgroup(300, name="Ops", priority=8),
+        Talkgroup(400, name="Rcv3 only", receiver=2)])
     cfg.trunking = TrunkSettings(max_follows=1, record_unknown=True)
     e1, e2 = _FakeEngine(452e6), _FakeEngine(470e6)
     pm, msgs = _FakePM(), []
@@ -201,7 +205,7 @@ def test_router_applies_the_talkgroup_list():
     pm.reqs = [_req("d", tg=555)]                                    # unknown, lower priority than Fire: refused
     r.tick()
     assert "d" in pm.ended
-    unk = cfg.talkgroups.get(555)
+    unk = cfg.trunk_systems.find_talkgroup("dmr", 555)
     assert unk.unknown and unk.count == 1                            # logged (#22)
     pm.reqs = [_req("e", tg=400, freq=470.1e6)]                       # restricted to receiver 2
     r.tick()
@@ -223,9 +227,12 @@ def test_unknown_talkgroups_are_recorded_when_asked():
     e = _FakeEngine(452e6)
     pm = _FakePM()
     r = FollowRouter(pm, lambda: [e], lambda: cfg, lambda t: None)
-    pm.reqs = [_req("u", tg=777)]
+    pm.reqs = [_req("u", tg=777, label="TG 777 ← 1")]
     r.tick()
-    assert e.started[0][1].record and e.started[0][1].name == "TG 777"
+    assert e.started[0][1].record and e.started[0][1].name == "TG 777 ← 1"      # the plugin's label
+    # It was listed: the plugin had no system configuration yet, so one was made for it.
+    (conf,) = cfg.trunk_systems.systems_of("dmr")
+    assert cfg.trunk_systems.talkgroups_for(conf).get(777).unknown
 
 
 def test_talkgroup_csv_import():

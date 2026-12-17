@@ -514,9 +514,10 @@ class AppConfig:
     spurs: list[list[float]] = field(default_factory=list)   # receiver spurs: [Hz, width Hz] (blanked)
     search: "SearchSettings" = field(default_factory=lambda: _search_settings())
     schedule: list = field(default_factory=list)            # schedule.Rule (time-of-day automation)
-    talkgroups: Any = field(default_factory=lambda: _talkgroup_db())     # trunking.TalkgroupDB (#20)
+    # trunking.TrunkLibrary: talkgroup lists, site lists and system configurations of the trunking
+    # plugins (#20; edited in each plugin's settings)
+    trunk_systems: Any = field(default_factory=lambda: _trunk_library())
     trunking: Any = field(default_factory=lambda: _trunk_settings())     # trunking.TrunkSettings (#18)
-    sites: Any = field(default_factory=lambda: _site_db())               # trunking.SiteDB (RadioReference)
     receivers: list[RadioConfig] = field(default_factory=list)          # extra receivers (#11)
     bookmarks: list = field(default_factory=list)                       # [[Hz, name, mode]] (#47)
     # Extra receivers: the channel ids this config's engine receives (not saved; None = all).
@@ -546,9 +547,8 @@ class AppConfig:
             "spurs": [list(sp) for sp in self.spurs],
             "search": self.search.to_dict(),
             "schedule": _rules_to_dicts(self.schedule),
-            "talkgroups": self.talkgroups.to_list(),
+            "trunk_systems": self.trunk_systems.to_dict(),
             "trunking": self.trunking.to_dict(),
-            "sites": self.sites.to_list(),
             "receivers": [asdict(r) for r in self.receivers],
             "bookmarks": [list(b) for b in self.bookmarks],
         }
@@ -596,9 +596,14 @@ class AppConfig:
         cfg.search = _search_settings(d.get("search"), fx.warn)
         from .schedule import clean_rules
         cfg.schedule = clean_rules(d.get("schedule"), fx.warn)
-        from .trunking import SiteDB, TalkgroupDB, TrunkSettings
-        cfg.talkgroups = TalkgroupDB.from_list(d.get("talkgroups"), fx.warn)
-        cfg.sites = SiteDB.from_list(d.get("sites"))
+        from .trunking import TrunkLibrary, TrunkSettings
+        if "trunk_systems" in d:
+            cfg.trunk_systems = TrunkLibrary.from_dict(d.get("trunk_systems"), fx.warn)
+        else:
+            # Before 0.9.6: one talkgroup list and one site list, for whichever trunking decoder used them.
+            used = {p for c in channels for p in c.decoders}
+            owner = "dmr" if "dmr" in used and "p25" not in used else "p25"
+            cfg.trunk_systems = TrunkLibrary.migrate(d.get("talkgroups"), d.get("sites"), owner, fx.warn)
         cfg.trunking = TrunkSettings.from_dict(d.get("trunking"))
         cfg.bookmarks = clean_bookmarks(d.get("bookmarks"))
         recv = d.get("receivers", [])
@@ -781,14 +786,9 @@ def clean_bookmarks(raw) -> list:
 MAX_RECEIVERS = 4                 # the main receiver plus up to 3 extra dongles / servers
 
 
-def _talkgroup_db():
-    from .trunking import TalkgroupDB
-    return TalkgroupDB()
-
-
-def _site_db():
-    from .trunking import SiteDB
-    return SiteDB()
+def _trunk_library():
+    from .trunking import TrunkLibrary
+    return TrunkLibrary()
 
 
 def _trunk_settings():

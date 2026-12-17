@@ -17,7 +17,7 @@ from nxdn import NXDNPlugin
 from nxdn import frames as F
 from nxdn import messages as M
 from nxdn.demod import FSK4Demod, modulate, slice_dibits
-from nxdn.plugin import BASE_COLUMNS, DETAIL_COLUMNS, EVENT_COLUMNS, parse_plan
+from nxdn.plugin import BASE_COLUMNS, DETAIL_COLUMNS, EVENT_COLUMNS
 
 RAN = 9
 LOC = (0 << 22) | (123 << 12) | 45                   # global location: system 123, site 45
@@ -68,21 +68,39 @@ def feed(p, x, cid="cc", name="CC", freq=451.0e6, block=2400):
 
 
 class Host(FakeHost):
-    def __init__(self, *a, lookup=None, **k):
+    """A host with the program's own lookup over one NXDN system configuration: a site whose control channel is
+    the one fed (451 MHz) with channel plan `plan` (as pasted in the Channel plans tab), and talkgroup names."""
+
+    def __init__(self, *a, plan: str = "", talkgroups: dict | None = None, **k):
+        from types import SimpleNamespace
+
+        from sdrscanner.trunking import Site, Talkgroup, TrunkLibrary, make_lookup, parse_channel_plan
         super().__init__(NXDNPlugin, *a, **k)
-        self.follows, self.ended, self._lookup = [], [], lookup or {}
+        self.follows, self.ended = [], []
+        lib = TrunkLibrary()
+        tl = lib.add_talkgroup_list("Test", "nxdn")
+        for tg, name in (talkgroups or {}).items():
+            tl.groups.by_tg[tg] = Talkgroup(tg, name=name)
+        sl = lib.add_site_list("Test", "nxdn")
+        if plan:
+            chans, _ctl, bad = parse_channel_plan(plan)
+            assert not bad
+            sl.sites.sites.append(Site(45, None, "Test site", control=[451.0e6], freqs=[451.0e6], plan=chans))
+        self.system = lib.add_system("Test", "nxdn", tl.id, sl.id)
+        self._data = SimpleNamespace(trunk_systems=lib)
+        self._look = make_lookup(lambda: self._data)
 
     def follow(self, frequency, mode="FM", bandwidth=12500.0, label="", record=False, audio_device="", hold=2.0,
-               decoders=(), talkgroup=None, source=None):
+               decoders=(), talkgroup=None, source=None, system=None):
         self.follows.append({"freq": frequency, "bw": bandwidth, "label": label, "tg": talkgroup,
-                             "decoders": list(decoders)})
+                             "decoders": list(decoders), "system": system})
         return f"n-{len(self.follows)}"
 
     def end_follow(self, fid):
         self.ended.append(fid)
 
     def lookup(self, kind, key):
-        return self._lookup.get((kind, key))
+        return self._look(kind, key, "nxdn")
 
 
 # ---------------------------------------------------------------------------- physical and frame layers
@@ -172,20 +190,14 @@ def test_messages():
     assert M.parse(bytes([M.VCALL_ASSGN, 0])) is None
 
 
-def test_channel_plan():
-    plan, bad = parse_plan("1=451.0125, 2=451.025; 10-12=452.000/6.25, junk, 5-3=451, 20=9999")
-    assert plan == {1: 451_012_500.0, 2: 451_025_000.0, 10: 452_000_000.0, 11: 452_006_250.0, 12: 452_012_500.0}
-    assert bad == ["junk", "5-3=451", "20=9999"]
-
-
 # ---------------------------------------------------------------------------- the plugin
 def test_control_channel_calls_follow_and_csv(tmp_path):
-    host = Host(data_dir=tmp_path, channel_plan="5=451.5000", call_timeout=1.0,
-                lookup={("talkgroup", 1000): {"name": "Fire Ops"}})
+    host = Host(data_dir=tmp_path, plan="5=451.5000", call_timeout=1.0, talkgroups={1000: "Fire Ops"})
     p = NXDNPlugin(host)
     feed(p, control_signal(M.build_grant(2001, 1000, 5), M.build_grant(2002, 1100, 6)))
     assert host.follows and host.follows[0]["freq"] == 451_500_000.0 and host.follows[0]["bw"] == 6_250.0
     assert host.follows[0]["tg"] == 1000 and "Fire Ops" in host.follows[0]["label"] and len(host.follows) == 1
+    assert host.follows[0]["system"] == host.system.id         # the call's system configuration
     rows = {r["talkgroup"]: r for r in host.final()}
     assert rows[1000]["source"] == 2001 and rows[1000]["tg_name"] == "Fire Ops" and rows[1000]["site"] == "123-45"
     assert rows[1000]["status"] == "following" and rows[1000]["frequency"] == 451.5
@@ -204,7 +216,7 @@ def test_control_channel_calls_follow_and_csv(tmp_path):
 
 
 def test_nxdn96_found_automatically():
-    host = Host(follow=False, csv=False, channel_plan="5=452.0")
+    host = Host(follow=False, csv=False, plan="5=452.0")
     p = NXDNPlugin(host)
     feed(p, control_signal(M.build_grant(2001, 1000, 5), baud=4800))
     assert any(r["talkgroup"] == 1000 and r["frequency"] == 452.0 for r in host.final())
@@ -213,7 +225,7 @@ def test_nxdn96_found_automatically():
 
 
 def _followed(tmp_path, **settings):
-    host = Host(data_dir=tmp_path, csv=False, channel_plan="5=451.5000", **settings)
+    host = Host(data_dir=tmp_path, csv=False, plan="5=451.5000", **settings)
     p = NXDNPlugin(host)
     feed(p, control_signal(M.build_grant(2001, 1000, 5)))
     assert host.follows
@@ -243,7 +255,7 @@ def test_encrypted_followed_calls(tmp_path, mode):
 
 
 def test_conventional_channel(tmp_path):
-    host = Host(data_dir=tmp_path, alert_tgs="77", lookup={("talkgroup", 77): {"name": "Yard"}})
+    host = Host(data_dir=tmp_path, alert_tgs="77", talkgroups={77: "Yard"})
     p = NXDNPlugin(host)
     x = traffic_signal(M.build_vcall(4001, 77), frames=12, rf=F.RDCH, facch=False,
                        release=M.build_release(4001, 77))
@@ -261,7 +273,7 @@ def test_conventional_channel(tmp_path):
 
 
 def test_basic_and_advanced_columns_and_rows(tmp_path):
-    host = Host(data_dir=tmp_path, follow=False, advanced=True, channel_plan="5=451.5")
+    host = Host(data_dir=tmp_path, follow=False, advanced=True, plan="5=451.5")
     p = NXDNPlugin(host)
     feed(p, control_signal(M.build_grant(2001, 1000, 5), M.build_adjacent((LOC + 1, 9)),
                            M.build_group_registration(2005, 1000), bytes([0x3E, 1, 2])))
@@ -292,3 +304,27 @@ def test_frames_that_never_decode_are_reported(monkeypatch):
     monkeypatch.setattr(F, "MAX_ERRORS", {"sacch": -1, "facch1": -1, "cac": -1})     # as if the coding differed
     feed(p, control_signal(repeats=70))
     assert any("none of their contents decoded" in m for m in host.messages)
+
+
+def test_each_control_channel_uses_its_own_sites_channel_plan():
+    """Two sites of one system, pasted from RadioReference: a grant for channel 2 goes to the frequency the
+    plan of the site being decoded gives it."""
+    from sdrscanner.trunking import SiteDB
+    host = Host(follow=True, csv=False)
+    lib = host._data.trunk_systems
+    sl = lib.site_list(host.system.sites)
+    db = SiteDB()
+    db.import_any("453.400c\t452.4375\t453.125", "TN HSD 7", numbered=True, name="Clarksville West", site=14)
+    db.import_any("451.000c 451.7500", "TN HSD 7", numbered=True, name="Clarksville East", site=15)
+    sl.sites.sites = db.sites
+    for cc, want in ((453.4e6, 452_437_500.0), (451.0e6, 451_750_000.0)):
+        p = NXDNPlugin(host)
+        feed(p, control_signal(M.build_grant(2001, 1000, 2)), freq=cc)
+        assert host.follows[-1]["freq"] == want and host.follows[-1]["system"] == host.system.id
+        p.stop()
+    # A control channel no site has: calls are listed, not followed, and the user is told where to add it.
+    p = NXDNPlugin(host)
+    feed(p, control_signal(M.build_grant(2001, 1100, 2)), freq=460.0e6)
+    assert [r["status"] for r in host.final() if r.get("talkgroup") == 1100][-1] == \
+        "channel 2 (not in the channel plan)"
+    assert any("Channel plans tab" in m for m in host.messages)

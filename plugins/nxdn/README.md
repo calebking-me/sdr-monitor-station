@@ -21,14 +21,29 @@ It is modelled on the P25 trunking plugin and works the same way.
    "NXDN48 control channel", then the system, site and RAN once they are decoded.
 2. **Channel plan** (trunked systems). Type-C control channels send channel *numbers*, not
    frequencies: the radios are programmed with the frequencies, and so must the plugin be. In
-   *Plugins → Plugins… → NXDN → Settings… → Channel plan*, list them as `1=451.0125, 2=451.0250`, or
-   as a range `1-40=451.0125/6.25` (channel 1 at 451.0125 MHz, then every 6.25 kHz). The system's
-   licence or its RadioReference page lists the frequencies; a call on a channel that isn't in the
-   plan is listed with its number and not followed, and *Messages* says which number to add.
-3. **A second dongle** to follow the calls: *Radio → Receivers → Extra receivers… → Add*, *Use for:
+   *Plugins → Plugins… → NXDN → Settings…*, *Channel plans* tab, press *Paste from RadioReference…*
+   and paste the site's frequencies as copied from the system's RadioReference page, e.g. for TN
+   Homeland Security District 7, site 014 (Clarksville West):
+   `453.400c	452.4375	453.125	453.475	461.7875	462.1375	463.2625	463.2875	464.150`.
+   They are numbered 1, 2, 3… in the order given (RadioReference lists a site's frequencies in
+   channel order; *Number the channels from* changes the first number), and `c` marks the control
+   channel. Give the site's name and number; pasting the whole site table (Site, Name, County,
+   Freqs) adds every site at once. Numbered channels can be typed too: `1=451.0125, 2=451.0250`,
+   or a range `1-40=451.0125/6.25` (channel 1 at 451.0125 MHz, then every 6.25 kHz). Double-click
+   a site to correct its numbers. Each control channel uses the plan of the site it belongs to
+   (the one whose control channel it is); a call on a channel that isn't in the plan is listed
+   with its number and not followed, and *Messages* says so. *Add control channels* adds a channel
+   for the selected sites' control channels.
+3. **Talkgroups and systems.** The *Talkgroups* tab holds talkgroup lists (names, priority, record,
+   alert, lock-out...): paste the system's talkgroup table from RadioReference or import a CSV,
+   select several rows and press *Edit selected…* to change them together, and *Export CSV…* to
+   save a list. The *Systems* tab pairs a talkgroup list with a list of channel plans: one system
+   configuration per system you listen to (the first is made for you). The *Following* tab sets
+   how followed calls are received; it is shared with the other trunking decoders.
+4. **A second dongle** to follow the calls: *Radio → Receivers → Extra receivers… → Add*, *Use for:
    Follow trunked voice calls*, as for P25. Without one, calls on frequencies the main dongle covers
    are still followed.
-4. **DSD-FME** for the voice: set *DSD-FME program* to your `dsd-fme` executable. The plugin starts it
+5. **DSD-FME** for the voice: set *DSD-FME program* to your `dsd-fme` executable. The plugin starts it
    with `-fi` (NXDN48) or `-fn` (NXDN96), sends it a clean copy of the symbols it recovered over a
    local TCP connection and plays the voice it sends back (local UDP). Without it, calls are listed
    and followed but silent. On conventional channels the digital noise is replaced by the voice (or
@@ -36,13 +51,13 @@ It is modelled on the P25 trunking plugin and works the same way.
 
 ## Settings
 
-Change them in *Plugins → Plugins… → Settings…*. They are kept per user (never in a shared profile).
+Change them in *Plugins → Plugins… → Settings…* (the *Settings* tab). They are kept per user (never in
+a shared profile); the talkgroups, channel plans and systems are kept in the profile.
 
 | Setting | Default | What it does |
 |---|---|---|
 | NXDN type | Automatic | Automatic finds the symbol rate by itself. NXDN48 is Kenwood's NEXEDGE 4800 (6.25 kHz channels); NXDN96 uses 12.5 kHz channels. |
-| Follow voice calls | on | Receive each trunked call on its traffic channel (on a receiver that covers it, or on an extra receiver set to follow trunked voice calls). Needs the channel plan. |
-| Channel plan | (empty) | Type-C control channels send channel numbers: give their frequencies in MHz, e.g. 1=451.0125, 2=451.0250, or a range 1-40=451.0125/6.25 (channel 1 at 451.0125 MHz, then every 6.25 kHz). |
+| Follow voice calls | on | Receive each trunked call on its traffic channel (on a receiver that covers it, or on an extra receiver set to follow trunked voice calls). Needs the site's channel plan: paste it from RadioReference in the Channel plans tab. Talkgroups locked out in the Talkgroups tab are not followed. |
 | DSD-FME program | (empty) | Full path of your dsd-fme executable (e.g. C:\dsd-fme\dsd-fme.exe). It decodes the voice; without it calls are logged and followed but not heard. Only enter programs you trust. |
 | Extra DSD-FME options | (empty) | Added to the command line. Leave empty normally. |
 | Voice on conventional channels | on | On a conventional NXDN channel, play the voice through DSD-FME instead of the digital noise |
@@ -63,7 +78,7 @@ Change them in *Plugins → Plugins… → Settings…*. They are kept per user 
 ## What it shows
 
 Each call has a row: when it started, the site (system-site), the talkgroup (or, for an individual
-call, the unit called) and its name from *Radio → Talkgroups & trunking*, the calling unit's ID, the
+call, the unit called) and its name from the *Talkgroups* tab, the calling unit's ID, the
 frequency, group or individual (conventional calls are marked so), emergency and encryption flags,
 the status (following, encrypted (muted), not in the channel plan, ended…) and the length. On the
 traffic channel the call's own signalling fills in the unit talking and the encryption (scrambler,

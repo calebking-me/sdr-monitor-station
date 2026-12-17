@@ -39,7 +39,9 @@ adds the "folder" setting kind (a folder, with a Browse... button) and
 Setting.button (a button beside a setting that runs the plugin's own code, e.g. to
 download something, and may fill in the setting); 5 (0.9.6) adds
 Plugin.visible_columns() (which columns of its table to show with the current
-settings). Users can also hide columns themselves (right-click the column titles).
+settings; users can also hide columns themselves, right-click the column titles),
+Plugin.trunking (the program's talkgroup, site and system-configuration tabs in
+the plugin's settings), host.follow(system=...) and the "system" lookup.
 A plugin sets `api_version` to the version it needs; newer than this program's
 API_VERSION and it isn't loaded.
 """
@@ -69,6 +71,14 @@ INPUT_IQ = "iq"                        # complex IQ around the channel (API 3): 
 #                                        rate wanted (the nearest the capture allows is given); 0 = the
 #                                        whole capture, unfiltered (e.g. ADS-B needs 2 MS/s)
 INPUTS = (INPUT_AUDIO, INPUT_DISCRIMINATOR, INPUT_IQ)
+
+# Plugin.trunking (API 5): tabs the program adds to the plugin's settings.
+TRUNKING_PAGES = (
+    "talkgroups",       # talkgroup lists: names, priority, recording, lock-out...
+    "sites",            # site lists (RadioReference sites, control channels): P25
+    "channel_plans",    # sites with numbered channels, for control channels that send channel numbers: NXDN
+    "following",        # how followed calls are received (shared by every trunking plugin)
+)
 
 # Bus topics a plugin may subscribe to with Plugin.events (see sdrscanner.events).
 EVENT_TOPICS = ("activity", "open", "decode", "alert", "position", "message", "status")
@@ -200,12 +210,14 @@ class PluginHost:
     def follow(self, frequency: float, mode: str = "FM", bandwidth: float = 12_500.0, label: str = "",
                record: bool = False, audio_device: str = "", hold: float = 2.0,
                decoders: Sequence[str] = (), talkgroup: Optional[int] = None,
-               source: Optional[int] = None) -> str:
+               source: Optional[int] = None, system: Optional[str] = None) -> str:
         """Ask the program to receive a frequency for a while, as a temporary channel (trunking:
         follow a voice grant). Returns an id for end_follow ("" if refused). The channel is heard
         like any other and ends by itself `hold` seconds after its signal goes, or when end_follow
         is called. With `talkgroup`, the user's talkgroup list decides the name, priority, recording,
-        output device and whether the call is followed at all (locked-out talkgroups are not)."""
+        output device and whether the call is followed at all (locked-out talkgroups are not).
+        `system` (API 5): the id of the call's system configuration (lookup "system"), whose talkgroup
+        list is used; without it, the plugin's first enabled configuration."""
         raise NotImplementedError
 
     def end_follow(self, follow_id: str) -> None:
@@ -213,9 +225,16 @@ class PluginHost:
 
     # API 3, program 0.9.0 (check with getattr: older programs don't have it)
     def lookup(self, kind: str, key: Any) -> Optional[dict]:
-        """The user's trunking data (Radio > Talkgroups & trunking). kind "talkgroup", key = number ->
-        {"name", "tag", "priority", "lockout", "encrypted"}; kind "site", key = (system id, RFSS, site) ->
-        {"name", "county", "system"}. None when not known."""
+        """The user's trunking data for this plugin (the system configurations, talkgroups and sites in
+        its settings, Plugin.trunking). None when not known.
+
+        kind "talkgroup", key = number -> {"name", "tag", "category", "priority", "lockout", "encrypted"};
+        kind "site", key = (system id, RFSS, site) -> {"name", "county", "system", "site", "rfss",
+        "control", "channels"} (control: control channels in Hz; channels: {channel number: Hz}).
+        API 5: kind "system", key = {"frequency", "sysid", "rfss", "site"} (what is known of a control
+        channel) -> {"id", "name"}: the enabled system configuration it belongs to. Then key
+        {"tg": number, "system": id} looks a talkgroup up in that configuration only, and key
+        {"system": id, "frequency": Hz} (or with "sysid", "rfss", "site") finds one of its sites."""
         return None
 
 
@@ -236,6 +255,10 @@ class Plugin:
     iq_rate: float = 48_000.0      # INPUT_IQ: sample rate wanted (0 = the whole capture)
     events: tuple = ()             # bus topics delivered to on_event() (see EVENT_TOPICS); API 3
     permissions: tuple = ()        # what it does beyond decoding (see PERMISSIONS); shown to the user
+    # API 5: the program's trunking tabs in the plugin's settings (see TRUNKING_PAGES): talkgroups,
+    # sites (or channel plans) and how followed calls are received; with talkgroups or sites the user
+    # also groups them into system configurations. The plugin reads them with host.lookup().
+    trunking: tuple = ()
 
     def __init__(self, host: PluginHost):
         self.host = host

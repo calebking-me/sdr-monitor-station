@@ -9,8 +9,9 @@ plugin, like the P25 trunking plugin it is modelled on:
 * lists each call (talkgroup or unit called, calling unit ID, channel and frequency, emergency
   and encryption flags) in its tab and, optionally, in a daily CSV file;
 * follows trunked calls: Type-C control channels send channel numbers, so the user gives their
-  frequencies (the channel plan); the program receives the call as a temporary channel on the
-  receiver that covers it, or on a spare receiver set to "follow trunked voice calls";
+  frequencies (each site's channel plan, in the Channel plans tab of the plugin's settings, pasted
+  from RadioReference); the program receives the call as a temporary channel on the receiver that
+  covers it, or on a spare receiver set to "follow trunked voice calls";
 * reads the call's details on the traffic channel (the encryption, the unit talking, the end);
 * plays the voice through the user's own DSD-FME program (NXDN voice uses AMBE+2, a proprietary
   vocoder this program doesn't include), on followed calls and on conventional channels;
@@ -25,7 +26,6 @@ from __future__ import annotations
 
 import csv
 import os
-import re
 import threading
 import time
 import uuid
@@ -54,7 +54,6 @@ DECODER_RETRY_S = 20.0
 MAX_DECODERS = 6
 IDLE_DECODER_S = 60.0
 MAX_IDLE_DECODERS = 2
-MAX_CHANNEL = 1023
 DIAGNOSE_FRAMES = 60                # frames without a single decoded message: say so (once)
 FOLLOWING = ("following", "encrypted (muted)")
 CIPHER_NAMES = M.CIPHERS
@@ -73,31 +72,6 @@ EVENTS = {"site": ("show_system", "Site"), "services": ("show_system", "Services
           "disconnect": ("show_registrations", "Disconnect"), "other": ("show_other", "Not decoded")}
 SYSTEM_REFRESH_S = 60.0
 MAX_EVENT_KEYS = 4000
-_PLAN_RE = re.compile(r"^\s*(\d{1,4})\s*(?:-\s*(\d{1,4}))?\s*=\s*(\d{1,4}(?:\.\d{1,7})?)\s*"
-                      r"(?:/\s*(\d{1,3}(?:\.\d{1,4})?))?\s*$")
-
-
-def parse_plan(text: str) -> tuple[dict[int, float], list[str]]:
-    """'1=451.0125, 2=451.025, 10-20=452.000/6.25' -> {channel: Hz}, and the parts that don't make sense.
-    A range gives its first channel the frequency and each next one the step (kHz) more."""
-    plan, bad = {}, []
-    for part in re.split(r"[,;\n]", str(text or "")):
-        if not part.strip():
-            continue
-        m = _PLAN_RE.match(part)
-        if not m:
-            bad.append(part.strip())
-            continue
-        a, b = int(m.group(1)), int(m.group(2) or m.group(1))
-        f0, step = float(m.group(3)) * 1e6, float(m.group(4) or 0) * 1e3
-        if b < a or b > MAX_CHANNEL or not 25e6 <= f0 <= 1.3e9 or (b > a and step <= 0):
-            bad.append(part.strip())
-            continue
-        for ch in range(a, b + 1):
-            plan[ch] = f0 + (ch - a) * step
-    return plan, bad
-
-
 @dataclass
 class _Call:
     n: int
@@ -229,7 +203,8 @@ class NXDNPlugin(Plugin):
                    "ignored, never decrypted.")
     version = "1.0"
     author = "SDR Scanner"
-    api_version = 3
+    api_version = 5
+    trunking = ("talkgroups", "channel_plans", "following")
     input = INPUT_IQ
     iq_rate = 48_000.0
     modes = ("FM",)
@@ -248,11 +223,9 @@ class NXDNPlugin(Plugin):
                          ("nxdn96", "NXDN96 (12.5 kHz)"))),
         Setting("follow", "Follow voice calls", "bool", True,
                 "Receive each trunked call on its traffic channel (on a receiver that covers it, or on an extra "
-                "receiver set to follow trunked voice calls). Needs the channel plan."),
-        Setting("channel_plan", "Channel plan", "text", "",
-                "Type-C control channels send channel numbers: give their frequencies in MHz, e.g. "
-                "1=451.0125, 2=451.0250, or a range 1-40=451.0125/6.25 (channel 1 at 451.0125 MHz, then "
-                "every 6.25 kHz). Your system's license or RadioReference lists them."),
+                "receiver set to follow trunked voice calls). Needs the site's channel plan: paste it from "
+                "RadioReference in the Channel plans tab. Talkgroups locked out in the Talkgroups tab are not "
+                "followed."),
         Setting("decoder", "DSD-FME program", "text", "",
                 "Full path of your dsd-fme executable (e.g. C:\\dsd-fme\\dsd-fme.exe). It decodes the voice; "
                 "without it calls are logged and followed but not heard. Only enter programs you trust."),
@@ -291,7 +264,6 @@ class NXDNPlugin(Plugin):
         self._calls_n = 0
         self._keys = uuid.uuid4().hex[:8]
         self._lock = threading.Lock()
-        self._plan: dict[int, float] = {}
         self._ranges: list = []
         self._adv = False
         self._events: dict[tuple, dict] = {}
@@ -316,9 +288,6 @@ class NXDNPlugin(Plugin):
     def settings_changed(self) -> None:
         self._ranges = parse_ranges(self.host.setting("alert_tgs"))
         self._adv = bool(self.host.setting("advanced"))
-        self._plan, bad = parse_plan(self.host.setting("channel_plan"))
-        if bad:
-            self.host.message("channel plan: not understood: " + ", ".join(bad[:5]))
         mode = str(self.host.setting("nxdn_type"))
         for s in self._sites.values():
             if s.link.mode != mode:
@@ -463,6 +432,30 @@ class NXDNPlugin(Plugin):
             return f"{s.loc['system']}-{s.loc['site']}"
         return s.name
 
+    def _system(self, s: _Site) -> Optional[str]:
+        """The id of the user's system configuration this control channel belongs to (found by its frequency)."""
+        info = self._lookup("system", {"frequency": s.freq})
+        return info.get("id") if info else None
+
+    def _tg_info(self, s: _Site, tg: int) -> Optional[dict]:
+        return self._lookup("talkgroup", {"tg": tg, "system": self._system(s)})
+
+    def _plan(self, s: _Site) -> dict[int, float]:
+        """{channel number: Hz}: the channel plan of the site whose control channel this is (its frequency), or
+        of the site with this site number, in the system configuration's channel plans."""
+        system = self._system(s)
+        info = self._lookup("site", {"system": system, "frequency": s.freq})
+        if (info is None or not info.get("channels")) and s.loc:
+            info = self._lookup("site", {"system": system, "site": s.loc["site"]})
+        chans = (info or {}).get("channels") or {}
+        out = {}
+        for n, f in chans.items():
+            try:
+                out[int(n)] = float(f)
+            except (TypeError, ValueError):
+                continue
+        return out
+
     def _lookup(self, kind: str, key) -> Optional[dict]:
         fn = getattr(self.host, "lookup", None)
         if fn is None:
@@ -495,7 +488,7 @@ class NXDNPlugin(Plugin):
     def _grant(self, s: _Site, g: dict, now: float) -> None:
         group = g["group"]
         key = (group, g["destination"])
-        freq = self._plan.get(g["channel"])
+        freq = self._plan(s).get(g["channel"])
         call = s.calls.get(key)
         if call is not None and not call.ended and call.channel == g["channel"]:
             call.last = now
@@ -504,14 +497,14 @@ class NXDNPlugin(Plugin):
             call.emergency = call.emergency or g["emergency"]
             if not call.fid and call.unfollowed_at and call.status in FOLLOWING and now - call.unfollowed_at >= 2.0:
                 call.unfollowed_at = 0.0                   # its follow ended but the call goes on
-                call.status = self._maybe_follow(s, call, self._lookup("talkgroup", call.dest) if group else None)
+                call.status = self._maybe_follow(s, call, self._tg_info(s, call.dest) if group else None)
                 call.shown = 0.0
             self._show(s, call, now)
             return
         if call is not None and not call.ended:
             self._end_call(s, call, now)
         self._calls_n += 1
-        info = self._lookup("talkgroup", g["destination"]) if group else None
+        info = self._tg_info(s, g["destination"]) if group else None
         call = _Call(self._calls_n, key, g["destination"], group, g["source"] or None, g["channel"], freq, now,
                      now, emergency=g["emergency"], priority=g["priority"], name=(info or {}).get("name", ""),
                      ran=s.ran)
@@ -524,8 +517,9 @@ class NXDNPlugin(Plugin):
         if not self.host.setting("follow"):
             return "on air"
         if call.freq is None:
-            self._say_once(f"plan{call.channel}", f"channel {call.channel} isn't in the channel plan: add its "
-                           "frequency in the NXDN plugin's settings to follow its calls")
+            self._say_once(f"plan{call.channel}", f"channel {call.channel} isn't in the channel plan of {s.name} "
+                           f"({s.freq / 1e6:.4f} MHz): paste the site's frequencies from RadioReference in the "
+                           "Channel plans tab of the NXDN plugin's settings to follow its calls")
             return f"channel {call.channel} (not in the channel plan)"
         if not call.group and not self.host.setting("private"):
             return "on air (individual call, not followed)"
@@ -539,7 +533,8 @@ class NXDNPlugin(Plugin):
             label += f" ← {call.source}"
         bw = 6_250.0 if s.link.baud == 2400 else 12_500.0
         fid = self.host.follow(call.freq, "FM", bw, label=label[:64], hold=VOICE_HOLD_S, decoders=[self.id],
-                               talkgroup=call.dest if call.group else None, source=call.source)
+                               talkgroup=call.dest if call.group else None, source=call.source,
+                               system=self._system(s))
         if not fid:
             return "not followed (no receiver free)"
         link = _Link({2400: "nxdn48", 4800: "nxdn96"}.get(s.link.baud or 0, "auto"),
@@ -589,7 +584,7 @@ class NXDNPlugin(Plugin):
             if call.conventional:
                 call.dest, call.group = m["destination"], m["group"]
                 if not call.name and call.group:
-                    call.name = (self._lookup("talkgroup", call.dest) or {}).get("name", "")
+                    call.name = (self._tg_info(s, call.dest) or {}).get("name", "")
             call.emergency = call.emergency or m["emergency"]
             call.priority = m["priority"]
             if (m["cipher"], m["key"]) != (call.cipher, call.key_id):
@@ -745,8 +740,8 @@ class NXDNPlugin(Plugin):
                 changed = True
             e["shown"] = now
             tg = e.get("talkgroup")
-            name = (self._lookup("talkgroup", tg) or {}).get("name", "") if tg else ""
-            freq = self._plan.get(e["channel"]) if e.get("channel") else None
+            name = (self._tg_info(s, tg) or {}).get("name", "") if tg else ""
+            freq = self._plan(s).get(e["channel"]) if e.get("channel") else None
             details = e["details"] + (f" (×{e['count']})" if e["count"] > 1 and not system else "")
             ids = [v for v in (tg, e.get("source"), e.get("target")) if v]
             self.host.publish({
@@ -957,7 +952,12 @@ class NXDNPlugin(Plugin):
             info = F.bits_of(3, 2) + F.bits_of(9, 6) + F.bits_of(int.from_bytes(msg.ljust(18, b"\0"), "big"), 144)
             dib += F.cac_frame(info)
         x = modulate(np.array(dib), baud=2400, snr_db=25.0, offset_hz=150.0, timing=0.3)
-        rows = run(x, settings={"follow": False, "csv": False, "channel_plan": "5=451.5000"})
+        # The user's channel plan: site 45's control channel at 451 MHz, its channel 5 at 451.5 MHz.
+        plans = {"site_lists": [{"id": "plans", "name": "Self-test", "plugin": "nxdn", "sites": [
+                     {"site": 45, "name": "Self-test", "control": [451e6], "freqs": [451e6, 451.5e6],
+                      "plan": [[1, 451e6], [5, 451.5e6]]}]}],
+                 "systems": [{"id": "test", "name": "Self-test", "plugin": "nxdn", "sites": "plans"}]}
+        rows = run(x, settings={"follow": False, "csv": False}, frequency=451e6, trunk_systems=plans)
         hit = [r for r in rows if r.get("talkgroup") == 1000]
         if not hit:
             raise RuntimeError(f"no call decoded: {rows[:3]}")

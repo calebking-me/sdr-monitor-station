@@ -360,3 +360,155 @@ def test_settings_dialog_scrolls_and_signals(window):
     plugins_dlg.settingsChanged.connect(seen.append)
     plugins_dlg.settingsChanged.emit("pocsag")
     assert seen == ["pocsag"]
+
+
+# ---------------------------------------------------------------------------- trunking tabs (system configurations)
+RR_TALKGROUPS = ("DEC\tHEX\tMode\tAlpha Tag\tDescription\tTag\n"
+                 "Statewide Law Enforcement\n"
+                 "17500\t445c\tD\tTHP D7 Disp\tHighway Patrol\tLaw Dispatch\n"
+                 "17402\t43fa\tDE\tTBI Ops\tTBI\tLaw Tac\n"
+                 "52261\tcc25\tTE\tEMA 7\tDistrict 7 EMA\tEmergency Ops\n")
+RR_SITES = ("RFSS\tSite\tName\tCounty\tFreqs\n"
+            "1 (1)\t010 (A)\tKnoxville Simulcast\tKnox\t851.0125c\t851.2625\n"
+            "1 (1)\t028 (1C)\tMorristown\tHamblen\t769.40625c\t770.15625\n")
+
+
+def _settings_dialog(win, pid):
+    from sdrscanner.gui.plugins import PluginsDialog
+    d = PluginsDialog(win.plugins, lambda: None, win, trunk=(win._trunk_edit, win._apply_trunk_edit))
+    lp = win.plugins.get(pid)
+    return d, lp, d.settings_dialog(lp)
+
+
+def test_talkgroups_and_trunking_left_the_radio_menu(window):
+    assert not any("Talkgroups" in t for t in menu_texts(window(), "Radio"))
+
+
+def test_trunking_plugins_have_talkgroup_site_and_system_tabs(window):
+    win = window()
+    tabs = {}
+    for pid in ("p25", "nxdn", "dmr", "pocsag"):
+        _d, _lp, dlg = _settings_dialog(win, pid)
+        tabs[pid] = [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())] if dlg.tabs is not None else None
+    assert tabs["p25"] == ["Settings", "Systems", "Talkgroups", "Sites", "Following"]
+    assert tabs["nxdn"] == ["Settings", "Systems", "Talkgroups", "Channel plans", "Following"]
+    assert tabs["dmr"] == ["Settings", "Systems", "Talkgroups", "Following"]
+    assert tabs["pocsag"] is None                                     # no trunking: just its settings form
+
+
+def test_p25_systems_talkgroups_bulk_edit_export_and_sites(window, monkeypatch, tmp_path):
+    from sdrscanner.gui import trunkpages
+    from sdrscanner.trunking import TalkgroupDB
+    reports = []
+    monkeypatch.setattr(trunkpages, "_report", lambda parent, title, text, problems: reports.append(text))
+    win = window()
+    d, lp, dlg = _settings_dialog(win, "p25")
+    tabs = dlg.trunk_tabs
+    tacn = tabs.systems.new("TACN")                                    # its own talkgroup list and site list
+    city = tabs.systems.new("City")
+    assert [s.name for s in tabs.edit.library.systems_of("p25")] == ["TACN", "City"]
+    assert tabs.systems.table.rowCount() == 2
+    page = tabs.talkgroups
+    page.bar.select(tacn.talkgroups)
+    page.paste(RR_TALKGROUPS)
+    assert reports[-1].startswith("Imported 3 talkgroup(s) into 'TACN'") and page.table.rowCount() == 3
+    # Several talkgroups edited at once: only what is ticked changes.
+    page.select([17402, 52261])
+    bulk = page.edit_selected(run=False)
+    assert bulk.windowTitle() == "Edit 2 talkgroups" and bulk.flags["lockout"].currentText() == "No"
+    bulk.priority.setValue(2)                                          # changing a value ticks it
+    bulk.fields.tick("record")
+    bulk.flags["record"].setCurrentIndex(bulk.flags["record"].findData(True))
+    bulk._ok()
+    page.apply_edit(bulk)
+    db = page.groups()
+    assert [db.get(t).priority for t in (17500, 17402, 52261)] == [5, 2, 2]
+    assert [db.get(t).record for t in (17500, 17402, 52261)] == [False, True, True]
+    assert db.get(17402).name == "TBI Ops" and db.get(17402).encrypted         # the rest as it was
+    assert page.selected() == [17402, 52261]
+    # One talkgroup: its number and name too.
+    page.select([17500])
+    one = page.edit_selected(run=False)
+    one.number.setText("17501")
+    one.name.setText("THP District 7")
+    one._ok()
+    page.apply_edit(one)
+    assert db.get(17500) is None and db.get(17501).name == "THP District 7"
+    page._menu(page.table.visualRect(page.table.model().index(0, 0)).center())     # right-click: lock out
+    acts = {a.text(): a for a in page._last_menu.actions()}
+    acts["Lock out"].trigger()
+    assert db.get(17501).lockout and page.selected() == [17501]
+    page._last_menu.close()
+    # Export the list, import it into another: the same talkgroups.
+    path = page.export_csv(str(tmp_path / "tacn.csv"))
+    back = TalkgroupDB()
+    assert back.import_csv((tmp_path / "tacn.csv").read_text(encoding="utf-8-sig"))[0] == 3 and path
+    assert back.get(17501).lockout and back.get(52261).record and back.get(17402).priority == 2
+    # Sites: paste, edit two at once, export, and add their control channels.
+    sites = tabs.sites
+    sites.bar.select(tacn.sites)
+    sites.paste(RR_SITES, system="TACN", sysid=0x2A5)
+    assert sites.table.rowCount() == 2 and sites.table.item(0, 1).text() == "2A5"
+    sites.select_rows([0, 1])
+    se = sites.edit_selected(run=False)
+    assert se.windowTitle() == "Edit 2 sites"
+    se.county.setText("East TN")
+    se.fields.tick("county")
+    se._ok()
+    sites.apply_edit(se, [0, 1])
+    assert [x.county for x in sites.sites().sites] == ["East TN", "East TN"]
+    assert [x.name for x in sites.sites().sites] == ["Knoxville Simulcast", "Morristown"]
+    sites.export_csv(str(tmp_path / "sites.csv"))
+    assert "Knoxville Simulcast" in (tmp_path / "sites.csv").read_text(encoding="utf-8-sig")
+    assert sites.add_control(quiet=True) == 2
+    # The City system shares TACN's talkgroups; OK applies everything.
+    tabs.systems.table.cellWidget(1, 2).setCurrentIndex(tabs.systems.table.cellWidget(1, 2).findData(tacn.talkgroups))
+    assert city.talkgroups == tacn.talkgroups
+    d.apply_settings(lp, dlg)
+    lib = win.config.trunk_systems
+    assert [s.name for s in lib.systems_of("p25")] == ["TACN", "City"]
+    assert win.plugins.lookup_fn("talkgroup", 17501, "p25")["name"] == "THP District 7"
+    assert win.plugins.lookup_fn("system", {"frequency": 769.40625e6}, "p25")["name"] == "TACN"
+    added = [c for c in win.config.channels if c.decoders == ["p25"]]
+    assert sorted(round(c.frequency) for c in added) == [769_406_250, 851_012_500]
+
+
+def test_nxdn_channel_plan_pasted_from_radioreference(window, monkeypatch):
+    from sdrscanner.gui import trunkpages
+    monkeypatch.setattr(trunkpages, "_report", lambda *a: None)
+    win = window()
+    d, lp, dlg = _settings_dialog(win, "nxdn")
+    plans = dlg.trunk_tabs.sites
+    # No list or system yet: pasting makes the list, and a system configuration that uses it.
+    plans.paste("453.400c\t452.4375\t453.125\t453.475\t461.7875\t462.1375\t463.2625\t463.2875\t464.150",
+                system="TN HSD 7", name="Clarksville West", site=14)
+    assert plans.table.rowCount() == 1
+    assert plans.table.item(0, 4).text() == "453.40000"
+    assert plans.table.item(0, 5).text().startswith("1=453.40000c, 2=452.43750, 3=453.12500")
+    plans.select_rows([0])
+    one = plans.edit_selected(run=False)
+    one.freqs.setPlainText(one.freqs.toPlainText().replace("9=464.15000", "12=464.15000"))
+    one._ok()
+    plans.apply_edit(one, [0])
+    assert plans.sites().sites[0].channels()[12] == 464_150_000.0
+    assert plans.add_control(quiet=True) == 1
+    (conf,) = dlg.trunk_tabs.edit.library.systems_of("nxdn")
+    assert conf.name == "TN HSD 7" and conf.sites == plans.bar.current().id and conf.enabled
+    assert dlg.trunk_tabs.systems.table.rowCount() == 1
+    # Talkgroups pasted next go into a new list, which the system without one uses.
+    dlg.trunk_tabs.talkgroups.paste(RR_TALKGROUPS)
+    tl = dlg.trunk_tabs.talkgroups.bar.current()
+    assert conf.talkgroups == tl.id
+    assert dlg.trunk_tabs.systems.table.cellWidget(0, 2).currentData() == tl.id
+    # Another system: its own new lists, or one of the existing ones chosen in the table.
+    other = dlg.trunk_tabs.systems.new("District 7 (second)")
+    assert other.talkgroups not in ("", tl.id) and other.sites not in ("", conf.sites)
+    combo = dlg.trunk_tabs.systems.table.cellWidget(1, 2)
+    combo.setCurrentIndex(combo.findData(tl.id))
+    assert other.talkgroups == tl.id
+    d.apply_settings(lp, dlg)
+    assert win.plugins.lookup_fn("talkgroup", {"tg": 17500, "system": conf.id}, "nxdn")["name"] == "THP D7 Disp"
+    site = win.plugins.lookup_fn("site", {"frequency": 453.4e6}, "nxdn")
+    assert site["name"] == "Clarksville West" and site["channels"][2] == 452_437_500.0
+    cc = [c for c in win.config.channels if c.decoders == ["nxdn"]]
+    assert len(cc) == 1 and round(cc[0].frequency) == 453_400_000 and cc[0].name == "TN HSD 7 Clarksville West CC"

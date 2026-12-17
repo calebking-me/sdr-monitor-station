@@ -89,22 +89,26 @@ def test_pop_out_panel_and_back(window, app):
     assert w.tabs.count() == n
 
 
-def test_trunking_and_receiver_dialogs(app):
-    from sdrscanner.gui.trunking import ReceiversDialog, TalkgroupDialog
-    from sdrscanner.trunking import TalkgroupDB, Talkgroup, TrunkSettings
+def test_trunking_tabs_and_receiver_dialogs(app):
+    from sdrscanner.gui.trunking import ReceiversDialog
+    from sdrscanner.gui.trunkpages import TrunkEdit, TrunkTabs
+    from sdrscanner.trunking import Talkgroup, TrunkLibrary, TrunkSettings
     d = ReceiversDialog([RadioConfig(device_index=1)])
     d._add()
     d.host.setText("10.0.0.2")
     out = d.result_receivers()
     assert len(out) == 2 and out[1].tcp_host == "10.0.0.2"
-    t = TalkgroupDialog(TalkgroupDB([Talkgroup(9, name="Local"), Talkgroup(77, unknown=True)]),
-                        TrunkSettings())
+    lib = TrunkLibrary.single("p25", [Talkgroup(9, name="Local"), Talkgroup(77, unknown=True)])
+    tabs = TrunkTabs(TrunkEdit("p25", lib, TrunkSettings()), ("talkgroups", "sites", "following"))
+    assert [name for name, _ in tabs.pages] == ["Systems", "Talkgroups", "Sites", "Following"]
+    t = tabs.talkgroups
     t.only_unknown.setChecked(True)
     assert t.table.rowCount() == 1
     t.only_unknown.setChecked(False)
     t.table.item(0, 1).setText("Local 9")
-    t.maxf.setValue(2)
-    assert t.result_db().get(9).name == "Local 9" and t.result_settings().max_follows == 2
+    tabs.following.maxf.setValue(2)
+    edit = tabs.commit()
+    assert edit.library.find_talkgroup("p25", 9).name == "Local 9" and edit.settings.max_follows == 2
 
 
 def test_map_and_stats_panels(app, tmp_path):

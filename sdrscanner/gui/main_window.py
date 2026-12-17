@@ -359,8 +359,6 @@ class MainWindow(QMainWindow):
         self.receivers_menu.setToolTipsVisible(True)
         self.receivers_menu.aboutToShow.connect(self._rebuild_receiver_menus)
         self._rebuild_receiver_menus()
-        m.addAction(A("Talkgroups && trunking…", self.open_talkgroups,
-                      tip="Talkgroup names, priorities, recording and lock-outs; following trunked calls"))
         m.addSeparator()
         for a in (self.act_scan, self.act_hold, self.act_scan_prev, self.act_scan_next):
             m.addAction(a)
@@ -1568,11 +1566,11 @@ class MainWindow(QMainWindow):
             if strip is not None and strip.noise_db is not None:
                 strip.auto_squelch(fresh=True)
 
-    def _add_control_channels(self, chans: list[tuple[str, float]]) -> None:
-        """Control channels chosen in the Sites tab: channels decoded by the P25 trunking plugin."""
+    def _add_control_channels(self, chans: list[tuple[str, float]], plugin: str = "p25") -> None:
+        """Control channels chosen in a trunking plugin's Sites (Channel plans) tab: channels it decodes."""
         have = {round(c.frequency) for c in self.config.channels}
         new = [ChannelConfig(name=name, frequency=freq, mode="FM", bandwidth=12_500.0, squelch_db=-50.0,
-                             deemphasis_us=0.0, mute=True, decoders=["p25"])
+                             deemphasis_us=0.0, mute=True, decoders=[plugin])
                for name, freq in chans if round(freq) not in have]
         if new:
             self.add_channels(new)
@@ -2331,21 +2329,19 @@ class MainWindow(QMainWindow):
             self._rebuild_receiver_menus()
             self._update_plan_preview()
 
-    def open_talkgroups(self) -> None:
-        from .trunking import TalkgroupDialog
-        dlg = TalkgroupDialog(self.config.talkgroups, self.config.trunking, self, sites=self.config.sites)
-        if dlg.exec():
-            self.config.sites = dlg.result_sites()
-            if dlg.new_channels:
-                self._add_control_channels(dlg.new_channels)
-            # Keep counts of calls heard while the dialog was open.
-            new = dlg.result_db()
-            for tg, t in self.config.talkgroups.by_tg.items():
-                if tg in new.by_tg:
-                    new.by_tg[tg].count = max(new.by_tg[tg].count, t.count)
-                    new.by_tg[tg].last_seen = max(new.by_tg[tg].last_seen, t.last_seen)
-            self.config.talkgroups = new
-            self.config.trunking = dlg.result_settings()
+    def _trunk_edit(self, pid: str):
+        """A copy of the trunking data for a plugin's settings tabs (talkgroups, sites, systems, following)."""
+        import dataclasses
+
+        from .trunkpages import TrunkEdit
+        return TrunkEdit(pid, self.config.trunk_systems.copy(), dataclasses.replace(self.config.trunking))
+
+    def _apply_trunk_edit(self, edit) -> None:
+        from .trunkpages import apply_trunk_edit
+        self.config.trunk_systems = apply_trunk_edit(self.config.trunk_systems, edit)
+        self.config.trunking = edit.settings
+        if edit.new_channels:
+            self._add_control_channels(edit.new_channels, edit.plugin)
 
     def open_schedule(self) -> None:
         from .schedule import ScheduleDialog
@@ -2403,7 +2399,8 @@ class MainWindow(QMainWindow):
         self.pool.sync(self.config)
 
     def open_plugins(self) -> None:
-        dlg = PluginsDialog(self.plugins, self.open_plugin_folder, self)
+        dlg = PluginsDialog(self.plugins, self.open_plugin_folder, self,
+                            trunk=(self._trunk_edit, self._apply_trunk_edit))
         dlg.pluginsChanged.connect(self._plugins_changed)
         dlg.settingsChanged.connect(self._apply_plugin_view)
         dlg.exec()

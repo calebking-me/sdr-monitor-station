@@ -344,9 +344,9 @@ class _Host(PluginHost):
 
     def follow(self, frequency: float, mode: str = "FM", bandwidth: float = 12_500.0, label: str = "",
                record: bool = False, audio_device: str = "", hold: float = 2.0, decoders=(),
-               talkgroup=None, source=None) -> str:
+               talkgroup=None, source=None, system=None) -> str:
         return self._m._follow(self._lp, frequency, mode, bandwidth, label, record, audio_device, hold,
-                               decoders, talkgroup, source)
+                               decoders, talkgroup, source, system)
 
     def end_follow(self, follow_id: str) -> None:
         self._m._end_follow(str(follow_id))
@@ -356,7 +356,7 @@ class _Host(PluginHost):
         if fn is None:
             return None
         try:
-            r = fn(str(kind), key)
+            r = fn(str(kind), key, self._lp.id)
         except Exception:
             return None
         return dict(r) if isinstance(r, dict) else None
@@ -414,7 +414,8 @@ class PluginManager:
         self._follow_req: deque = deque(maxlen=64)  # ("start", dict) / ("end", id), taken by the engine
         self._follow_n = 0
         self._follows: dict[str, str] = {}          # follow id -> plugin id
-        self.lookup_fn: Optional[Callable[[str, Any], Optional[dict]]] = None   # trunking data (talkgroups, sites)
+        # Trunking data (talkgroups, sites, system configurations): fn(kind, key, plugin id)
+        self.lookup_fn: Optional[Callable[[str, Any, str], Optional[dict]]] = None
         # The receiver (engine) that last fed each channel: only it reports the channel gone.
         self._owner: dict[str, object] = {}
 
@@ -481,7 +482,7 @@ class PluginManager:
 
     # ------------------------------------------------------------------ follow (trunking)
     def _follow(self, lp, frequency, mode, bandwidth, label, record, audio_device, hold, decoders,
-                talkgroup=None, source=None) -> str:
+                talkgroup=None, source=None, system=None) -> str:
         try:
             freq = float(frequency)
             bw = float(bandwidth)
@@ -499,7 +500,8 @@ class PluginManager:
             "label": str(label)[:64] or f"{lp.name} {freq / 1e6:.4f}", "record": bool(record),
             "audio_device": str(audio_device)[:256], "hold": min(max(float(hold), 0.0), 60.0),
             "decoders": [d for d in (decoders or ()) if isinstance(d, str)][:4],
-            "talkgroup": _id_or_none(talkgroup), "source": _id_or_none(source)}))
+            "talkgroup": _id_or_none(talkgroup), "source": _id_or_none(source),
+            "system": str(system)[:32] if isinstance(system, str) and system else None}))
         return fid
 
     def _end_follow(self, fid: str) -> None:

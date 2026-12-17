@@ -96,6 +96,13 @@ It never transmits, and never decrypts anything.
   station's call sign, and on Phase 1 voice channels the encryption algorithm
   and key ID. Tick the kinds of data you want; each gets its own rows and
   columns. See [P25 trunking](#p25-trunking).
+- **System configurations.** Talkgroups and sites moved from *Radio → Talkgroups
+  & trunking* to tabs in the *P25 trunking*, *NXDN* and *DMR* settings, as named
+  lists: a *Systems* tab pairs a talkgroup list with a site list for each system
+  you listen to, so several systems can be set up at once. Select several
+  talkgroups or sites to edit them together, and export either as CSV.
+- **NXDN channel plans from RadioReference:** paste a site's frequencies as
+  copied (`453.400c 452.4375 …`); they are numbered in order.
 - **Choose a decoder table's columns:** right-click the column titles.
 
 Earlier releases: see the [changelog](CHANGELOG.md).
@@ -693,6 +700,24 @@ decoded too.
   the talkgroup list decides (1 = highest priority); locked-out talkgroups are
   never followed. On Phase 2 both slots are received and you hear only the call
   you want.
+- **Talkgroups, sites and systems** are tabs in the decoder's settings
+  (*Plugins → Plugins… → P25 trunking → Settings…*):
+  - *Talkgroups*: named lists of talkgroups (names, tags, priority, record,
+    alert, lock-out, receiver, output device), pasted from RadioReference or
+    imported from CSV. Select several (Ctrl or Shift) and press *Edit selected…*
+    to change them together: only the settings you tick change. *Export CSV…*
+    saves a list (it imports back as it was).
+  - *Sites*: named lists of sites, pasted from RadioReference, edited one at a
+    time or several together, and exported as CSV.
+  - *Systems*: a **system configuration** for each system you listen to, picking
+    one talkgroup list and one site list; tick the ones in use. Each control
+    channel belongs to the configuration whose sites have its frequency or
+    system ID, so with two systems (say TACN and a city system) each call gets
+    its own system's names, priorities and lock-outs, and new talkgroups heard
+    are added to the right list.
+  - *Following*: how followed calls are received (squelch, calls at once, hang
+    time, what to do with talkgroups not in the list). Shared by every
+    trunking decoder.
 - **Voice** uses the IMBE and AMBE+2 codecs, which are proprietary and not
   included: set **DSD-FME program** to your own `dsd-fme` executable. One copy
   runs per followed channel (up to 6). The plugin sends it the recovered symbols
@@ -721,19 +746,23 @@ decoded too.
 
 **Set-up, step by step** (any P25 system, e.g. TACN in Tennessee):
 
-1. On the system's RadioReference page, copy the **talkgroup** table (with its
-   header row) and paste it in *Radio → Talkgroups & trunking → Paste from
-   RadioReference…*. Set priorities and lock out what you don't want (*Lock out
-   encrypted* does the encrypted ones in one click).
-2. Copy the **site** table and paste it in the *Sites* tab, with the system's
-   name and ID. Select your nearest site and press *Add control channels of
-   selected sites*: a channel is added for each control channel, decoded by
-   *P25 trunking*.
-3. *Radio → Receivers → Extra receivers… → Add*, *Use for: Follow trunked voice
+1. Open *Plugins → Plugins…* → *P25 trunking* → *Settings…*.
+2. On the system's RadioReference page, copy the **talkgroup** table (with its
+   header row) and paste it in the *Talkgroups* tab (*Paste from
+   RadioReference…*). Set priorities and lock out what you don't want (*Lock out
+   encrypted* does the encrypted ones in one click; *Edit selected…* changes
+   several at once).
+3. Copy the **site** table and paste it in the *Sites* tab, with the system's
+   name and ID. Select your nearest site and press *Add control channels*: a
+   channel is added for each control channel, decoded by *P25 trunking*.
+4. The *Systems* tab now has a system configuration using both lists. For a
+   second system, press *New system…* and paste its talkgroups and sites into
+   the new lists it makes.
+5. In the *Settings* tab, set the DSD-FME program and how encrypted calls are
+   handled. Press OK.
+6. *Radio → Receivers → Extra receivers… → Add*, *Use for: Follow trunked voice
    calls*.
-4. *Plugins → Plugins…* → *P25 trunking* → *Settings…*: set the DSD-FME program
-   and how encrypted calls are handled.
-5. Start. *Messages* shows the system and site once the control channel is
+7. Start. *Messages* shows the system and site once the control channel is
    decoded, and calls appear in the *P25 trunking* tab.
 
 If nothing decodes, try *Control channel modulation*, check the frequency and
@@ -755,11 +784,21 @@ NEXEDGE 4800) and **NXDN96** (4800 symbols/s, 12.5 kHz). It is modelled on
 - **Calls** are listed with the talkgroup (or the unit called), the calling unit's
   ID, the channel and frequency, emergency and encryption (scrambler, DES or AES,
   and the key ID), in its tab and a daily `nxdn-calls-YYYY-MM-DD.csv`.
-- **Following calls.** Type-C control channels send channel numbers, so give the
-  plugin their frequencies (*Channel plan* in its settings, e.g. `1=451.0125,
-  2=451.0250` or `1-40=451.0125/6.25`). Calls are then followed like P25 calls: on
-  a dongle that covers the frequency, or on an extra one set to *follow trunked
-  voice calls*.
+- **Following calls.** Type-C control channels send channel numbers, so each
+  site needs its **channel plan**. In the decoder's settings (*Plugins →
+  Plugins… → NXDN → Settings…*), *Channel plans* tab, press *Paste from
+  RadioReference…* and paste a site's frequencies as copied from its system page,
+  for example `453.400c 452.4375 453.125 453.475 …` (tab separated is fine): they
+  are numbered 1, 2, 3… in the order given, and the `c` marks the control
+  channel. A whole site table works too, and numbered channels can be typed
+  (`1=451.0125, 2=451.0250` or `1-40=451.0125/6.25`). Edit the numbers if your
+  system's differ. *Add control channels* adds a channel for the selected sites'
+  control channels. Calls are then followed like P25 calls: on a dongle that
+  covers the frequency, or on an extra one set to *follow trunked voice calls*.
+- **Talkgroups and systems** work as for P25: talkgroup lists in the *Talkgroups*
+  tab (paste, import, edit several at once, export CSV), and a *Systems* tab
+  that pairs a talkgroup list with a list of channel plans, one configuration per
+  system. Each control channel uses the plan of the site it belongs to.
 - **Voice** goes through your own **DSD-FME** (`-fi` for NXDN48, `-fn` for NXDN96),
   on followed calls and on conventional channels, where it replaces the digital
   noise. **Encrypted calls** are muted or ignored, never decrypted.
@@ -1059,6 +1098,7 @@ What a plugin class can set:
 | `replaces_audio` | `True` if it can play audio for its channels instead of theirs (`host.play`) |
 | `events` | Program events to receive in `on_event` (API 3): `activity`, `open`, `decode`, `alert`, `position`, `message`, `status` |
 | `permissions` | What it does beyond decoding, shown before it's turned on: `network`, `files`, `process`, `listen` |
+| `trunking` | API 5: the program's trunking tabs in its settings: `"talkgroups"`, `"sites"` or `"channel_plans"` (sites with numbered channels) and `"following"`. With talkgroups or sites a *Systems* tab is added; the plugin reads the user's choices with `host.lookup()` |
 
 Methods it can override (on the plugin's own thread unless noted):
 
@@ -1091,7 +1131,7 @@ a jump means samples were skipped), `deviation_hz` and, for IQ input,
 | `play(channel_id, samples, rate)` | Audio played instead of the channel's own (with `replaces_audio`) |
 | `data_dir()` | A folder for its files: `<recordings folder>/<plugin id>` |
 | `position(report)` | A position for the Map (API 3) |
-| `follow(…)`, `end_follow(id)`, `lookup(kind, key)` | Trunking (API 3): receive a frequency for a while as a temporary channel; the user's talkgroup and site lists |
+| `follow(…)`, `end_follow(id)`, `lookup(kind, key)` | Trunking (API 3): receive a frequency for a while as a temporary channel; the user's talkgroup and site lists. API 5: `lookup("system", {...})` finds the system configuration a control channel belongs to, and `follow(…, system=id)` uses its talkgroups |
 
 `sdrscanner.plugins` also has `word_wrap_setting(default)`, `parse_ranges`,
 `in_ranges`, `spans` and `csv_safe`; `sdrscanner.plugins.toolkit` has building
@@ -1100,7 +1140,8 @@ Goertzel tones, country look-ups).
 
 **API versions:** 1 (0.4.0); 2 (0.5.0): `deviation_hz`, `_marks`, the helpers,
 `self_test`; 3 (0.8.0): IQ input, events, the Map, trunking, permissions;
-4 (0.9.5): `"folder"` settings and setting buttons; 5 (0.9.6): `visible_columns`.
+4 (0.9.5): `"folder"` settings and setting buttons; 5 (0.9.6): `visible_columns`,
+`trunking` tabs and system configurations (`lookup("system")`, `follow(system=…)`).
 
 An exception in a plugin is reported in *Messages* and doesn't stop the scanner;
 after 50 failures in a row the plugin is turned off. Settings are checked

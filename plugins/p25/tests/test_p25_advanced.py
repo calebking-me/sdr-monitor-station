@@ -196,10 +196,23 @@ def _feed(p, x):
                                iq_center=851.0e6))
 
 
+
+def user_lookup(entries: dict | None):
+    """The program's own lookup over one P25 system configuration holding the talkgroups in `entries`
+    ({("talkgroup", number): {"name", "lockout"...}}), as the user would have set them up."""
+    from types import SimpleNamespace
+
+    from sdrscanner.trunking import Talkgroup, TrunkLibrary, make_lookup
+    groups = [Talkgroup(k[1], name=v.get("name", ""), lockout=bool(v.get("lockout")))
+              for k, v in (entries or {}).items() if k[0] == "talkgroup"]
+    data = SimpleNamespace(trunk_systems=TrunkLibrary.single("p25", groups))
+    look = make_lookup(lambda: data)
+    return lambda kind, key: look(kind, key, "p25")
+
 class _Host(FakeHost):
     def __init__(self, *a, lookup=None, **k):
         super().__init__(P25Plugin, *a, **k)
-        self.follows, self._lookup = [], lookup or {}
+        self.follows, self._look = [], user_lookup(lookup)
 
     def follow(self, frequency, *a, **k):
         self.follows.append(frequency)
@@ -209,7 +222,7 @@ class _Host(FakeHost):
         pass
 
     def lookup(self, kind, key):
-        return self._lookup.get((kind, key))
+        return self._look(kind, key)
 
 
 ACTIVITY = (M.tsbk_affiliation(17500, 7654321), tsbk(0x2C, bytes([0x02, 0xA5]) + u(7654321, 3) + u(7654321, 3)),
