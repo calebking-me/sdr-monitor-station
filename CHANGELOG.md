@@ -44,6 +44,10 @@ the [README](README.md) describes the program as it is now.
   current settings.
 - Fix: in plugin settings, apostrophes and some other characters in the help
   text showed as codes ("can&#x27;t" instead of "can't").
+- Fix: on a channel with a CTCSS tone or DCS code, a transmission with the right
+  tone played its first fraction of a second over and over instead of the rest
+  of the transmission, and kept looping after it ended. This happened with
+  "Keep the start of tone-squelched transmissions" on, which is the default.
 
 ## 0.9.5
 

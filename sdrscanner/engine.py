@@ -1139,7 +1139,9 @@ class Engine:
                     q = delay.get(cfg.id)
                     if q is None:
                         continue
-                    q.append(out[i])
+                    # A copy: out[i] is a view of this row, and the next line writes the delayed
+                    # frame into that row; queueing the view would replay the same frames forever.
+                    q.append(out[i].copy())
                     out[i] = q.popleft()
                     if not f.open[i] and not any(fr.any() for fr in q) and not out[i].any():
                         del delay[cfg.id]          # the transmission has played out

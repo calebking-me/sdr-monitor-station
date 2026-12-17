@@ -145,6 +145,64 @@ def test_prebuffer_keeps_the_start_of_the_transmission(monkeypatch, tmp_path):
     assert 0.15 < played - plain_played < 0.8
 
 
+def _pitch_track(audio, rate=48_000, step=0.05):
+    """Pitch (zero-crossing rate) of each fully audible 50 ms piece of the played audio."""
+    seg = int(step * rate)
+    loud = np.flatnonzero(np.abs(audio) > 0.05)
+    track = []
+    for s in range(loud[0], loud[-1] - seg, seg):
+        x = audio[s:s + seg]
+        if np.mean(np.abs(x) > 0.05) > 0.8:
+            track.append(np.sum(np.diff(np.signbit(x).astype(int)) != 0) / 2 / step)
+    return np.array(track)
+
+
+@pytest.mark.parametrize("squelch", ["ctcss", "dcs"])
+def test_prebuffered_transmission_plays_once_in_order_then_stops(monkeypatch, squelch):
+    # Regression: the delay line queued a view of the output row and then wrote the delayed frame
+    # into that row, so the buffered start replayed in a loop, the live audio was never heard and
+    # the loop went on after the transmission ended.
+    holder = {}
+
+    def make(*a):
+        holder["audio"] = Capture()
+        return holder["audio"]
+    monkeypatch.setattr(engine_mod, "AudioManager", make)
+    rate, key_up, key_down = 48_000, 1.0, 2.5
+    t = np.arange(int(5 * rate)) / rate
+    pitch = 400 + np.clip(t - key_up, 0, key_down - key_up) / (key_down - key_up) * 2000     # rising chirp
+    chirp = np.sin(2 * np.pi * np.cumsum(pitch) / rate)
+    if squelch == "ctcss":
+        bb = 0.85 * chirp + 0.15 * np.sin(2 * np.pi * 100.0 * t)
+        sq = {"ctcss_hz": 100.0}
+    else:
+        bb = 0.8 * chirp + dcs_waveform("023", False, t)
+        sq = {"dcs_code": "023"}
+    src = SimulatedSource([SimTransmitter(146.52e6, -40, bursts=[(key_up, key_down)], baseband=bb,
+                                          baseband_rate=rate)])
+    monkeypatch.setattr(engine_mod, "make_source", lambda cfg: src)
+    ch = ChannelConfig(name="Rpt", frequency=146.52e6, squelch_db=-60, hang_time=0.2, hold_time=0.0, **sq)
+    eng = Engine(AppConfig(channels=[ch]))
+    eng.start()
+    try:
+        end = time.time() + 4.5
+        while time.time() < end and src.stream_time < 4.2:
+            eng.poll()
+            time.sleep(0.05)
+    finally:
+        eng.stop()
+    out = np.concatenate(holder["audio"].written[""])[:, 0]
+    assert len(out) / rate >= 3.8
+    loud = np.flatnonzero(np.abs(out) > 0.05)
+    assert loud[-1] / rate < key_down + 0.2 + 0.6           # silent after key-down, the hang and the delay
+    assert 1.3 < len(loud) / rate < 2.0                      # the 1.5 s transmission, played once
+    p = _pitch_track(out)
+    top = int(np.argmax(p))
+    assert p[top] > 2000                                      # the end of the chirp was heard
+    assert top >= 25                                          # ... after about 1.3 s of it, rising
+    assert np.all(np.diff(p[:top + 1]) > -150)               # never jumping back to earlier audio
+
+
 def test_scanner_remembers_a_wrong_tone_carrier(monkeypatch):
     class Silent(Capture):
         enabled = False
