@@ -11,3 +11,5 @@ venv/
 *.cu8
 *.wav
 .venv-build/
+# Speech models downloaded by the transcription plugin
+plugins/*/models/

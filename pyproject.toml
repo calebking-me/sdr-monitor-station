@@ -17,6 +17,7 @@ dependencies = [
     "sounddevice>=0.4.6",
     "pyrtlsdr[lib]>=0.3.0",
     "soundfile>=0.12",
+    'vosk>=0.3.44; platform_machine in "AMD64 x86_64 aarch64 arm64 armv7l"',
 ]
 
 [project.optional-dependencies]

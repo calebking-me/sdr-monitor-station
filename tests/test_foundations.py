@@ -73,6 +73,25 @@ def test_api3_validation():
     assert "api_version" in valid_plugin_class(_plugin(api_version="3"))      # reported, not a crash
 
 
+def test_api4_folder_settings_and_buttons():
+    """API 4 (0.9.5): a "folder" setting and a button beside a setting that runs the plugin's own code."""
+    from sdrscanner.plugins.api import API_VERSION, Setting
+
+    def pick(parent, value):
+        return value
+    folder = Setting("model", "Model", "folder", "", button=("Download…", pick))
+    assert API_VERSION >= 4
+    assert valid_plugin_class(_plugin(api_version=4, settings=(folder,))) is None
+    assert "api_version 4" in valid_plugin_class(_plugin(settings=(folder,)))          # API 3 plugin
+    assert "api_version 4" in valid_plugin_class(_plugin(settings=(Setting("x", "X", button=("Go", pick)),)))
+    for bad in (("Go",), ("", pick), ("Go", "not callable"), ["Go", pick]):
+        msg = valid_plugin_class(_plugin(api_version=4, settings=(Setting("x", "X", button=bad),)))
+        assert msg and "button" in msg, bad
+    assert "invalid setting" in valid_plugin_class(_plugin(api_version=4, settings=(Setting("x", "X", "file"),)))
+    assert folder.clean('  "C:\\Models\\vosk-model-small-en-us-0.15"  ') == "C:\\Models\\vosk-model-small-en-us-0.15"
+    assert Setting("t", "T").clean('  "kept as typed"  ') == '  "kept as typed"  '        # text: unchanged
+
+
 # ---------------------------------------------------------------------------- plugins through the engine
 
 class IqProbe(Plugin):

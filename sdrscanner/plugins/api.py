@@ -34,7 +34,10 @@ and Plugin.self_test; 3 (0.8.0) adds IQ input (INPUT_IQ, Plugin.iq_rate,
 ChannelBlock.iq_center), host.position() for the map, host.follow() /
 host.end_follow() for trunking (and, from 0.9.0, host.lookup() for
 the user's talkgroup and site lists), Plugin.events + on_event() for receiving the
-program's events (activity, decodes, alerts...), and Plugin.permissions.
+program's events (activity, decodes, alerts...), and Plugin.permissions; 4 (0.9.5)
+adds the "folder" setting kind (a folder, with a Browse... button) and
+Setting.button (a button beside a setting that runs the plugin's own code, e.g. to
+download something, and may fill in the setting).
 A plugin sets `api_version` to the version it needs; newer than this program's
 API_VERSION and it isn't loaded.
 """
@@ -51,7 +54,7 @@ import numpy as np
 
 from ..activity import csv_safe as _csv_safe
 
-API_VERSION = 3
+API_VERSION = 4
 AUDIO_RATE = 48_000
 
 # What a plugin is given for each block (Plugin.input):
@@ -77,6 +80,7 @@ PERMISSIONS = {
 
 ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 MAX_TEXT_SETTING = 500
+SETTING_KINDS = ("text", "bool", "int", "float", "choice", "folder")
 
 # A record field (dict: column key -> [(start, end), ...]) marking characters of that column's
 # text as uncertain: the program underlines them with a wavy line, like a spelling checker.
@@ -92,12 +96,16 @@ class Setting:
 
     key: str
     label: str
-    kind: str = "text"             # text | bool | int | float | choice
+    kind: str = "text"             # text | bool | int | float | choice | folder (API 4)
     default: Any = ""
     help: str = ""
     choices: tuple = ()            # choice: ((value, label), ...)
     minimum: float = -1e12
     maximum: float = 1e12
+    # API 4: (label, function) - a button beside the setting in the settings dialog. function(parent, value)
+    # runs on the GUI thread when it is pressed (parent: the dialog, for any window it opens; value: what
+    # the setting holds in the dialog now) and returns a new value for the setting, or None to keep it.
+    button: tuple = ()
 
     def clean(self, value: Any) -> Any:
         """The value converted to this setting's type; raises ValueError if it can't be."""
@@ -127,6 +135,8 @@ class Setting:
             return value
         s = str(value if value is not None else "")
         s = "".join(ch for ch in s if ch.isprintable() or ch == " ")
+        if self.kind == "folder":                # a pasted path may come with spaces or quotes around it
+            s = s.strip().strip('"').strip()
         return s[:MAX_TEXT_SETTING]
 
 
@@ -344,6 +354,12 @@ def valid_plugin_class(cls: type) -> Optional[str]:
     if api > API_VERSION:
         return f"needs plugin API version {api}; this version of SDR Scanner has {API_VERSION} (update it)"
     for s in cls.settings:
-        if not isinstance(s, Setting) or s.kind not in ("text", "bool", "int", "float", "choice"):
+        if not isinstance(s, Setting) or s.kind not in SETTING_KINDS:
             return f"invalid setting {s!r}"
+        button = s.button
+        if button and not (isinstance(button, tuple) and len(button) == 2 and isinstance(button[0], str)
+                           and button[0].strip() and callable(button[1])):
+            return f"setting {s.key!r}: button must be (label, function)"
+        if (s.kind == "folder" or button) and api < 4:
+            return f"setting {s.key!r}: folder settings and buttons need api_version 4"
     return None

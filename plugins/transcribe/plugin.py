@@ -1,17 +1,18 @@
 """Transcription plugin (#38): speech-to-text of voice transmissions, with keyword alerts.
 
 Each transmission (squelch open to closed) is transcribed on a worker thread by a
-speech recogniser installed on this computer:
+speech recogniser:
 
-    faster-whisper   pip install faster-whisper   (models download on first use,
-                     or point "Model" at a folder holding one; runs on the CPU)
-    Vosk             pip install vosk             (needs a model folder from
-                     alphacephei.com/vosk/models)
+    Vosk             comes with the Windows program (from source: pip install vosk).
+                     It needs a speech model: the settings' "Download model..." button
+                     downloads one from alphacephei.com into this plugin's folder
+                     (models/), or choose the folder of a model you already have.
+    faster-whisper   optional, if installed (pip install faster-whisper; models
+                     download on first use; runs on the CPU)
 
-Nothing is bundled and nothing is sent anywhere by this plugin itself; the
-recogniser may download its model the first time. Radio audio is narrowband and
-often noisy, so transcripts are a search aid, not a record: words are missed and
-misheard, more so on weak signals.
+Nothing is sent anywhere: the only network use is downloading a model when the
+user asks for it. Radio audio is narrowband and often noisy, so transcripts are a
+search aid, not a record: words are missed and misheard, more so on weak signals.
 
 It uses only the public plugin API, so it can be distributed on its own.
 """
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import queue
 import re
+import sys
 import threading
 import time
 import uuid
@@ -29,6 +31,8 @@ from typing import Callable, Optional
 import numpy as np
 
 from sdrscanner.plugins.api import INPUT_AUDIO, ChannelBlock, Plugin, Setting, word_wrap_setting
+
+from .models import ModelMissing
 
 RATE = 16_000                  # recognisers work at 16 kHz
 MAX_UTTERANCE_S = 60.0
@@ -46,41 +50,67 @@ def _whisper(model: str, language: str) -> Callable[[np.ndarray], str]:
 
 
 def _vosk(model: str, language: str) -> Callable[[np.ndarray], str]:
+    """model: the "Vosk model" setting (a model folder; blank: the newest downloaded model)."""
     import json
-    from vosk import KaldiRecognizer, Model          # optional dependency
-    if not model:
-        raise RuntimeError("Vosk needs a model folder (Settings: Model)")
-    m = Model(model)
+    from vosk import KaldiRecognizer, Model, SetLogLevel     # comes with the Windows program
+    from .models import path_for_vosk, resolve_model
+    folder = resolve_model(model)                            # ModelMissing says what to do
+    SetLogLevel(-1)                                          # no progress chatter on the console
+    m = Model(path_for_vosk(folder))
 
     def run(audio: np.ndarray) -> str:
         rec = KaldiRecognizer(m, RATE)
         rec.AcceptWaveform((np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
         return str(json.loads(rec.FinalResult()).get("text", "")).strip()
+    run.model_name = folder.name
     return run
 
 
 ENGINES = {"whisper": _whisper, "vosk": _vosk}
+ENGINE_NAMES = {"whisper": "faster-whisper", "vosk": "Vosk"}
+
+
+def vosk_status() -> str:
+    """"" when Vosk's library loads, else why not."""
+    try:
+        import vosk
+        vosk.SetLogLevel(-1)
+    except Exception as e:             # ImportError, or OSError when its library can't be loaded
+        return f"{type(e).__name__}: {e}"
+    return ""
+
+
+def _download_model(parent, value: str):
+    """The settings' "Download model..." button (GUI thread): the downloaded model's folder, or None."""
+    from .download import choose_model           # Qt: only when the button is pressed
+    return choose_model(parent, value)
 
 
 class TranscribePlugin(Plugin):
     id = "transcribe"
     name = "Transcription"
     description = ("Speech-to-text of voice transmissions, searchable in its tab, with alerts on spoken "
-                   "keywords. Needs a speech recogniser installed on this computer (faster-whisper or Vosk).")
-    version = "1.0"
+                   "keywords. Uses Vosk, which comes with the program: download a speech model in its settings.")
+    version = "1.1"
     author = "SDR Scanner"
-    api_version = 3
+    api_version = 4                          # a folder setting with a button
     input = INPUT_AUDIO
     modes = ("FM", "AM", "USB", "LSB")
-    permissions = ("network",)               # the recogniser may download its model the first time
+    # Downloads a speech model when asked (Download model...) and keeps it in its folder or the user's.
+    permissions = ("network", "files")
     columns = (("time", "Time"), ("channel", "Channel"), ("seconds", "Seconds"), ("text", "Transcript"))
     settings = (
         Setting("engine", "Recogniser", "choice", "auto",
-                choices=(("auto", "Automatic (faster-whisper, else Vosk)"), ("whisper", "faster-whisper"),
-                         ("vosk", "Vosk"))),
-        Setting("model", "Model", "text", "base.en",
-                help="faster-whisper: a model name (tiny.en, base.en, small.en...) or folder; Vosk: a model folder"),
-        Setting("language", "Language", "text", "", help="e.g. en; blank: detect"),
+                choices=(("auto", "Automatic (faster-whisper if installed, else Vosk)"),
+                         ("vosk", "Vosk (comes with the program)"),
+                         ("whisper", "faster-whisper (install it yourself)"))),
+        Setting("vosk_model", "Vosk model", "folder", "",
+                help="Download model... gets one from alphacephei.com into the plugin's folder; or choose the "
+                     "folder of a Vosk model you already have (Browse...). Blank: the model downloaded last.",
+                button=("Download model…", _download_model)),
+        Setting("model", "faster-whisper model", "text", "base.en",
+                help="A model name (tiny.en, base.en, small.en...) or folder, if you installed faster-whisper"),
+        Setting("language", "Language (faster-whisper)", "text", "", help="e.g. en; blank: detect"),
         Setting("min_seconds", "Shortest transmission to transcribe (s)", "float", 1.0, minimum=0.2, maximum=30),
         Setting("keywords", "Alert on these words", "text", "",
                 help="Comma-separated words or phrases (not case-sensitive), e.g. mayday, fire, Main Street"),
@@ -162,22 +192,30 @@ class TranscribePlugin(Plugin):
         if self._recognise is not None or self._failed:
             return self._recognise
         choice = str(self.host.setting("engine"))
-        model, lang = str(self.host.setting("model")).strip(), str(self.host.setting("language")).strip()
+        lang = str(self.host.setting("language")).strip()
         order = ["whisper", "vosk"] if choice == "auto" else [choice]
-        errors = []
+        errors, no_model = [], ""
         for name in order:
+            model = str(self.host.setting("vosk_model" if name == "vosk" else "model")).strip()
             try:
                 factory = type(self).engine_factory
                 self._recognise = factory(name, model, lang) if factory else ENGINES[name](model, lang)
-                self.host.message(f"transcribing with {name}")
+                used = getattr(self._recognise, "model_name", "")
+                self.host.message(f"transcribing with {ENGINE_NAMES[name]}" + (f" ({used})" if used else ""))
                 return self._recognise
             except ImportError:
-                errors.append(f"{name} is not installed")
+                errors.append(f"{ENGINE_NAMES[name]} is not installed")
+            except ModelMissing as e:
+                no_model = str(e)
             except Exception as e:
-                errors.append(f"{name}: {type(e).__name__}: {e}")
+                errors.append(f"{ENGINE_NAMES[name]}: {type(e).__name__}: {e}")
         self._failed = True
-        self.host.message("no speech recogniser available (" + "; ".join(errors) + "). Install one, e.g. "
-                          "'pip install faster-whisper', then change any setting to try again.")
+        if no_model:                         # Vosk is there: only its model is missing
+            self.host.message(f"transcription needs a speech model: {no_model}")
+        else:
+            self.host.message("no speech recogniser available (" + "; ".join(errors) + "). Vosk comes with the "
+                              "Windows program; running from source, install it with 'pip install vosk' (or "
+                              "faster-whisper), then change any setting to try again.")
         return None
 
     def _work(self) -> None:
@@ -228,4 +266,10 @@ class TranscribePlugin(Plugin):
             raise RuntimeError(f"transcript not published: {rows}")
         if not heard or abs(heard[0] - 32_000) > 3_000:
             raise RuntimeError(f"expected ~2 s at 16 kHz, recogniser got {heard}")
-        return "plumbing checked with a stand-in recogniser (install faster-whisper or Vosk to transcribe)"
+        # Vosk is built into the program (Windows and Linux builds): its library must load there.
+        status = vosk_status()
+        if status and getattr(sys, "frozen", False) and sys.platform != "darwin":
+            raise RuntimeError(f"Vosk doesn't load in this build: {status}")
+        return ("plumbing checked with a stand-in recogniser; " +
+                ("Vosk loads (download a model in the plugin's settings to transcribe)" if not status
+                 else f"Vosk not available: {status}"))

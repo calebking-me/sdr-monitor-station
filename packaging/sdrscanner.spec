@@ -38,14 +38,36 @@ try:
 except Exception as e:  # without it recordings fall back to WAV
     print(f"WARNING: libsndfile not bundled ({e})")
 
+# Vosk, the speech recogniser of the transcription plugin, with cffi (which loads its library) and what vosk
+# imports: built in, so the plugin only has to download a model (its Download model button). vosk loads
+# libvosk from its own folder (on Windows with the MinGW runtime DLLs beside it), so they keep that layout.
+VOSK_MODULES = ["vosk", "cffi", "_cffi_backend", "srt", "requests", "tqdm"]
+_vosk = importlib.util.find_spec("vosk")
+if _vosk is not None and _vosk.submodule_search_locations:
+    # Listed one by one: collect_data_files() leaves out .so files (it takes them for Python extensions).
+    _vosk_dir = list(_vosk.submodule_search_locations)[0]
+    _vosk_libs = [f for f in sorted(os.listdir(_vosk_dir)) if f.lower().endswith((".dll", ".so", ".dylib", ".dyld"))]
+    if not _vosk_libs:
+        raise SystemExit(f"vosk is installed but its library isn't in {_vosk_dir}")
+    binaries += [(os.path.join(_vosk_dir, f), "vosk") for f in _vosk_libs]
+    datas += copy_metadata("vosk")
+elif IS_WIN:
+    raise SystemExit("vosk is not installed: pip install -r requirements.txt (the Windows program includes it)")
+else:
+    print("WARNING: vosk not bundled (not installed): transcription needs it")
+    VOSK_MODULES = []
+
 # The plugins that come with the program: each folder of plugins/ ships as files (the program loads them
-# from there at run time, like plugins a user adds: see bundled_plugin_dir()), without their tests.
+# from there at run time, like plugins a user adds: see bundled_plugin_dir()), without their tests or the
+# speech models a user downloaded into the transcription plugin's folder (plugins/<name>/models).
 PLUGINS = os.path.join(ROOT, "plugins")
 
 
 def _plugin_dirs():
     for dirpath, dirnames, filenames in os.walk(PLUGINS):
-        dirnames[:] = sorted(d for d in dirnames if d not in ("__pycache__", "tests") and not d.startswith("."))
+        rel = os.path.relpath(dirpath, PLUGINS)
+        skip = {"__pycache__", "tests"} | ({"models"} if rel != "." and os.sep not in rel else set())
+        dirnames[:] = sorted(d for d in dirnames if d not in skip and not d.startswith("."))
         yield dirpath, filenames
 
 
@@ -97,6 +119,7 @@ hiddenimports = [
     # trunking...), and everything the bundled plugins use.
     *[m for m in collect_submodules("sdrscanner") if ".tests" not in m],
     *_plugin_imports(),
+    *VOSK_MODULES,
     # Standard library modules the program itself doesn't use but users' plugins (.py files in the
     # plugin folder) may want: saving, databases, network alerts, e-mail.
     "json", "csv", "sqlite3", "wave", "statistics", "zipfile", "xml.etree.ElementTree", "logging",
