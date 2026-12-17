@@ -149,6 +149,41 @@ def test_plugin_settings_form(app):
     assert dlg.values() == {s.key: s.default for s in PocsagPlugin.settings}
 
 
+def test_plugin_settings_folder_and_button(app, monkeypatch, tmp_path):
+    """API 4: a folder setting has Browse...; a setting's button runs the plugin's function, which may fill
+    in the setting; if the plugin's code fails, the user is told and the dialog stays as it was."""
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    from sdrscanner.gui.plugins import FolderField, PluginSettingsDialog
+    from sdrscanner.plugins.api import Setting
+    calls = []
+
+    def fetch(parent, value):
+        calls.append(value)
+        if value == "boom":
+            raise RuntimeError("no network")
+        return f'  "{tmp_path / "fetched"}"  '
+    settings = (Setting("model", "Model", "folder", "", "Where the model is", button=("Download…", fetch)),
+                Setting("name", "Name", "text", "x"))
+    dlg = PluginSettingsDialog("Test settings", settings, {"model": str(tmp_path / "gone" / "deeper")})
+    field = dlg.widgets["model"]
+    assert isinstance(field, FolderField) and field.text() == str(tmp_path / "gone" / "deeper")
+    starts = []
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory",
+                        lambda parent, title, start: starts.append((title, start)) or str(tmp_path / "picked"))
+    field.browse_button.click()
+    assert starts == [("Model", str(tmp_path))]                    # opens at the nearest folder that exists
+    assert dlg.values()["model"] == str(tmp_path / "picked")
+    dlg.buttons["model"].click()
+    assert calls == [str(tmp_path / "picked")] and dlg.values()["model"] == str(tmp_path / "fetched")
+    warned = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text: warned.append(text))
+    field.setText("boom")
+    dlg.buttons["model"].click()
+    assert warned and "no network" in warned[0] and dlg.values()["model"] == "boom"
+    dlg.restore_defaults()
+    assert dlg.values() == {"model": "", "name": "x"}
+
+
 def test_decoder_records_and_alerts_reach_the_window(window):
     win = window()
     win.config.alert_popup = False

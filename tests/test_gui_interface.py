@@ -40,8 +40,8 @@ def test_s_units():
 
 def test_view_validation_of_new_fields():
     from sdrscanner.gui.view import ViewSettings
-    v = ViewSettings(theme="contrast", text_scale=9, language="../../x", smeter_s9=50).validate()
-    assert v.theme == "contrast" and v.text_scale == 2.0 and v.language == "" and v.smeter_s9 == 0.0
+    v = ViewSettings(appearance="contrast", text_scale=9, language="../../x", smeter_s9=50).validate()
+    assert v.appearance == "contrast" and v.text_scale == 2.0 and v.language == "" and v.smeter_s9 == 0.0
     assert ViewSettings(language="de_DE").validate().language == "de_DE"
 
 
@@ -60,7 +60,7 @@ def test_window_contrast_text_scale_smeter_and_bookmarks(window, app):
     cfg.bookmarks = [[146.52e6, "Calling", ""]]
     w = window(cfg)
     base = w._base_point_size
-    w.set_theme("contrast")
+    w.set_appearance("contrast")
     w.set_text_scale(1.5)
     assert abs(app.font().pointSizeF() - base * 1.5) < 0.6
     w.set_smeter(True)

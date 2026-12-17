@@ -11,7 +11,7 @@ import re
 from datetime import datetime
 from typing import Optional
 
-from PySide6.QtCore import QMimeData, QPoint, Qt, Signal
+from PySide6.QtCore import QEvent, QMimeData, QPoint, Qt, Signal
 from PySide6.QtGui import QColor, QDrag
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
@@ -27,7 +27,7 @@ from ..config import (
     ChannelConfig, ChannelGroup, clean_color, clean_decoders, clean_text,
 )
 from ..engine import ChannelStatus
-from . import appearance, theme
+from . import palette, themes
 from .widgets import Led, SignalMeter
 
 DRAG_MIME = "application/x-sdrscanner-channels"
@@ -82,6 +82,24 @@ def s_units(rssi_db: float, s9_dbfs: float) -> str:
     return f"S{max(0, int(round(9 + over / 6)))}"
 
 
+class Readout(QLabel):
+    """A value label as wide as its widest value in its current font (the font changes with the theme)."""
+
+    def __init__(self, template: str):
+        super().__init__()
+        self._template = template
+        self.setObjectName("readout")
+        self._fit()
+
+    def _fit(self) -> None:
+        self.setFixedWidth(self.fontMetrics().horizontalAdvance(self._template) + 6)
+
+    def changeEvent(self, ev) -> None:
+        if ev.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._fit()
+        super().changeEvent(ev)
+
+
 class ChannelStrip(QFrame):
     """One row in the channel list with live controls (full or compact layout)."""
 
@@ -134,9 +152,7 @@ class ChannelStrip(QFrame):
 
         self.squelch = _slider(-110, 0, int(cfg.squelch_db), 90 if compact else 110)
         self.squelch.setToolTip("Squelch level (dBFS)")
-        self.squelch_lbl = QLabel()
-        self.squelch_lbl.setObjectName("readout")
-        self.squelch_lbl.setFixedWidth(46)
+        self.squelch_lbl = Readout("-150 dB")
         self.auto_btn = QToolButton(text="Auto")
         self.fine = fine_tune_box(cfg.fine_tune_hz)
         self.fine.setFixedWidth(92)
@@ -145,9 +161,7 @@ class ChannelStrip(QFrame):
         self.volume = _slider(0, 200, int(cfg.volume * 100), 90)
         self.pan = _slider(-100, 100, int(cfg.pan * 100), 80)
         self.pan.setToolTip("Left / right fade (double-click to centre)")
-        self.pan_lbl = QLabel()
-        self.pan_lbl.setObjectName("readout")
-        self.pan_lbl.setFixedWidth(46)
+        self.pan_lbl = Readout("L 100%")
         self.mute = QToolButton(text="M", checkable=True)
         self.mute.setToolTip("Mute")
         self.solo = QToolButton(text="S", checkable=True)
@@ -240,7 +254,7 @@ class ChannelStrip(QFrame):
         for w in widgets:
             w.blockSignals(False)
         self.swatch.setStyleSheet(f"background:{clean_color(c.color) or '#888888'}")
-        t = theme.tokens()
+        t = palette.tokens()
         name = html.escape(c.name)
         badges = ""
         if c.priority:
@@ -252,7 +266,7 @@ class ChannelStrip(QFrame):
             badges += f" <span style='color:{t['good']}'>⌁ {html.escape(decoders)}</span>"
         summary = html.escape(channel_summary(c))
         sep = " " if self.compact else "<br>"
-        nf, numf = appearance.font_css("names"), appearance.font_css("numbers")
+        nf, numf = themes.font_css("names"), themes.font_css("numbers")
         self.name.setText(f"<b style=\"{nf}\">{name}</b>{badges}{sep}"
                           f"<span style=\"color:{t['muted']};{numf}\">{summary}</span>")
         # Screen readers: the strip and its meter are named after the channel (#48).
@@ -282,7 +296,7 @@ class ChannelStrip(QFrame):
 
     def _apply_selection_style(self) -> None:
         if self.selected:
-            hl = QColor(theme.tokens()["highlight"])
+            hl = QColor(palette.tokens()["highlight"])
             bg = QColor(hl)
             bg.setAlpha(55)
             self.setStyleSheet(f"QFrame#strip {{ border: 2px solid {hl.name()}; "
@@ -830,7 +844,7 @@ class ChannelList(QWidget):
             y = self.strips[self.order[index]].geometry().top() - 2
         else:
             y = self.strips[self.order[-1]].geometry().bottom() + 1
-        self._indicator.setStyleSheet(f"background:{theme.tokens()['highlight']}")
+        self._indicator.setStyleSheet(f"background:{palette.tokens()['highlight']}")
         self._indicator.setGeometry(4, max(0, y), self.width() - 8, 3)
         self._indicator.show()
         self._indicator.raise_()

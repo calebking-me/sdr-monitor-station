@@ -50,4 +50,4 @@ def test_transcription_without_a_recogniser_explains_once():
     finally:
         TranscribePlugin.engine_factory = None
         TranscribePlugin.synchronous = False
-    assert host.final() == [] and len(host.messages) == 1 and "pip install faster-whisper" in host.messages[0]
+    assert host.final() == [] and len(host.messages) == 1 and "pip install vosk" in host.messages[0]

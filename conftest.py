@@ -17,6 +17,16 @@ os.environ["XDG_CONFIG_HOME"] = _cfg_dir
 os.environ["APPDATA"] = _cfg_dir
 
 
+def pytest_collection_modifyitems(config, items):
+    """Run the theme tests (tests/test_themes.py) first.
+
+    Changing the theme restyles every widget that exists, and the other GUI tests close their windows
+    without deleting them: tens of thousands of widgets by the end of the run, which made each theme
+    change take minutes. The order of everything else is kept.
+    """
+    items.sort(key=lambda item: item.path.name != "test_themes.py")
+
+
 def pytest_unconfigure(config):
     """End the process once pytest has reported, without Python's interpreter teardown.
 

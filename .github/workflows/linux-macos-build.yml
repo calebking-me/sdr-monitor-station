@@ -26,7 +26,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libegl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 \
-            libxcb-shape0 libportaudio2 libusb-1.0-0 librtlsdr0 libfuse2
+            libxcb-shape0 libportaudio2 libusb-1.0-0 librtlsdr0 libfuse2 desktop-file-utils
       - name: Tests
         env:
           QT_QPA_PLATFORM: offscreen
@@ -54,7 +54,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    runs-on: macos-14
+    runs-on: macos-15                 # macos-14 runners are no longer offered
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4

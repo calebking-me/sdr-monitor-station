@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import html
+import os
 from typing import Callable, Optional
 
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
@@ -25,7 +26,7 @@ from PySide6.QtWidgets import (
 from ..activity import csv_safe
 from ..plugins.api import MARKS, MAX_TEXT_SETTING, Setting
 from ..plugins.manager import LoadedPlugin, PluginManager
-from . import theme
+from . import palette
 
 MAX_TABLE_ROWS = 5000
 INT_LIMIT = 2_000_000_000
@@ -88,7 +89,7 @@ class MarkedTextDelegate(QStyledItemDelegate):
         layout = block.layout()
         if layout is None:
             return
-        pen = QPen(theme.color("bad"))
+        pen = QPen(palette.color("bad"))
         pen.setWidthF(1.2)
         pen.setCapStyle(Qt.RoundCap)
         painter.setPen(pen)
@@ -256,7 +257,7 @@ class RecordTable(QWidget):
                 f = QFont(item.font())
                 f.setBold(True)
                 item.setFont(f)
-                color = QColor(theme.tokens()["warn"])
+                color = QColor(palette.tokens()["warn"])
                 color.setAlpha(60)
                 item.setBackground(QBrush(color))
             self.table.setItem(row, c, item)
@@ -311,8 +312,45 @@ class RecordTable(QWidget):
         return n
 
 
+class FolderField(QWidget):
+    """A folder setting: the path, and Browse... to pick the folder."""
+
+    def __init__(self, value: str, title: str, parent=None):
+        super().__init__(parent)
+        self.title = title
+        self.edit = QLineEdit(str(value))
+        self.edit.setMaxLength(MAX_TEXT_SETTING)
+        self.edit.setPlaceholderText("(none)")
+        self.browse_button = QPushButton("Browse…")
+        self.browse_button.clicked.connect(self.browse)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.edit, 1)
+        lay.addWidget(self.browse_button)
+
+    def text(self) -> str:
+        return self.edit.text()
+
+    def setText(self, text: str) -> None:
+        self.edit.setText(str(text))
+
+    def browse(self) -> None:
+        start = self.text().strip().strip('"')
+        while start and not os.path.isdir(start):              # the nearest folder that exists
+            parent = os.path.dirname(start.rstrip("/\\"))
+            start = "" if parent == start else parent
+        path = QFileDialog.getExistingDirectory(self, self.title, start or os.path.expanduser("~"))
+        if path:
+            self.setText(os.path.normpath(path))
+
+
 def _setting_widget(s: Setting, value):
     tip = s.help
+    if s.kind == "folder":
+        w = FolderField(value, s.label)
+        if tip:
+            w.edit.setToolTip("<qt>" + html.escape(tip) + "</qt>")
+        return w
     if s.kind == "bool":
         w = QCheckBox(s.label)
         w.setChecked(bool(value))
@@ -345,6 +383,17 @@ def _widget_value(s: Setting, w):
     return w.text()
 
 
+def _set_widget_value(s: Setting, w, value) -> None:
+    if s.kind == "bool":
+        w.setChecked(bool(value))
+    elif s.kind in ("int", "float"):
+        w.setValue(value)
+    elif s.kind == "choice":
+        w.setCurrentIndex(max(0, w.findData(value)))
+    else:
+        w.setText(str(value))
+
+
 class PluginSettingsDialog(QDialog):
     """A form built from a plugin's Setting list."""
 
@@ -355,14 +404,25 @@ class PluginSettingsDialog(QDialog):
         self.widgets = {}
         body = QWidget()
         form = QFormLayout(body)
+        self.buttons = {}
         for s in self.settings:
             w = _setting_widget(s, values.get(s.key, s.default))
             self.widgets[s.key] = w
-            form.addRow("" if s.kind == "bool" else s.label, w)
+            field = w
+            if s.button:                           # the plugin's own button beside the setting (API 4)
+                b = QPushButton(s.button[0])
+                b.clicked.connect(lambda _=False, s=s: self.press(s))
+                self.buttons[s.key] = b
+                field = QWidget()
+                row = QHBoxLayout(field)
+                row.setContentsMargins(0, 0, 0, 0)
+                row.addWidget(w, 1)
+                row.addWidget(b)
+            form.addRow("" if s.kind == "bool" else s.label, field)
             if s.help:
                 note = QLabel(html.escape(s.help))
                 note.setWordWrap(True)
-                note.setStyleSheet(f"color:{theme.tokens()['muted']}; font-size: 90%")
+                note.setStyleSheet(f"color:{palette.tokens()['muted']}; font-size: 90%")
                 form.addRow("", note)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel | QDialogButtonBox.RestoreDefaults)
         buttons.accepted.connect(self.accept)
@@ -380,17 +440,19 @@ class PluginSettingsDialog(QDialog):
         tall = screen.availableGeometry().height() if screen is not None else 900
         self.resize(600, min(int(tall * 0.8), body.sizeHint().height() + 90))
 
+    def press(self, s: Setting) -> None:
+        """A setting's button: the plugin's function, which may give the setting a new value."""
+        w = self.widgets[s.key]
+        try:
+            new = s.button[1](self, _widget_value(s, w))
+            if new is not None:
+                _set_widget_value(s, w, s.clean(new))
+        except Exception as e:                     # the plugin's code: report it, keep the dialog
+            QMessageBox.warning(self, self.windowTitle(), f"{s.button[0].rstrip('…. ')}: {type(e).__name__}: {e}")
+
     def restore_defaults(self) -> None:
         for s in self.settings:
-            w = self.widgets[s.key]
-            if s.kind == "bool":
-                w.setChecked(bool(s.default))
-            elif s.kind in ("int", "float"):
-                w.setValue(s.default)
-            elif s.kind == "choice":
-                w.setCurrentIndex(max(0, w.findData(s.default)))
-            else:
-                w.setText(str(s.default))
+            _set_widget_value(s, self.widgets[s.key], s.default)
 
     def values(self) -> dict:
         return {s.key: _widget_value(s, self.widgets[s.key]) for s in self.settings}
@@ -449,7 +511,7 @@ class PluginsDialog(QDialog):
                       "same rights as this program: only add plugins you trust. Attach a plugin to a channel "
                       "in the channel's settings or its right-click menu (Decoders).")
         note.setWordWrap(True)
-        note.setStyleSheet(f"color:{theme.tokens()['muted']}")
+        note.setStyleSheet(f"color:{palette.tokens()['muted']}")
         close = QDialogButtonBox(QDialogButtonBox.Close)
         close.rejected.connect(self.reject)
         row = QHBoxLayout()
@@ -526,9 +588,9 @@ class PluginsDialog(QDialog):
         by = f" by {html.escape(cls.author)}" if cls.author else ""
         self.about.setText(f"<b>{html.escape(cls.name)}</b> {html.escape(str(cls.version))}{by}<br>"
                            f"{html.escape(cls.description)}<br>"
-                           f"<span style='color:{theme.tokens()['muted']}'>Works on {html.escape(modes)} "
+                           f"<span style='color:{palette.tokens()['muted']}'>Works on {html.escape(modes)} "
                            f"channels.</span>" + self._permissions_html(cls)
-                           + (f"<br><span style='color:{theme.tokens()['muted']}'>Files: "
+                           + (f"<br><span style='color:{palette.tokens()['muted']}'>Files: "
                               f"{html.escape(lp.source)}</span>" if lp.from_folder else ""))
         self.settings_btn.setEnabled(bool(cls.settings))
 

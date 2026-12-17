@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QGridLayout, QLabel, QPushButton, QVBoxLayout,
 )
 
-from . import appearance
+from . import themes
 
 SAMPLES = {"ui": "Start  ·  Add channel  ·  Radio settings",
            "names": "Fire Dispatch   Marine 16   NOAA Weather",
@@ -17,14 +17,16 @@ SAMPLES = {"ui": "Start  ·  Add channel  ·  Radio settings",
 
 
 class FontsDialog(QDialog):
-    """A font and a size for each kind of text; "the appearance's own" follows the chosen appearance."""
+    """A font and a size for each kind of text; "the theme's own" follows the chosen theme. The fonts that
+    come with the program are recommended first, then every font on the computer."""
 
-    def __init__(self, appearance_key: str, fonts: dict, parent=None):
+    def __init__(self, theme_key: str, fonts: dict, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Fonts")
-        self.appearance_key = appearance_key
-        own = appearance.APPEARANCES.get(appearance_key, appearance.APPEARANCES["original"])["fonts"]
-        families = appearance.available_families()
+        self.theme_key = theme_key
+        own = themes.THEMES.get(theme_key, themes.THEMES["original"])["fonts"]
+        families = themes.available_families()
+        recommended = [f for f in themes.recommended_families(theme_key) if f in families]
         self.family: dict[str, QComboBox] = {}
         self.scale: dict[str, QComboBox] = {}
         self.sample: dict[str, QLabel] = {}
@@ -32,18 +34,28 @@ class FontsDialog(QDialog):
         grid.addWidget(QLabel("<b>Text</b>"), 0, 0)
         grid.addWidget(QLabel("<b>Font</b>"), 0, 1)
         grid.addWidget(QLabel("<b>Size</b>"), 0, 2)
-        for row, (role, label, help_text) in enumerate(appearance.FONT_ROLES, start=1):
+        for row, (role, label, help_text) in enumerate(themes.FONT_ROLES, start=1):
             name = QLabel(label)
             name.setToolTip(help_text)
             fam = QComboBox()
             fam.setMinimumWidth(230)
             default = own.get(role) or ("the interface font" if role != "ui" else "the system font")
-            fam.addItem(f"Appearance's own ({default})", "")
+            fam.addItem(f"Theme's own ({default})", "")
+            if recommended:
+                fam.insertSeparator(fam.count())
+                fam.addItem("Recommended:", None)
+                fam.model().item(fam.count() - 1).setEnabled(False)
+                for f in recommended:
+                    fam.addItem(f"   {f}", f)
+                fam.insertSeparator(fam.count())
+                fam.addItem("All fonts on this computer:", None)
+                fam.model().item(fam.count() - 1).setEnabled(False)
             for f in families:
-                fam.addItem(f, f)
+                if f not in recommended:
+                    fam.addItem(f"   {f}" if recommended else f, f)
             fam.setToolTip(help_text)
             size = QComboBox()
-            for sc in appearance.FONT_SCALES:
+            for sc in themes.FONT_SCALES:
                 size.addItem(f"{round(sc * 100)}%", sc)
             cur = fonts.get(role, {}) if isinstance(fonts, dict) else {}
             fam.setCurrentIndex(max(0, fam.findData(cur.get("family", ""))))
@@ -58,15 +70,14 @@ class FontsDialog(QDialog):
             grid.addWidget(fam, row, 1)
             grid.addWidget(size, row, 2)
             grid.addWidget(sample, row, 3)
-        reset = QPushButton("Use the appearance's fonts")
+        reset = QPushButton("Use the theme's fonts")
         reset.clicked.connect(self.reset)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.addButton(reset, QDialogButtonBox.ResetRole)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        note = QLabel(f"Fonts for the {appearance.label(appearance_key)} appearance's kinds of text. "
-                      "Overall text size is under View > Text size. Bundled fonts: Inter, Inter Display, "
-                      "JetBrains Mono, Carlito and DejaVu.")
+        note = QLabel(f"Fonts for each kind of text in the {themes.label(theme_key)} theme. Overall text size "
+                      "is under View > Text size. The recommended fonts come with the program.")
         note.setWordWrap(True)
         lay = QVBoxLayout(self)
         lay.addWidget(note)
@@ -76,7 +87,7 @@ class FontsDialog(QDialog):
             self._preview(role)
 
     def _preview(self, role: str) -> None:
-        fonts = appearance.effective_fonts(self.appearance_key, self.result_fonts())
+        fonts = themes.effective_fonts(self.theme_key, self.result_fonts())
         fam, scale = fonts[role]
         f = QFont(self.font())
         if fam:
@@ -90,6 +101,6 @@ class FontsDialog(QDialog):
             self.scale[role].setCurrentIndex(self.scale[role].findData(1.0))
 
     def result_fonts(self) -> dict:
-        return appearance.clean_fonts({role: {"family": self.family[role].currentData() or "",
+        return themes.clean_fonts({role: {"family": self.family[role].currentData() or "",
                                               "scale": self.scale[role].currentData()}
                                        for role in self.family})

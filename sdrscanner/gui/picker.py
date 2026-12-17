@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 from ..config import MAX_CHANNELS, MAX_GROUP_NAME, SOURCE_FILE, AppConfig, ChannelConfig, clean_text
 from ..planner import plan_center, plan_scan, usable_half_span
 from ..presets import PRESETS
-from . import theme
+from . import palette
 from .channels import bandwidth_label
 
 COLUMNS = ["", "Name", "Frequency (MHz)", "Mode", "Bandwidth", "CTCSS", "Status"]
@@ -208,7 +208,7 @@ class ChannelPickerDialog(QDialog):
         checked = set(rows)
         plan = self._plan(rows)
         sp = self._scan_plan(rows)
-        t = theme.tokens()
+        t = palette.tokens()
         self._updating = True
         half = usable_half_span(plan.sample_rate) if plan else 0
         out = 0

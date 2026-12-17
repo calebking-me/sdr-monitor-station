@@ -10,7 +10,7 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QToolTip, QWidget
 
-from . import theme
+from . import palette
 
 ROW_H = 22
 LABEL_W = 200
@@ -47,7 +47,7 @@ class ActivityTimeline(QWidget):
     def paintEvent(self, _):
         p = QPainter(self)
         w, h = self.width(), self.height()
-        p.fillRect(0, 0, w, h, theme.color("tl_bg"))
+        p.fillRect(0, 0, w, h, palette.color("tl_bg"))
         now = time.time()
         span = self.minutes * 60.0
         t0 = now - span
@@ -61,9 +61,9 @@ class ActivityTimeline(QWidget):
         for i in range(ticks + 1):
             t = t0 + span * i / ticks
             x = tx(t)
-            p.setPen(QPen(theme.color("tl_grid"), 1))
+            p.setPen(QPen(palette.color("tl_grid"), 1))
             p.drawLine(int(x), AXIS_H, int(x), h)
-            p.setPen(theme.color("tl_text"))
+            p.setPen(palette.color("tl_text"))
             label = "now" if i == ticks else datetime.fromtimestamp(t).strftime("%H:%M:%S")
             tw = fm.horizontalAdvance(label)
             p.drawText(int(min(max(x - tw / 2, LABEL_W), w - tw - 2)), AXIS_H - 6, label)
@@ -72,8 +72,8 @@ class ActivityTimeline(QWidget):
         for i, c in enumerate(self._channels):
             y = AXIS_H + i * ROW_H
             if i % 2:
-                p.fillRect(QRectF(0, y, w, ROW_H), theme.color("tl_alt"))
-            p.setPen(theme.channel_text_color(c.color) if c.enabled else theme.color("tl_disabled"))
+                p.fillRect(QRectF(0, y, w, ROW_H), palette.color("tl_alt"))
+            p.setPen(palette.channel_text_color(c.color) if c.enabled else palette.color("tl_disabled"))
             label = fm.elidedText(f"{c.name}  {c.frequency / 1e6:.4f}", Qt.ElideRight, LABEL_W - 12)
             p.drawText(QRectF(6, y, LABEL_W - 10, ROW_H), Qt.AlignVCenter | Qt.AlignLeft, label)
 
@@ -86,7 +86,7 @@ class ActivityTimeline(QWidget):
             if end_t < t0:
                 continue
             x1, x2 = tx(max(start, t0)), tx(end_t)
-            col = theme.channel_text_color(self._channels[i].color) if theme.is_light() \
+            col = palette.channel_text_color(self._channels[i].color) if palette.is_light() \
                 else QColor(self._channels[i].color or "#4fc3f7")
             if end is None:
                 col = col.lighter(130)

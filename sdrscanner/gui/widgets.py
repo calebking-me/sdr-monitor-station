@@ -6,7 +6,7 @@ from PySide6.QtCore import QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
-from . import theme
+from . import palette
 
 METER_MIN_DB = -110.0
 METER_MAX_DB = 0.0
@@ -28,8 +28,8 @@ class Led(QWidget):
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setBrush(self._color if self._on else theme.color("led_off"))
-        p.setPen(QPen(theme.color("led_edge"), 1))
+        p.setBrush(self._color if self._on else palette.color("led_off"))
+        p.setPen(QPen(palette.color("led_edge"), 1))
         p.drawEllipse(QRectF(2, 2, 12, 12))
 
 
@@ -63,17 +63,17 @@ class SignalMeter(QWidget):
     def paintEvent(self, _):
         p = QPainter(self)
         w, h = self.width(), self.height()
-        p.fillRect(0, 0, w, h, theme.color("meter_bg"))
+        p.fillRect(0, 0, w, h, palette.color("meter_bg"))
         if not self.dimmed:
-            color = theme.color("meter_open" if self.open else "meter_idle")
+            color = palette.color("meter_open" if self.open else "meter_idle")
             p.fillRect(QRectF(1, 3, self._x(self.rssi) - 1, h - 6), color)
-            p.setPen(QPen(theme.color("meter_noise"), 1))
+            p.setPen(QPen(palette.color("meter_noise"), 1))
             xn = self._x(self.noise)
             p.drawLine(int(xn), 2, int(xn), h - 2)
-        p.setPen(QPen(theme.color("meter_squelch"), 2))
+        p.setPen(QPen(palette.color("meter_squelch"), 2))
         xs = self._x(self.squelch)
         p.drawLine(int(xs), 0, int(xs), h)
-        p.setPen(theme.color("meter_text"))
+        p.setPen(palette.color("meter_text"))
         text = "--" if self.dimmed else f"{self.rssi:.1f} dBFS"
         p.drawText(QRectF(4, 0, w - 8, h), Qt.AlignVCenter | Qt.AlignRight, text)
 

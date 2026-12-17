@@ -5,3 +5,6 @@ pyqtgraph>=0.13.3
 sounddevice>=0.4.6
 pyrtlsdr[lib]>=0.3.0
 soundfile>=0.12
+# The transcription plugin's speech recogniser (built into the Windows program; the plugin downloads a model).
+# Wheels exist for these machines; 0.3.44 is the newest with a macOS one.
+vosk>=0.3.44; platform_machine in "AMD64 x86_64 aarch64 arm64 armv7l"
