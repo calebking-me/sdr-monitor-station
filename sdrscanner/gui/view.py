@@ -70,6 +70,7 @@ class ViewSettings:
     waterfall_receiver: int = 1         # and the waterfall
     theme: str = "original"             # the design of the whole program (gui/themes.py)
     fonts: dict = field(default_factory=dict)   # per kind of text: {"family": "", "scale": 1.0}
+    hidden_columns: dict = field(default_factory=dict)  # plugin id -> keys of the table columns the user hid
 
     def validate(self) -> "ViewSettings":
         d = ViewSettings()
@@ -119,6 +120,14 @@ class ViewSettings:
             v = getattr(self, f)
             setattr(self, f, v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 8 else 1)
         self.fonts = clean_fonts(self.fonts)
+        hidden = {}
+        if isinstance(self.hidden_columns, dict):
+            for k, v in list(self.hidden_columns.items())[:64]:
+                if isinstance(k, str) and 0 < len(k) <= 64 and isinstance(v, list):
+                    keys = [x for x in v if isinstance(x, str) and 0 < len(x) <= 64][:64]
+                    if keys:
+                        hidden[k] = keys
+        self.hidden_columns = hidden
         self.language = self.language if isinstance(self.language, str) and \
             re.fullmatch(r"[a-z]{0,3}(_[A-Z]{2})?", self.language) else ""
         return self

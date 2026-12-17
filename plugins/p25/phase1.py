@@ -299,6 +299,96 @@ def tsdu_dibits(nac: int, blocks: Sequence[bytes]) -> list[int]:
     return list(SYNC_DIBITS) + body + [0] * ((-(24 + len(body))) % 4)
 
 
+# ---------------------------------------------------------------------------- voice-frame metadata
+# An LDU carries, after the NID: 9 IMBE voice frames of 144 bits, and between voice frames 2..8 six
+# 40-bit blocks of 4 Hamming (10,6,3) hex words (LDU1: link control, LDU2: encryption sync), then 32
+# bits of low-speed data before the last voice frame. The HDU is 36 Golay (18,6,8) hex words.
+
+LDU_DATA = 784                       # data dibits after the NID (1568 bits)
+HDU_DATA = 324                       # (648 bits)
+LDU_HEX_AT = (288, 472, 656, 840, 1024, 1208)
+MAX_RS_ERRORS = {"hdu": 3, "lc": 3, "ess": 2}      # fewer than the codes can fix: no chance decodes
+
+
+def ldu_hex_words(bits: Sequence[int]) -> list[int]:
+    """The 24 hex words of an LDU (6 data bits of each Hamming word, in the order sent)."""
+    out = []
+    for at in LDU_HEX_AT:
+        for w in range(4):
+            out.append(value(bits[at + 10 * w:at + 10 * w + 6]))
+    return out
+
+
+def ldu1_lc(bits: Sequence[int]) -> Optional[bytes]:
+    """The 9-byte link control of an LDU1, or None."""
+    from .fec import RS_LC, decode_rs, words_to_bits
+    data = decode_rs(RS_LC, ldu_hex_words(bits), MAX_RS_ERRORS["lc"])
+    return None if data is None else words_to_bits(data).to_bytes(9, "big")
+
+
+def ldu2_ess(bits: Sequence[int]) -> Optional[dict]:
+    """The encryption sync of an LDU2: message indicator, algorithm and key IDs."""
+    from .fec import RS_ESS, decode_rs, words_to_bits
+    data = decode_rs(RS_ESS, ldu_hex_words(bits), MAX_RS_ERRORS["ess"])
+    if data is None:
+        return None
+    v = words_to_bits(data)                         # 96 bits: MI (72), ALGID (8), KID (16)
+    return {"mi": v >> 24, "algid": (v >> 16) & 0xFF, "kid": v & 0xFFFF}
+
+
+def hdu_fields(bits: Sequence[int]) -> Optional[dict]:
+    """The header: message indicator, MFID, algorithm, key and talkgroup IDs."""
+    from .fec import RS_HDU, decode_rs, words_to_bits
+    from .messages import golay24_decode
+    words = []
+    for i in range(36):
+        r = golay24_decode(value(bits[18 * i:18 * i + 18]))       # Golay (24,12) with 6 leading zeros
+        if r is None or r[0] >> 6:
+            words.append(0)                         # left to the Reed-Solomon code
+        else:
+            words.append(r[0])
+    data = decode_rs(RS_HDU, words, MAX_RS_ERRORS["hdu"])
+    if data is None:
+        return None
+    v = words_to_bits(data)                         # 120 bits: MI 72, MFID 8, ALGID 8, KID 16, TGID 16
+    return {"mi": v >> 48, "mfid": (v >> 40) & 0xFF, "algid": (v >> 32) & 0xFF, "kid": (v >> 16) & 0xFFFF,
+            "talkgroup": v & 0xFFFF}
+
+
+def _words_bits(words: Sequence[int], width: int) -> list[int]:
+    out = []
+    for w in words:
+        out += [(w >> (width - 1 - i)) & 1 for i in range(width)]
+    return out
+
+
+def ldu_dibits(nac: int, duid: int, hex_words: Sequence[int], voice_bit: int = 0) -> list[int]:
+    """A whole LDU frame with these 24 hex words (already Reed-Solomon encoded) and silent voice (tests).
+    The Hamming parity bits are left at 0: the receiver relies on the Reed-Solomon code."""
+    bits = [voice_bit] * (2 * LDU_DATA)
+    for i, at in enumerate(LDU_HEX_AT):
+        for w in range(4):
+            bits[at + 10 * w:at + 10 * w + 10] = _words_bits([hex_words[4 * i + w]], 6) + [0, 0, 0, 0]
+    return _frame_of(nac, duid, bits)
+
+
+def hdu_dibits(nac: int, hex_words36: Sequence[int]) -> list[int]:
+    """A whole HDU frame with these 36 hex words (Reed-Solomon encoded) (tests)."""
+    from .messages import golay24_encode
+    bits = []
+    for w in hex_words36:
+        bits += _words_bits([golay24_encode(w & 0x3F) & 0x3FFFF], 18)
+    return _frame_of(nac, DUID_HDU, bits)
+
+
+def _frame_of(nac: int, duid: int, bits: Sequence[int]) -> list[int]:
+    nid = nid_encode(nac, duid)
+    nid_d = [(nid >> (62 - 2 * i)) & 3 for i in range(32)]
+    data = [(bits[i] << 1) | bits[i + 1] for i in range(0, len(bits), 2)]
+    body = insert_status(nid_d + data, 24)
+    return list(SYNC_DIBITS) + body + [0] * ((-(24 + len(body))) % 4)
+
+
 # ---------------------------------------------------------------------------- streaming receiver
 
 TSBK_RAW = 101                          # raw dibits that always hold a TSBK's 98 (with status symbols)
@@ -309,7 +399,9 @@ class FrameReceiver:
     """Soft symbols in; calls on_frame(kind, info) for every frame decoded. Streaming.
 
     kinds: "nid" (every frame: nac, duid, errors), "tsbk" (12 bytes), "lc" (9 bytes, from a TDULC),
-    "tdu" (end of a transmission), "voice" (an LDU), "data" (a PDU header block).
+    "tdu" (end of a transmission), "voice" (an LDU or HDU), "data" (a PDU header block); and the metadata
+    of voice frames: "ldu_lc" (9 bytes of link control, from an LDU1), "ess" (encryption sync: mi, algid,
+    kid; from an LDU2) and "hdu" (mi, mfid, algid, kid, talkgroup).
     """
 
     def __init__(self, on_frame, expect_nac: Optional[int] = None):
@@ -406,9 +498,28 @@ class FrameReceiver:
                 self.on_frame("lc", {"nac": nac, "lc": lc[0]})
             self.on_frame("tdu", {"nac": nac})
             return 57 + need
+        if duid in (DUID_LDU1, DUID_LDU2, DUID_HDU):
+            need = frame_dibits(HDU_DATA if duid == DUID_HDU else LDU_DATA, 57)
+            blk = self._dibits(at + 57, need, sign)
+            if blk is None:
+                return None                            # wait for the whole frame
+            self.on_frame("nid", {"nac": nac, "duid": duid, "errors": errs})
+            self.on_frame("voice", {"nac": nac, "duid": duid})
+            bits = bits_of_dibits(strip_status(blk, 57))
+            if duid == DUID_LDU1:
+                lc = ldu1_lc(bits)
+                if lc is not None:
+                    self.on_frame("ldu_lc", {"nac": nac, "lc": lc})
+            elif duid == DUID_LDU2:
+                ess = ldu2_ess(bits)
+                if ess is not None:
+                    self.on_frame("ess", {"nac": nac, **ess})
+            else:
+                hdu = hdu_fields(bits)
+                if hdu is not None:
+                    self.on_frame("hdu", {"nac": nac, **hdu})
+            return 57 + need
         self.on_frame("nid", {"nac": nac, "duid": duid, "errors": errs})
         if duid == DUID_TDU:
             self.on_frame("tdu", {"nac": nac})
-        elif duid in (DUID_LDU1, DUID_LDU2, DUID_HDU):
-            self.on_frame("voice", {"nac": nac, "duid": duid})
         return 57

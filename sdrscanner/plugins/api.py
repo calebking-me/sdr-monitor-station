@@ -37,7 +37,9 @@ the user's talkgroup and site lists), Plugin.events + on_event() for receiving t
 program's events (activity, decodes, alerts...), and Plugin.permissions; 4 (0.9.5)
 adds the "folder" setting kind (a folder, with a Browse... button) and
 Setting.button (a button beside a setting that runs the plugin's own code, e.g. to
-download something, and may fill in the setting).
+download something, and may fill in the setting); 5 (0.9.6) adds
+Plugin.visible_columns() (which columns of its table to show with the current
+settings). Users can also hide columns themselves (right-click the column titles).
 A plugin sets `api_version` to the version it needs; newer than this program's
 API_VERSION and it isn't loaded.
 """
@@ -54,7 +56,7 @@ import numpy as np
 
 from ..activity import csv_safe as _csv_safe
 
-API_VERSION = 4
+API_VERSION = 5
 AUDIO_RATE = 48_000
 
 # What a plugin is given for each block (Plugin.input):
@@ -268,6 +270,14 @@ class Plugin:
     def wants_audio_for(self, channel_id: str) -> bool:
         """For replaces_audio plugins: whether it supplies a channel's audio right now (any thread)."""
         return False
+
+    @classmethod
+    def visible_columns(cls, setting: Callable[[str], Any]) -> Optional[Sequence[str]]:
+        """API 5, GUI thread: the keys of the `columns` to show with the current settings (setting(key) gives
+        a setting's value), e.g. extra columns only in an advanced mode; None shows them all. Called when
+        the tab is made and each time the user changes the plugin's settings. Programs before 0.9.6 show
+        every column."""
+        return None
 
     # Called by `sdrscanner --self-test`:
     @classmethod

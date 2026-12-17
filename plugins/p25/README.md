@@ -6,7 +6,8 @@ emergency flags, writes a CSV call log, and follows calls on a spare receiver. V
 through your own DSD-FME program (P25 voice uses proprietary codecs this program doesn't include).
 Encrypted calls are muted or ignored, never decrypted.
 
-- **Plugin id:** `p25` (version 2.0, by SDR Scanner; needs plugin API 3 or newer)
+- **Plugin id:** `p25` (version 2.1, by SDR Scanner; needs plugin API 3 or newer; its extra columns are
+  hidden outside Advanced mode from SDR Scanner 0.9.6, plugin API 5)
 - **Works on:** FM channels; it reads the channel's IQ samples at 48 kHz.
 - **Declares that it:** starts other programs, accepts network connections, reads or writes files outside its data folder (shown before you turn it on).
 - **Audio:** it may play its own audio for the channels it decodes.
@@ -28,11 +29,70 @@ Change them in *Plugins → Plugins… → Settings…*. They are kept per user 
 | CSV log folder | (empty) | Empty: the p25 folder in the recordings folder |
 | Alert on talkgroups / radio IDs | (empty) | Comma-separated numbers or ranges, e.g. 17500, 17400-17499 |
 | Alert on emergency calls | on | — |
+| Advanced mode | off | Gather all the metadata the system sends in the clear (see [Advanced mode](#advanced-mode)) |
+| Advanced: call details | on | Priority, service options, channel number, system and NAC columns; on Phase 1 voice channels also the encryption algorithm and key ID (experimental) |
+| Advanced: talkgroup affiliations | on | Which radio joins which talkgroup, and radios moving to this site |
+| Advanced: registrations | on | Radios registering on the system and leaving it (switched on and off) |
+| Advanced: status, messages and radio commands | on | Status updates, short messages, call alerts (pages), radio checks, inhibits and monitoring |
+| Advanced: data and phone calls | on | Data channel grants and pages (SNDCP), and telephone interconnect calls |
+| Advanced: acknowledged, queued and denied requests | on | — |
+| Advanced: system information | on | System time, services, this and adjacent sites, control and data channels, band plans, patches and the station's call sign (each time it changes) |
+| Advanced: messages not decoded | off | Other messages as hex, for study |
 | Wrap long text in the table | off | Long messages wrap onto several lines instead of being cut off at the column edge |
+
+## Advanced mode
+
+Normally the tab lists calls. With **Advanced mode** on, the plugin also shows everything else the
+system sends in the clear, each kind of data can be turned on or off with the *Advanced:* settings
+above, and the table gets these extra columns:
+
+| Column | |
+|---|---|
+| Event | What the row is: *Call*, *Affiliation*, *Registration*, *Status*, *Denied*, *System time*, *Adjacent site*… |
+| Target | The radio a message is addressed to (the *Radio ID* column is the radio that sent it, or the one it is about) |
+| Priority, Options | A call's priority (0–7) and service options (duplex, packet) |
+| Channel | The channel number as sent (band plan–channel), next to its frequency in *MHz* |
+| System, NAC | WACN.system ID and the network access code |
+| Encryption | On Phase 1 voice channels: the algorithm and key ID, e.g. `AES-256 (0x84), key 0x1234` |
+| Details | Everything else, in words: the talkgroup a radio joined, why a request was denied, the system clock… |
+
+What it decodes, besides grants and band plans:
+
+- **Affiliations and registrations:** group affiliation responses (radio → talkgroup, accepted or
+  not), location registrations, unit registrations (with the radio's unit ID), registration
+  commands, deregistrations.
+- **Unit messages:** status updates (unit and user status), status queries, short messages, call
+  alerts, radio unit monitor, extended functions (radio check, inhibit, uninhibit, detach),
+  radio-to-radio call requests.
+- **Data and phone:** SNDCP data channel grants and pages, telephone interconnect grants (with
+  their call timer).
+- **Responses:** acknowledgements, queued and denied requests, with the service and the reason.
+- **System:** the system time and the local time offset (and how far the system clock is from this
+  computer's), services available and supported, this site, adjacent sites, secondary control
+  channels, the data channel, band plans, patches, and the Motorola station call sign.
+- **Link control** on terminators (control and voice channels): status, messages, call alerts,
+  extended functions, phone calls, secondary control channels, besides the call and site words.
+- **Voice channel metadata (Phase 1, experimental):** the header (HDU) and the voice frames' link
+  control (LDU1) and encryption sync (LDU2): the encryption algorithm and key ID, the radio ID and
+  the call's priority. It is shown, never used to mute or follow (the encrypted flag of the grant
+  does that). These are decoded with their Reed-Solomon codes; they were tested on synthetic
+  signals only, as no off-air Phase 1 voice recording was at hand.
+
+Repeats don't fill the table: each distinct activity has one row, updated with a count (*×12*);
+system broadcasts are shown once and again only when they change. Rows involving a radio or
+talkgroup in *Alert on talkgroups / radio IDs* are highlighted. With *Write a CSV call log* on, every
+new row also goes to `p25-events-YYYY-MM-DD.csv` (time, site, system, NAC, event, talkgroup and its
+name, radio ID, target, frequency, channel, details).
+
+Right-click the column titles to hide single columns; the program keeps that choice.
+
+Not decoded: Phase 2 voice channels' signalling (MAC messages, including their encryption
+details), talker aliases, and vendor messages other than Motorola's patches and call sign (they
+are listed raw with *Advanced: messages not decoded*). Nothing is ever decrypted.
 
 ## Files
 
-- `__init__.py`, `demod.py`, `messages.py`, `phase1.py`, `plugin.py`, `voice.py` — the plugin (a Python package that imports only the public plugin API, `sdrscanner.plugins`).
+- `__init__.py`, `demod.py`, `fec.py`, `messages.py`, `phase1.py`, `plugin.py`, `voice.py` — the plugin (a Python package that imports only the public plugin API, `sdrscanner.plugins`). `fec.py` is the Reed-Solomon code of the voice frames' metadata.
 - `tests/` — its tests (`conftest.py` makes the folder importable as `p25` whatever the folder is called).
 
 ## Developing it as a project of its own

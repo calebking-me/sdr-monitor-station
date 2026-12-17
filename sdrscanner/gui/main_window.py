@@ -2409,13 +2409,29 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def _apply_plugin_view(self, pid: str) -> None:
-        """Settings of a plugin that the program uses for its tab (word wrap)."""
+        """Settings of a plugin that the program uses for its tab: word wrap, and the columns to show."""
         panel = self._plugin_tabs.get(pid)
         lp = self.plugins.get(pid)
-        if panel is None or lp is None or not hasattr(panel, "set_word_wrap"):
+        if panel is None or lp is None:
             return
-        if any(s.key == WORD_WRAP for s in lp.cls.settings):
-            panel.set_word_wrap(bool(self.plugins.settings_of(pid).get(WORD_WRAP)))
+        values = self.plugins.settings_of(pid)
+        if hasattr(panel, "set_word_wrap") and any(s.key == WORD_WRAP for s in lp.cls.settings):
+            panel.set_word_wrap(bool(values.get(WORD_WRAP)))
+        fn = getattr(lp.cls, "visible_columns", None)
+        if hasattr(panel, "set_visible_columns") and callable(fn):
+            defaults = {s.key: s.default for s in lp.cls.settings}
+            try:
+                keys = fn(lambda k: values.get(k, defaults.get(k)))
+                panel.set_visible_columns(None if keys is None else list(keys))
+            except Exception as e:                 # the plugin's code: report it, show every column
+                self.messages.appendPlainText(f"Plugin {lp.name}: choosing its columns failed: {e}")
+                panel.set_visible_columns(None)
+
+    def _plugin_columns_hidden(self, pid: str, keys: list) -> None:
+        if keys:
+            self.view.hidden_columns[pid] = list(keys)
+        else:
+            self.view.hidden_columns.pop(pid, None)
 
     def _plugins_changed(self) -> None:
         self._sync_plugin_tabs()
@@ -2452,6 +2468,8 @@ class MainWindow(QMainWindow):
                     self.messages.appendPlainText(f"Plugin {lp.name}: its panel failed: {e}")
                 if panel is None and lp.cls.columns:
                     panel = RecordTable(lp.cls.columns)
+                    panel.set_hidden_columns(self.view.hidden_columns.get(lp.id, []))
+                    panel.columnsChanged.connect(lambda keys, pid=lp.id: self._plugin_columns_hidden(pid, keys))
                 if panel is not None:
                     self._plugin_tabs[lp.id] = panel
                     self.tabs.addTab(panel, lp.name)

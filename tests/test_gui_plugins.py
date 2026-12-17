@@ -29,8 +29,9 @@ def window(app):
     from sdrscanner.gui.view import ViewSettings
     made = []
 
-    def make(cfg=None, **kw):
-        w = MainWindow(cfg or AppConfig(), view=ViewSettings(), persist_view=False, **kw)
+    def make(cfg=None, view_hidden=None, **kw):
+        w = MainWindow(cfg or AppConfig(), view=ViewSettings(hidden_columns=dict(view_hidden or {})),
+                       persist_view=False, **kw)
         w._autosave = False
         made.append(w)
         return w
@@ -182,6 +183,56 @@ def test_plugin_settings_folder_and_button(app, monkeypatch, tmp_path):
     assert warned and "no network" in warned[0] and dlg.values()["model"] == "boom"
     dlg.restore_defaults()
     assert dlg.values() == {"model": "", "name": "x"}
+
+
+def test_decoder_table_columns_plugin_and_user_choice(app, tmp_path):
+    """API 5: the plugin limits the columns for its settings; the user hides more from the titles' menu;
+    Export CSV writes the columns on screen."""
+    from sdrscanner.gui.plugins import RecordTable
+    t = RecordTable((("a", "A"), ("b", "B"), ("c", "C"), ("d", "D")))
+    t.add_records([{"a": 1, "b": 2, "c": 3, "d": 4}])
+    hidden = lambda: [k for i, (k, _) in enumerate(t.columns) if t.table.isColumnHidden(i)]    # noqa: E731
+    t.set_visible_columns(["a", "b", "c", "nope"])
+    assert hidden() == ["d"] and t.offered_keys() == ["a", "b", "c"]
+    seen = []
+    t.columnsChanged.connect(seen.append)
+    menu = t.column_menu()
+    acts = {a.text(): a for a in menu.actions() if a.isCheckable()}
+    assert list(acts) == ["A", "B", "C"] and all(a.isChecked() for a in acts.values())
+    acts["B"].trigger()                                              # untick B
+    assert hidden() == ["b", "d"] and seen[-1] == ["b"]
+    t._toggle_column("a", False)
+    t._toggle_column("c", False)                                     # the last column on screen stays
+    assert t.visible_keys() == ["c"] and seen[-1] == ["a", "b"]
+    path = tmp_path / "out.csv"
+    assert t.export_csv(str(path)) == 1
+    assert path.read_text(encoding="utf-8-sig").splitlines() == ["C", "3"]
+    t._show_all_columns()
+    assert hidden() == ["d"] and seen[-1] == []
+    t.set_visible_columns(None)
+    assert hidden() == []
+
+
+def test_p25_advanced_mode_columns_in_the_window(window):
+    from sdrscanner.gui.view import ViewSettings
+    win = window()
+    tab = win._plugin_tabs["p25"]
+    col = {k: i for i, (k, _) in enumerate(tab.columns)}
+    assert tab.table.isColumnHidden(col["event"]) and tab.table.isColumnHidden(col["encryption"])
+    assert not tab.table.isColumnHidden(col["talkgroup"])
+    win.plugins.set_settings("p25", {"advanced": True})
+    win._apply_plugin_view("p25")
+    assert not tab.table.isColumnHidden(col["event"]) and not tab.table.isColumnHidden(col["encryption"])
+    win.plugins.set_settings("p25", {"advanced": True, "show_details": False})
+    win._apply_plugin_view("p25")
+    assert not tab.table.isColumnHidden(col["event"]) and tab.table.isColumnHidden(col["encryption"])
+    tab._toggle_column("site", False)                                # the user's choice is kept in view.json
+    assert win.view.hidden_columns == {"p25": ["site"]}
+    v = ViewSettings(hidden_columns={"p25": ["site", 5, "x" * 200], "": ["a"], "dmr": "slot"}).validate()
+    assert v.hidden_columns == {"p25": ["site"]}
+    win2 = window(view_hidden={"p25": ["site"]})
+    tab2 = win2._plugin_tabs["p25"]
+    assert tab2.table.isColumnHidden(col["site"])
 
 
 def test_decoder_records_and_alerts_reach_the_window(window):

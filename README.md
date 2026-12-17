@@ -83,16 +83,16 @@ and works without a dongle too, on IQ recordings.
 
 It never transmits, and never decrypts anything.
 
-### New in 0.9.5
+### New in 0.9.6
 
-- **Transcription works out of the box.** Vosk, the speech recogniser, now comes
-  with the program; **Download model…** in the plugin's settings fetches the
-  speech model you choose. See [Transcription](#transcription).
-- **Themes and Appearance, the right way round.** *View → Theme* picks the
-  design, *View → Appearance* picks light, dark or high contrast for it. Five new
-  themes: Logbook, Workbench, Chart Room, Signal Box and Bakelite, each with its
-  own fonts.
-- Plugin API 4: folder settings and setting buttons. This README is rewritten.
+- **P25 Advanced mode.** The *P25 trunking* decoder can now gather everything a
+  system sends in the clear: talkgroup affiliations, registrations, unit status,
+  messages, call alerts, radio checks and inhibits, data and phone calls,
+  denied and queued requests, the system clock, sites, band plans and the
+  station's call sign, and on Phase 1 voice channels the encryption algorithm
+  and key ID. Tick the kinds of data you want; each gets its own rows and
+  columns. See [P25 trunking](#p25-trunking).
+- **Choose a decoder table's columns:** right-click the column titles.
 
 Earlier releases: see the [changelog](CHANGELOG.md).
 
@@ -551,6 +551,7 @@ with its own README (settings and details) and tests.
 - **Results** appear in the decoder's tab, newest first, with a filter box,
   *Clear* and *Export CSV…*. Rows that raised an alert are highlighted.
   Characters a decoder isn't sure of are underlined with a red wavy line.
+  Right-click the column titles to choose the columns (the choice is kept).
 - **Alerts** follow the channel alert options: a notification, a sound, a line in
   *Messages*, and any alert services you set up.
 - **Plugins → Plugins…** turns decoders on and off and opens their settings,
@@ -698,6 +699,20 @@ decoded too.
 - **Encrypted calls** can't be heard and nothing is ever decrypted. Choose
   *Mute* (followed and logged, no audio) or *Ignore* (logged only, not followed,
   which keeps your voice receiver for calls you can hear).
+- **Advanced mode** (a setting of the decoder) gathers all the other metadata the
+  system sends in the clear, each kind behind its own tick box: talkgroup
+  affiliations; registrations and deregistrations; status updates, short
+  messages, call alerts, radio checks, inhibits and monitoring; data channel and
+  phone call grants; acknowledged, queued and denied requests (with the reason);
+  and system information: the system's clock and time zone, services, this and
+  adjacent sites, control and data channels, band plans, patches and the
+  station's call sign. Calls get priority, service option, channel, system and
+  NAC columns, and on Phase 1 voice channels the encryption algorithm and key ID
+  (for example `AES-256 (0x84), key 0x1234`; experimental, shown only). Each
+  activity is one row, counted when it repeats, and with the CSV call log on it
+  also goes to a daily `p25-events-YYYY-MM-DD.csv`. Not decoded: Phase 2 voice
+  channels' signalling and talker aliases. Details:
+  [plugins/p25/README.md](plugins/p25/README.md#advanced-mode).
 
 **Set-up, step by step** (any P25 system, e.g. TACN in Tennessee):
 
@@ -1023,6 +1038,7 @@ Methods it can override (on the plugin's own thread unless noted):
 | `create_panel(parent)` | GUI thread. Optional: your own Qt widget for the tab, with an `add_records(records)` method |
 | `wants_audio_for(channel_id)` | Any thread. With `replaces_audio`: whether it plays this channel's audio now |
 | `self_test(run)` | Class method, for `--self-test`: make a test signal, decode it with `run(samples, mode="FM", settings=None)`, and raise if the records are wrong |
+| `visible_columns(setting)` | Class method, GUI thread (API 5): the keys of the `columns` to show with the current settings (`setting(key)` gives a value), e.g. extra columns only in an advanced mode; `None` shows all. Called when the tab is made and when the settings change. The user can hide more columns themselves |
 
 `block` has `channel_id`, `channel_name`, `frequency` (Hz), `mode`, `rate`,
 `samples` (a NumPy array), `time` (Unix time of the first sample), `rssi_db`,
@@ -1050,7 +1066,7 @@ Goertzel tones, country look-ups).
 
 **API versions:** 1 (0.4.0); 2 (0.5.0): `deviation_hz`, `_marks`, the helpers,
 `self_test`; 3 (0.8.0): IQ input, events, the Map, trunking, permissions;
-4 (0.9.5): `"folder"` settings and setting buttons.
+4 (0.9.5): `"folder"` settings and setting buttons; 5 (0.9.6): `visible_columns`.
 
 An exception in a plugin is reported in *Messages* and doesn't stop the scanner;
 after 50 failures in a row the plugin is turned off. Settings are checked
@@ -1207,7 +1223,7 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-About 690 tests: the program's own (`tests/`) and each plugin's
+About 710 tests: the program's own (`tests/`) and each plugin's
 (`plugins/<name>/tests/`). On a headless Linux box, set
 `QT_QPA_PLATFORM=offscreen`. They cover:
 

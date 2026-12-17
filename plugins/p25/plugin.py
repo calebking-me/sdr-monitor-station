@@ -13,13 +13,21 @@ Attach the plugin to a channel on a P25 control channel. The plugin:
 * plays the voice through the user's own DSD-FME program (see voice.py), because
   P25 voice uses proprietary vocoders this program doesn't include;
 * handles encrypted calls as the user chooses: mute them (followed and logged,
-  never heard) or ignore them (logged only). It never decrypts anything.
+  never heard) or ignore them (logged only). It never decrypts anything;
+* in Advanced mode, gathers everything else the system sends in the clear: talkgroup
+  affiliations, registrations, unit status, messages, call alerts, radio checks,
+  data and phone calls, acknowledgements, queued and denied requests, the system's
+  time, services, sites, band plans and call sign, and on Phase 1 voice channels
+  the encryption algorithm and key ID (the voice frames' metadata, not the voice).
+  Each kind of data can be turned off, and the extra columns are only shown then
+  (visible_columns).
 
 Uses only the public plugin API.
 """
 
 from __future__ import annotations
 
+import calendar
 import csv
 import os
 import threading
@@ -53,6 +61,52 @@ MAX_IDLE_DECODERS = 2
 FOLLOWING = ("following", "encrypted (muted)")
 CSV_FIELDS = ("start", "end", "seconds", "system", "site", "talkgroup", "talkgroup_name", "source",
               "frequency_mhz", "slot", "type", "encrypted", "emergency", "status")
+EVENT_CSV_FIELDS = ("time", "site", "system", "nac", "event", "talkgroup", "talkgroup_name", "radio_id", "target",
+                    "frequency_mhz", "channel", "details")
+
+# Advanced mode. The columns of the basic view, the call details, and those of other activity.
+BASE_COLUMNS = ("time", "site", "talkgroup", "tg_name", "source", "frequency", "slot", "type", "flags", "status",
+                "duration")
+DETAIL_COLUMNS = ("priority", "options", "channel", "system", "nac", "encryption")
+EVENT_COLUMNS = ("event", "target", "details")
+# Message kind -> (the setting that shows it, its name in the Event column).
+EVENTS = {
+    "affiliation": ("show_affiliations", "Affiliation"),
+    "location": ("show_affiliations", "Location registration"),
+    "registration": ("show_registrations", "Registration"),
+    "registration_command": ("show_registrations", "Registration request"),
+    "deregistration": ("show_registrations", "Deregistration"),
+    "status": ("show_unit", "Status"),
+    "status_query": ("show_unit", "Status query"),
+    "message": ("show_unit", "Message"),
+    "call_alert": ("show_unit", "Call alert"),
+    "monitor": ("show_unit", "Radio monitor"),
+    "extended": ("show_unit", "Radio command"),
+    "answer_request": ("show_unit", "Call request"),
+    "phone_grant": ("show_data", "Phone call"),
+    "phone_user": ("show_data", "Phone call"),
+    "data_grant": ("show_data", "Data channel grant"),
+    "data_page": ("show_data", "Data page"),
+    "ack": ("show_responses", "Acknowledged"),
+    "queued": ("show_responses", "Queued"),
+    "denied": ("show_responses", "Denied"),
+    "time": ("show_system", "System time"),
+    "services": ("show_system", "Services"),
+    "secondary": ("show_system", "Control channel"),
+    "data_channel": ("show_system", "Data channel"),
+    "adjacent": ("show_system", "Adjacent site"),
+    "rfss": ("show_system", "This site"),
+    "network": ("show_system", "Network"),
+    "iden": ("show_system", "Band plan"),
+    "patch": ("show_system", "Patch"),
+    "patch_end": ("show_system", "Patch ended"),
+    "station": ("show_system", "Station ID"),
+    "other": ("show_other", "Not decoded"),
+    "vendor": ("show_other", "Vendor message"),
+}
+SYSTEM_REFRESH_S = 60.0            # a repeated system broadcast's row is refreshed this often
+MAX_EVENT_KEYS = 4000
+ESS_AGREE = 2                      # voice frames that must agree on the algorithm and key ID
 
 
 @dataclass
@@ -76,6 +130,10 @@ class _Call:
     ended: bool = False
     shown: float = 0.0
     unfollowed_at: float = 0.0        # when its follow ended while the call went on
+    priority: Optional[int] = None    # Advanced mode: service options of the grant
+    options: str = ""
+    encryption: str = ""              # algorithm and key ID from the voice channel (Phase 1)
+    alg_votes: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -167,7 +225,7 @@ class P25Plugin(Plugin):
                    "encryption and emergency flags, writes a CSV call log, and follows calls on a spare receiver. "
                    "Voice is played through your own DSD-FME program (P25 voice uses proprietary codecs this "
                    "program doesn't include). Encrypted calls are muted or ignored, never decrypted.")
-    version = "2.0"
+    version = "2.1"
     author = "SDR Scanner"
     api_version = 3
     input = INPUT_IQ
@@ -175,9 +233,11 @@ class P25Plugin(Plugin):
     modes = ("FM",)
     replaces_audio = True
     permissions = ("process", "listen", "files")
-    columns = (("time", "Time"), ("site", "Site"), ("talkgroup", "Talkgroup"), ("tg_name", "Name"),
-               ("source", "Radio ID"), ("frequency", "MHz"), ("slot", "Slot"), ("type", "Call"),
-               ("flags", "Flags"), ("status", "Status"), ("duration", "Seconds"))
+    columns = (("time", "Time"), ("site", "Site"), ("event", "Event"), ("talkgroup", "Talkgroup"),
+               ("tg_name", "Name"), ("source", "Radio ID"), ("target", "Target"), ("frequency", "MHz"),
+               ("slot", "Slot"), ("type", "Call"), ("flags", "Flags"), ("priority", "Priority"),
+               ("options", "Options"), ("channel", "Channel"), ("system", "System"), ("nac", "NAC"),
+               ("encryption", "Encryption"), ("details", "Details"), ("status", "Status"), ("duration", "Seconds"))
     settings = (
         Setting("follow", "Follow voice calls", "bool", True,
                 "Receive each call on its voice channel (on a receiver that covers it, or on an extra receiver "
@@ -203,6 +263,27 @@ class P25Plugin(Plugin):
         Setting("alert_tgs", "Alert on talkgroups / radio IDs", "text", "",
                 "Comma-separated numbers or ranges, e.g. 17500, 17400-17499"),
         Setting("alert_emergency", "Alert on emergency calls", "bool", True),
+        Setting("advanced", "Advanced mode", "bool", False,
+                "Gather all the metadata the system sends in the clear, with extra columns, and a row for each "
+                "kind of activity ticked below (written to a daily p25-events CSV file too, with the CSV call "
+                "log on). Right-click the column titles in the tab to hide single columns."),
+        Setting("show_details", "Advanced: call details", "bool", True,
+                "Priority, service options, channel number, system and NAC columns; on Phase 1 voice channels "
+                "also the encryption algorithm and key ID (experimental)"),
+        Setting("show_affiliations", "Advanced: talkgroup affiliations", "bool", True,
+                "Which radio joins which talkgroup, and radios moving to this site"),
+        Setting("show_registrations", "Advanced: registrations", "bool", True,
+                "Radios registering on the system and leaving it (switched on and off)"),
+        Setting("show_unit", "Advanced: status, messages and radio commands", "bool", True,
+                "Status updates, short messages, call alerts (pages), radio checks, inhibits and monitoring"),
+        Setting("show_data", "Advanced: data and phone calls", "bool", True,
+                "Data channel grants and pages (SNDCP), and telephone interconnect calls"),
+        Setting("show_responses", "Advanced: acknowledged, queued and denied requests", "bool", True),
+        Setting("show_system", "Advanced: system information", "bool", True,
+                "System time, services, this and adjacent sites, control and data channels, band plans, "
+                "patches and the station's call sign (each time it changes)"),
+        Setting("show_other", "Advanced: messages not decoded", "bool", False,
+                "Other messages as hex, for study"),
         word_wrap_setting(False),
     )
 
@@ -220,11 +301,23 @@ class P25Plugin(Plugin):
         self._idle: list[tuple[tuple, float, VoiceDecoder]] = []      # (key, since, decoder) kept for reuse
         self._made_dirs: set[Path] = set()            # CSV folders already created
         self._default_dir: Optional[Path] = None
+        self._adv = False
+        self._events: dict[tuple, dict] = {}          # advanced mode: one row per distinct activity
+        self._events_n = 0
         self.settings_changed()
+
+    @classmethod
+    def visible_columns(cls, setting) -> tuple:
+        """The columns for the current settings: the basic ones, or all of advanced mode's."""
+        if not setting("advanced"):
+            return BASE_COLUMNS
+        shown = set(BASE_COLUMNS) | set(EVENT_COLUMNS) | (set(DETAIL_COLUMNS) if setting("show_details") else set())
+        return tuple(k for k, _ in cls.columns if k in shown)
 
     # ------------------------------------------------------------ settings
     def settings_changed(self) -> None:
         self._ranges = parse_ranges(self.host.setting("alert_tgs"))
+        self._adv = bool(self.host.setting("advanced"))
         for f in list(self._follows.values()):
             if f.decoder is not None:
                 _close_later(f.decoder)
@@ -330,6 +423,8 @@ class P25Plugin(Plugin):
 
     def _message_in(self, s: _Site, msg: dict, now: float) -> None:
         k = msg["kind"]
+        if self._adv:
+            self._advanced(s, msg, now)
         if k == "iden":
             if s.idens.update(msg):
                 s.no_plan_warned.clear()
@@ -383,6 +478,187 @@ class P25Plugin(Plugin):
             return s.name
         return f"{s.rfss}-{s.site}"
 
+    @staticmethod
+    def _system_text(s: _Site) -> str:
+        if s.sysid is None:
+            return ""
+        return (f"{s.wacn:05X}." if s.wacn is not None else "") + f"{s.sysid:03X}"
+
+    # ------------------------------------------------------------ advanced mode: everything else
+    def _advanced(self, s: _Site, msg: dict, now: float) -> None:
+        """A row (new, or updated when it repeats) for a message that isn't a call, if its kind is shown."""
+        spec = EVENTS.get(msg["kind"])
+        if spec is None or not self.host.setting(spec[0]):
+            return
+        f = self._event_fields(s, msg, now)
+        if f is None:
+            return
+        system = spec[0] == "show_system"
+        key = (s.cid, msg["kind"]) + f.pop("key")
+        e = self._events.get(key)
+        if e is not None:
+            e["count"] += 1
+            changed = e.get("stable", e["details"]) != f.get("stable", f["details"])
+            e.update(f)
+            e["last"] = now
+            if not changed and now - e["shown"] < (SYSTEM_REFRESH_S if system else 1.0):
+                return                                # the same again: shown at most every so often
+        else:
+            if len(self._events) >= MAX_EVENT_KEYS:
+                for k in sorted(self._events, key=lambda k: self._events[k]["last"])[:MAX_EVENT_KEYS // 2]:
+                    del self._events[k]
+            self._events_n += 1
+            e = self._events[key] = {"n": self._events_n, "count": 1, "last": now, "shown": 0.0, **f}
+            changed = True
+        e["shown"] = now
+        tg = e.get("talkgroup")
+        name = ""
+        if tg:
+            info = self._lookup("talkgroup", tg)
+            name = (info or {}).get("name", "")
+        freq = None
+        if e.get("channel"):
+            where = s.idens.lookup(e["channel"])
+            freq = where[0] if where else None
+        details = e["details"] + (f" (×{e['count']})" if e["count"] > 1 and not system else "")
+        ids = [v for v in (tg, e.get("source"), e.get("target")) if v]
+        self.host.publish({
+            "_key": f"{self._keys}:e{e['n']}", "time": datetime.fromtimestamp(now).strftime("%H:%M:%S"),
+            "site": self._site_text(s), "event": spec[1], "talkgroup": tg or "", "tg_name": name,
+            "source": e.get("source") or "", "target": e.get("target") or "",
+            "frequency": "" if freq is None else round(freq / 1e6, 5),
+            "channel": M.channel_text(e["channel"]) if e.get("channel") else "",
+            "system": self._system_text(s), "nac": "" if s.nac is None else f"{s.nac:03X}", "details": details,
+            "alert": any(in_ranges(v, self._ranges) for v in ids)})
+        if changed:
+            self._write_event_csv(s, spec[1], e, freq, name, now)
+
+    def _event_fields(self, s: _Site, m: dict, now: float) -> Optional[dict]:
+        """key (what makes the row distinct), talkgroup, source, target, channel and details of a message."""
+        k = m["kind"]
+        res = M.RESPONSES
+        if k == "affiliation":
+            text = f"joined talkgroup {m['talkgroup']}: {res[m['result']]}"
+            if m["announcement"] and m["announcement"] != m["talkgroup"]:
+                text += f" (announcement group {m['announcement']})"
+            return {"key": (m["target"], m["talkgroup"]), "talkgroup": m["talkgroup"], "source": m["target"],
+                    "details": text + (", local" if m["local"] else "")}
+        if k == "location":
+            return {"key": (m["target"],), "talkgroup": m["talkgroup"] or None, "source": m["target"],
+                    "details": f"at RFSS {m['rfss']} site {m['site']}: {res[m['result']]}"}
+        if k == "registration":
+            text = f"registered: {res[m['result']]}, system {m['sysid']:03X}"
+            if m["unit"] and m["unit"] != m["source"]:
+                text += f", unit ID {m['unit']}"
+            return {"key": (m["source"],), "source": m["source"], "details": text}
+        if k == "registration_command":
+            return {"key": (m["target"],), "source": m["target"], "details": "asked to register"}
+        if k == "deregistration":
+            return {"key": (m["source"],), "source": m["source"],
+                    "details": f"left the system (WACN {m['wacn']:05X}, system {m['sysid']:03X})"}
+        if k == "status":
+            return {"key": (m["source"], m["target"]), "source": m["source"], "target": m["target"],
+                    "details": f"unit status {m['unit_status']}, user status {m['user_status']}"}
+        if k == "status_query":
+            return {"key": (m["source"], m["target"]), "source": m["source"], "target": m["target"],
+                    "details": "status requested"}
+        if k == "message":
+            return {"key": (m["source"], m["target"], m["message"]), "source": m["source"], "target": m["target"],
+                    "details": f"message {m['message']} (0x{m['message']:04X})"}
+        if k == "call_alert":
+            return {"key": (m["source"], m["target"]), "source": m["source"], "target": m["target"],
+                    "details": "call alert (page)"}
+        if k == "monitor":
+            return {"key": (m["source"], m["target"]), "source": m["source"], "target": m["target"],
+                    "details": "radio unit monitor: the radio is made to transmit"}
+        if k == "extended":
+            return {"key": (m["target"], m["function"]), "target": m["target"],
+                    "details": f"{M.named(M.EXTENDED_FUNCTIONS, m['function'], 4)}"
+                               + (f", argument {m['argument']}" if m["argument"] else "")}
+        if k == "answer_request":
+            return {"key": (m["source"], m["target"]), "source": m["source"], "target": m["target"],
+                    "details": "radio-to-radio call requested" + (", emergency" if m["emergency"] else "")}
+        if k in ("phone_grant", "phone_user"):
+            text = "phone call" + (f", {m['timer_s']:.0f} s limit" if m["timer_s"] else "")
+            if m.get("encrypted"):
+                text += ", encrypted"
+            return {"key": (m["target"],), "target": m["target"], "channel": m.get("channel"), "details": text}
+        if k == "data_grant":
+            text = "data channel granted"
+            if m["channel_rx"] and m["channel_rx"] != m["channel"]:
+                text += f" (receive {M.channel_text(m['channel_rx'])})"
+            return {"key": (m["target"],), "target": m["target"], "channel": m["channel"], "details": text}
+        if k == "data_page":
+            return {"key": (m["target"],), "target": m["target"], "details": "data page (asked to take data)"}
+        if k in ("ack", "queued", "denied"):
+            service = M.named(M.SERVICES, m["service"])
+            if k == "ack":
+                text = f"{service} acknowledged"
+            else:
+                reasons = M.QUEUE_REASONS if k == "queued" else M.DENY_REASONS
+                text = f"{service} {k}: {M.named(reasons, m['reason'])}"
+            src = m.get("source") or (m.get("info") if k != "ack" else None)
+            return {"key": (m["target"], m["service"], m.get("reason")), "target": m["target"],
+                    "source": src, "details": text}
+        if k == "time":
+            parts, stable = [], []
+            if "date" in m:
+                parts.append("{:04d}-{:02d}-{:02d}".format(*m["date"]))
+            if "time" in m:
+                parts.append("{:02d}:{:02d}:{:02d} UTC".format(*m["time"]))
+                if "date" in m:
+                    drift = round(calendar.timegm((*m["date"], *m["time"], 0, 0, 0)) - now)
+                    if abs(drift) < 86_400:
+                        parts.append(f"({drift:+d} s from this computer's clock)")
+                        stable.append(round(drift / 10))          # the clock itself moves on: not a change
+            if "offset_min" in m:
+                o = m["offset_min"]
+                parts.append(f"local time UTC{'+' if o >= 0 else '-'}{abs(o) // 60}:{abs(o) % 60:02d}")
+                stable.append(o)
+            return {"key": (), "details": " ".join(parts), "stable": (m.get("date"), *stable)}
+        if k == "services":
+            return {"key": (), "details": f"available 0x{m['available']:06X}, supported 0x{m['supported']:06X}, "
+                                          f"request priority {m['priority']}"}
+        if k == "secondary":
+            chans = ", ".join(self._chan_text(s, c) for c in m["channels"])
+            return {"key": (m["rfss"], m["site"]), "details": f"RFSS {m['rfss']} site {m['site']}: {chans}"}
+        if k == "data_channel":
+            return {"key": (), "channel": m["channel"], "details": "data (SNDCP) channel of this site"}
+        if k == "adjacent":
+            info = self._lookup("site", (m["sysid"], m["rfss"], m["site"]))
+            name = f" ({info['name']})" if info and info.get("name") else ""
+            return {"key": (m["sysid"], m["rfss"], m["site"]), "channel": m["channel"],
+                    "details": f"system {m['sysid']:03X} RFSS {m['rfss']} site {m['site']}{name}: "
+                               f"{self._chan_text(s, m['channel'])}"}
+        if k == "rfss":
+            return {"key": (), "channel": m["channel"],
+                    "details": f"system {m['sysid']:03X} RFSS {m['rfss']} site {m['site']}, control channel "
+                               f"{self._chan_text(s, m['channel'])}"}
+        if k == "network":
+            return {"key": (), "details": f"WACN {m['wacn']:05X}, system {m['sysid']:03X}, control channel "
+                                          f"{self._chan_text(s, m['channel'])}"}
+        if k == "iden":
+            tdma = f", TDMA {m['slots']} slots" if m.get("slots", 1) > 1 else ""
+            return {"key": (m["iden"],), "details": f"band plan {m['iden']}: {m['base_hz'] / 1e6:.5f} MHz + "
+                                                    f"n × {m['spacing_hz'] / 1e3:g} kHz{tdma}"}
+        if k == "patch":
+            return {"key": (m["supergroup"],), "talkgroup": m["supergroup"],
+                    "details": "patched talkgroups " + ", ".join(str(g) for g in m["members"])}
+        if k == "patch_end":
+            return {"key": (m["supergroup"],), "talkgroup": m["supergroup"], "details": "patch ended"}
+        if k == "station":
+            return {"key": (), "channel": m["channel"] or None, "details": f"call sign {m['callsign']}"}
+        if k in ("other", "vendor"):
+            what = "link control" if m.get("lc") else "TSBK"
+            mfid = f" MFID 0x{m['mfid']:02X}" if "mfid" in m else ""
+            return {"key": (m.get("raw", ""),), "details": f"{what} opcode 0x{m['opcode']:02X}{mfid}: {m.get('raw', '')}"}
+        return None
+
+    def _chan_text(self, s: _Site, channel: int) -> str:
+        where = s.idens.lookup(channel)
+        text = M.channel_text(channel)
+        return f"{text} ({where[0] / 1e6:.5f} MHz)" if where else text
+
     # ------------------------------------------------------------ calls
     def _grant(self, s: _Site, g: dict, now: float) -> None:
         group = bool(g.get("group", True))
@@ -419,6 +695,8 @@ class P25Plugin(Plugin):
         call = _Call(self._calls_n, key, tg, group, g.get("source"), g["channel"], freq, slot, now, now,
                      encrypted=bool(g.get("encrypted")), emergency=bool(g.get("emergency")),
                      patch=bool(g.get("patch")), name=(info or {}).get("name", "") if info else "")
+        if "priority" in g:
+            call.priority, call.options = g["priority"], M.options_text(g)
         if group and tg in s.patches:
             call.patch = True
         s.calls[key] = call
@@ -537,14 +815,20 @@ class P25Plugin(Plugin):
         if call.patch:
             flags.append("patch")
         slot = "" if call.slot is None else f"TDMA {call.slot + 1}"
-        self.host.publish({
+        rec = {
             "_key": f"{self._keys}:{call.n}", "time": datetime.fromtimestamp(call.start).strftime("%H:%M:%S"),
             "site": self._site_text(s), "talkgroup": call.tg, "tg_name": call.name,
             "source": "" if not call.source else call.source,
             "frequency": "" if call.freq is None else round(call.freq / 1e6, 5), "slot": slot,
             "type": "group" if call.group else "private", "flags": " ".join(flags), "status": call.status,
             "duration": round(max(0.0, (now if not call.ended else call.last) - call.start), 1),
-            "alert": self._alert_match(call)})
+            "alert": self._alert_match(call)}
+        if self._adv:
+            rec.update({"event": "Call" if call.group else "Private call",
+                        "priority": "" if call.priority is None else call.priority, "options": call.options,
+                        "channel": M.channel_text(call.channel), "system": self._system_text(s),
+                        "nac": "" if s.nac is None else f"{s.nac:03X}", "encryption": call.encryption})
+        self.host.publish(rec)
 
     def _alert_match(self, call: _Call) -> bool:
         if call.emergency and self.host.setting("alert_emergency"):
@@ -559,10 +843,10 @@ class P25Plugin(Plugin):
         self.host.alert(f"P25 {what} on talkgroup {call.tg}{name}" + (f" from {call.source}" if call.source else ""))
 
     # ------------------------------------------------------------ CSV
-    def _csv_path(self, when: float) -> Path:
+    def _csv_path(self, when: float, what: str = "calls") -> Path:
         folder = str(self.host.setting("csv_folder")).strip().strip('"')
         base = Path(folder).expanduser() if folder else self._data_dir()
-        return base / f"p25-calls-{datetime.fromtimestamp(when).strftime('%Y-%m-%d')}.csv"
+        return base / f"p25-{what}-{datetime.fromtimestamp(when).strftime('%Y-%m-%d')}.csv"
 
     def _data_dir(self) -> Path:
         if self._default_dir is None:
@@ -599,6 +883,32 @@ class P25Plugin(Plugin):
                 self.host.message(f"cannot write the CSV call log{where}: {e}. Check 'CSV log folder' in the "
                                   "plugin's settings (a local folder you can write to); calls are still listed "
                                   "in the tab, and Export CSV saves them")
+
+    def _write_event_csv(self, s: _Site, event: str, e: dict, freq: Optional[float], name: str, now: float) -> None:
+        if not self.host.setting("csv"):
+            return
+        path = None
+        try:
+            path = self._csv_path(now, "events")
+            if path.parent not in self._made_dirs:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._made_dirs.add(path.parent)
+            with open(path, "a", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                if fh.tell() == 0:
+                    w.writerow(EVENT_CSV_FIELDS)
+                row = (datetime.fromtimestamp(now).isoformat(timespec="seconds"), self._site_text(s),
+                       self._system_text(s), "" if s.nac is None else f"{s.nac:03X}", event, e.get("talkgroup") or "",
+                       name, e.get("source") or "", e.get("target") or "",
+                       "" if freq is None else f"{freq / 1e6:.5f}",
+                       M.channel_text(e["channel"]) if e.get("channel") else "", e["details"])
+                w.writerow([csv_safe(v) for v in row])
+        except (OSError, ValueError) as err:
+            self._made_dirs.clear()
+            if not self._csv_failed:
+                self._csv_failed = True
+                where = f" ({path})" if path is not None else ""
+                self.host.message(f"cannot write the CSV event log{where}: {err}")
 
     # ------------------------------------------------------------ voice channels
     def _voice_block(self, f: _Follow, block: ChannelBlock, now: float) -> None:
@@ -643,6 +953,27 @@ class P25Plugin(Plugin):
                         self._set_encrypted(site, call, True)
                 elif lc and lc["kind"] == "call_end" and f.voice_seen:
                     self._end_call(site, call, now)
+                elif lc and self._adv:
+                    self._advanced(site, lc, now)
+            elif kind == "ldu_lc":
+                # The voice frames' own link control (experimental decoding): shown, never used to mute.
+                lc = M.parse_lc(info["lc"])
+                if lc and lc["kind"] == "voice_user" and lc["talkgroup"] == call.tg:
+                    if lc["source"]:
+                        call.source = lc["source"]
+                    call.priority, call.options = lc["priority"], M.options_text(lc)
+            elif kind in ("ess", "hdu"):
+                if kind == "hdu" and info.get("talkgroup") not in (call.tg, 0):
+                    continue
+                votes = call.alg_votes
+                key = (info["algid"], info["kid"])
+                votes[key] = votes.get(key, 0) + (ESS_AGREE if kind == "hdu" else 1)
+                if votes[key] >= ESS_AGREE:
+                    text = ("unencrypted" if key[0] == M.ALGID_CLEAR else
+                            f"{M.algorithm_text(key[0])}, key 0x{key[1]:04X}")
+                    if text != call.encryption:
+                        call.encryption = text
+                        call.shown = 0.0
             elif kind == "tdu" and f.phase == 1 and f.voice_seen:
                 # Only after this call's voice: a channel still sends the previous call's
                 # terminators for a moment after it is granted again.
@@ -768,7 +1099,8 @@ class P25Plugin(Plugin):
         from .phase1 import tsdu_dibits
         blocks = [M.tsbk_iden_up(2, 851_006_250, 6_250, tdma_type=3), M.tsbk_network(0xBEE00, 0x2A5, 11),
                   M.tsbk_rfss(0x2A5, 1, 10, 11)]
-        grant = [M.tsbk_grant(0x2062, 17500, 1234567), M.tsbk_iden_up(1, 851_012_500, 12_500)]
+        grant = [M.tsbk_grant(0x2062, 17500, 1234567), M.tsbk_iden_up(1, 851_012_500, 12_500),
+                 M.tsbk_affiliation(17500, 7654321)]
         dib: list[int] = []
         for i in range(12):
             dib += tsdu_dibits(0x2A0, blocks if i % 2 == 0 else grant)
@@ -780,4 +1112,11 @@ class P25Plugin(Plugin):
         r = hit[-1]
         if r.get("frequency") != round((851_006_250 + 6_250 * 49) / 1e6, 5) or r.get("slot") != "TDMA 1":
             raise RuntimeError(f"wrong channel: {r}")
-        return f"CQPSK control channel: TG 17500 from {r['source']} at {r['frequency']} MHz {r['slot']}"
+        if any(row.get("event") for row in rows):
+            raise RuntimeError("advanced-mode rows without advanced mode")
+        rows = run(x, settings={"follow": False, "csv": False, "advanced": True})
+        aff = [row for row in rows if row.get("event") == "Affiliation"]
+        if not aff or aff[-1].get("source") != 7654321 or aff[-1].get("talkgroup") != 17500:
+            raise RuntimeError(f"advanced mode: no affiliation decoded: {rows[:4]}")
+        return (f"CQPSK control channel: TG 17500 from {r['source']} at {r['frequency']} MHz {r['slot']}; "
+                f"advanced mode: radio {aff[-1]['source']} joined TG 17500")

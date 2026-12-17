@@ -18,7 +18,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
-    QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
+    QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
     QScrollArea, QSpinBox, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -157,12 +157,18 @@ class RecordTable(QWidget):
     """A decoder tab: the records a plugin publishes, newest first.
 
     A record with a "_key" replaces the row with the same key (a call that is still going on,
-    a line of text that grows); "alert": True highlights the row.
+    a line of text that grows); "alert": True highlights the row. The plugin can limit the columns
+    shown (set_visible_columns, from Plugin.visible_columns), and the user can hide more by
+    right-clicking the column titles (columnsChanged reports the keys they hid, to keep).
     """
+
+    columnsChanged = Signal(list)
 
     def __init__(self, columns: tuple, parent=None):
         super().__init__(parent)
         self.columns = [(str(k), str(title)) for k, title in columns]
+        self._offered: Optional[set] = None            # the plugin's choice (None: every column)
+        self._hidden: set = set()                      # the user's
         self._order: list = []                         # row keys, top row first
         self._records: dict = {}
         self._auto = 0
@@ -180,6 +186,9 @@ class RecordTable(QWidget):
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(QHeaderView.Interactive)
         hdr.setStretchLastSection(True)
+        hdr.setContextMenuPolicy(Qt.CustomContextMenu)
+        hdr.customContextMenuRequested.connect(self._column_menu)
+        hdr.setToolTip("Right-click to choose the columns")
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.verticalHeader().setVisible(False)
@@ -218,6 +227,63 @@ class RecordTable(QWidget):
             if self.table.wordWrap():
                 self._fit_rows()
         self._update_count()
+
+    # ---------------------------------------------------------------- columns
+    def set_visible_columns(self, keys) -> None:
+        """The columns the plugin wants shown now (None: all of them)."""
+        self._offered = None if keys is None else {str(k) for k in keys} & {k for k, _ in self.columns}
+        if self._offered is not None and not self._offered:
+            self._offered = None
+        self._apply_columns()
+
+    def set_hidden_columns(self, keys) -> None:
+        """The columns the user hid (kept between sessions)."""
+        self._hidden = {str(k) for k in keys} & {k for k, _ in self.columns}
+        self._apply_columns()
+
+    def offered_keys(self) -> list[str]:
+        return [k for k, _ in self.columns if self._offered is None or k in self._offered]
+
+    def visible_keys(self) -> list[str]:
+        keys = [k for k in self.offered_keys() if k not in self._hidden]
+        return keys or self.offered_keys()             # never an empty table
+
+    def _apply_columns(self) -> None:
+        shown = set(self.visible_keys())
+        for i, (k, _) in enumerate(self.columns):
+            self.table.setColumnHidden(i, k not in shown)
+
+    def _column_menu(self, pos) -> None:
+        menu = self.column_menu()
+        menu.exec(self.table.horizontalHeader().mapToGlobal(pos))
+        menu.deleteLater()
+
+    def column_menu(self) -> QMenu:
+        """The column titles' right-click menu: tick the columns to show."""
+        menu = QMenu(self)
+        for k, title in self.columns:
+            if k not in self.offered_keys():
+                continue
+            a = menu.addAction(title)
+            a.setCheckable(True)
+            a.setChecked(k not in self._hidden)
+            a.toggled.connect(lambda on, k=k: self._toggle_column(k, on))
+        menu.addSeparator()
+        menu.addAction("Show all columns", self._show_all_columns).setEnabled(bool(self._hidden))
+        return menu
+
+    def _toggle_column(self, key: str, on: bool) -> None:
+        if on:
+            self._hidden.discard(key)
+        elif len([k for k in self.offered_keys() if k not in self._hidden]) > 1:
+            self._hidden.add(key)                      # (the last visible column stays)
+        self._apply_columns()
+        self.columnsChanged.emit(sorted(self._hidden))
+
+    def _show_all_columns(self) -> None:
+        self._hidden.clear()
+        self._apply_columns()
+        self.columnsChanged.emit([])
 
     def set_word_wrap(self, on: bool) -> None:
         """Wrap long text onto several lines (rows grow), or keep every row one line high."""
@@ -299,12 +365,14 @@ class RecordTable(QWidget):
             if not path:
                 return 0
         try:
+            shown = set(self.visible_keys())                         # the columns on screen
+            cols = [(k, t) for k, t in self.columns if k in shown]
             with open(path, "w", newline="", encoding="utf-8-sig") as f:
                 w = csv.writer(f)
-                w.writerow([t for _, t in self.columns])
+                w.writerow([t for _, t in cols])
                 n = 0
                 for rec in reversed(self.rows()):                   # oldest first in the file
-                    w.writerow([csv_safe(cell_text(rec.get(k))) for k, _ in self.columns])
+                    w.writerow([csv_safe(cell_text(rec.get(k))) for k, _ in cols])
                     n += 1
         except OSError as e:
             QMessageBox.warning(self, "Export", f"Could not write the file:\n{e}")

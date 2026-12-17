@@ -4,6 +4,35 @@ What changed in each release of SDR Scanner. Downloads are on the
 [Releases](https://github.com/calebking-me/sdr-monitor-station/releases) page;
 the [README](README.md) describes the program as it is now.
 
+## 0.9.6
+
+- **P25 Advanced mode.** A new setting of the *P25 trunking* decoder gathers all
+  the metadata a system sends in the clear, with a tick box per kind:
+  - talkgroup affiliations and location registrations;
+  - registrations, registration requests and deregistrations;
+  - status updates and queries, short messages, call alerts, radio unit monitor,
+    radio checks, inhibits, uninhibits and detaches, radio-to-radio call requests;
+  - data (SNDCP) channel grants and pages, telephone interconnect calls;
+  - acknowledged, queued and denied requests, with the service and the reason;
+  - system information: the system's clock and time zone (and how far it is from
+    this computer's), services, this and adjacent sites, secondary control and
+    data channels, band plans, patches, the Motorola station call sign;
+  - call details: priority, service options, channel number, system, NAC, and on
+    Phase 1 voice channels the encryption algorithm and key ID, from the voice
+    frames' header and encryption sync (experimental; shown only, never used to
+    mute);
+  - messages it doesn't know, as hex.
+
+  Each activity is one row, counted when it repeats; system broadcasts appear
+  again only when they change. With the CSV call log on, the rows also go to a
+  daily `p25-events-YYYY-MM-DD.csv`. Link control on terminators is decoded more
+  fully too (status, messages, call alerts, radio commands, phone calls,
+  secondary control channels).
+- **Choose a decoder table's columns:** right-click the column titles. The choice
+  is kept, and *Export CSV…* writes the columns on screen.
+- **Plugin API 5:** `Plugin.visible_columns()` picks the columns to show for the
+  current settings.
+
 ## 0.9.5
 
 - **Transcription works out of the box.** Vosk, the speech recogniser, now comes
