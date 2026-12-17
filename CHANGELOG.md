@@ -42,6 +42,8 @@ the [README](README.md) describes the program as it is now.
   is kept, and *Export CSV…* writes the columns on screen.
 - **Plugin API 5:** `Plugin.visible_columns()` picks the columns to show for the
   current settings.
+- Fix: in plugin settings, apostrophes and some other characters in the help
+  text showed as codes ("can&#x27;t" instead of "can't").
 
 ## 0.9.5
 

@@ -150,6 +150,25 @@ def test_plugin_settings_form(app):
     assert dlg.values() == {s.key: s.default for s in PocsagPlugin.settings}
 
 
+def test_plugin_settings_text_is_shown_as_written(app):
+    """Help text and setting names are shown exactly as the plugin wrote them: an apostrophe was shown
+    as &#x27; (escaped for HTML, then displayed as plain text), and nothing in them is read as HTML."""
+    from PySide6.QtWidgets import QLabel
+    from sdrscanner.gui.plugins import PluginSettingsDialog
+    from sdrscanner.plugins.api import Setting
+    help_text = "Encrypted calls can't be heard. <b>Not bold</b> & \"quoted\""
+    dlg = PluginSettingsDialog("Test", (Setting("x", "Name <i>here</i> & there's", "text", "", help_text),), {})
+    labels = {lb.text(): lb for lb in dlg.findChildren(QLabel)}
+    assert help_text in labels and "Name <i>here</i> & there's" in labels
+    assert labels[help_text].textFormat() == Qt.PlainText
+    assert labels["Name <i>here</i> & there's"].textFormat() == Qt.PlainText
+    assert not any("&#x27;" in t or "&amp;" in t for t in labels)
+    from sdrscanner.plugins.manager import bundled_plugin_classes
+    p25 = next(c for c in bundled_plugin_classes() if c.id == "p25")
+    dlg = PluginSettingsDialog("P25", p25.settings, {})
+    assert any(lb.text().startswith("Encrypted calls can't be heard.") for lb in dlg.findChildren(QLabel))
+
+
 def test_plugin_settings_folder_and_button(app, monkeypatch, tmp_path):
     """API 4: a folder setting has Browse...; a setting's button runs the plugin's function, which may fill
     in the setting; if the plugin's code fails, the user is told and the dialog stays as it was."""

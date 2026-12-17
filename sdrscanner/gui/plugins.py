@@ -486,9 +486,12 @@ class PluginSettingsDialog(QDialog):
                 row.setContentsMargins(0, 0, 0, 0)
                 row.addWidget(w, 1)
                 row.addWidget(b)
-            form.addRow("" if s.kind == "bool" else s.label, field)
+            title = QLabel("" if s.kind == "bool" else s.label)
+            title.setTextFormat(Qt.PlainText)           # the plugin's words exactly, never read as HTML
+            form.addRow(title, field)
             if s.help:
-                note = QLabel(html.escape(s.help))
+                note = QLabel(s.help)
+                note.setTextFormat(Qt.PlainText)
                 note.setWordWrap(True)
                 note.setStyleSheet(f"color:{palette.tokens()['muted']}; font-size: 90%")
                 form.addRow("", note)
