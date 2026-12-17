@@ -71,6 +71,7 @@ SHORTCUTS = (
     ("F6", "Scan on/off (step between sets of channels too far apart for one tuning)"),
     ("F7", "Hold on the current scan set"), ("F8 / Shift+F8", "Next / previous scan set"),
     ("Ctrl+Up / Ctrl+Down", "Master volume up / down"), ("Ctrl+Shift+M", "Mute all channels on/off"),
+    ("Ctrl+R", "Replay the last 30 seconds of the channel heard last"),
     ("Ctrl+Shift+B", "Report a bug: screenshot, logs and your description saved together"),
     ("Click spectrum", "Listen there without adding a channel (Esc stops)"),
     ("Auto (on a channel)", "Squelch from the noise floor; again: +1 dB; Shift+click: -1 dB"),
