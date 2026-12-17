@@ -11,7 +11,7 @@ from pathlib import Path
 from ..config import user_config_dir
 
 COLORMAPS = (
-    ("appearance", "The appearance's own"), ("inferno", "Inferno"), ("magma", "Magma"), ("plasma", "Plasma"), ("viridis", "Viridis"),
+    ("theme", "The theme's own"), ("inferno", "Inferno"), ("magma", "Magma"), ("plasma", "Plasma"), ("viridis", "Viridis"),
     ("cividis", "Cividis"), ("turbo", "Turbo"), ("CET-L1", "Grayscale"),
 )
 FFT_SIZES = (1024, 2048, 4096, 8192)
@@ -20,9 +20,24 @@ LABEL_MODES = (("all", "All channels"), ("active", "Active channels only"), ("of
 WINDOW_MODES = ("normal", "borderless", "fullscreen")
 
 
+def migrate(data: dict) -> dict:
+    """Settings saved by earlier versions: until 0.9.4 "theme" held dark / light / contrast (now the
+    Appearance) and "appearance" held the design (now the Theme, some of them renamed since)."""
+    data = dict(data)
+    if data.get("theme") in ("dark", "light", "contrast"):
+        from .themes import LEGACY_THEMES, THEMES
+        design = data.get("appearance", "original")
+        data["appearance"] = data["theme"]
+        design = LEGACY_THEMES.get(design, design)
+        data["theme"] = design if design in THEMES else "original"
+    if data.get("colormap") == "appearance":
+        data["colormap"] = "theme"
+    return data
+
+
 @dataclass
 class ViewSettings:
-    theme: str = "dark"                 # dark | light | contrast (high contrast)
+    appearance: str = "dark"            # light | dark | contrast (high contrast): applies to every theme
     layout: str = "vertical"            # vertical (spectrum above channels) | horizontal
     window_mode: str = "normal"         # normal | borderless | fullscreen
     always_on_top: bool = False
@@ -53,12 +68,15 @@ class ViewSettings:
     smeter_s9: float = -50.0            # dBFS that reads S9 (calibrate against a known signal)
     spectrum_receiver: int = 1          # which receiver the spectrum shows (1 = main, 2.. = extra ones)
     waterfall_receiver: int = 1         # and the waterfall
-    appearance: str = "original"        # the look of the whole program (gui/appearance.py)
+    theme: str = "original"             # the design of the whole program (gui/themes.py)
     fonts: dict = field(default_factory=dict)   # per kind of text: {"family": "", "scale": 1.0}
 
     def validate(self) -> "ViewSettings":
         d = ViewSettings()
-        if self.theme not in ("dark", "light", "contrast"):
+        from .themes import APPEARANCE_KEYS, THEMES, clean_fonts
+        if self.appearance not in APPEARANCE_KEYS:
+            self.appearance = d.appearance
+        if self.theme not in THEMES:
             self.theme = d.theme
         if self.layout not in ("vertical", "horizontal"):
             self.layout = d.layout
@@ -100,9 +118,6 @@ class ViewSettings:
         for f in ("spectrum_receiver", "waterfall_receiver"):
             v = getattr(self, f)
             setattr(self, f, v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 8 else 1)
-        from .appearance import APPEARANCES, clean_fonts
-        if self.appearance not in APPEARANCES:
-            self.appearance = d.appearance
         self.fonts = clean_fonts(self.fonts)
         self.language = self.language if isinstance(self.language, str) and \
             re.fullmatch(r"[a-z]{0,3}(_[A-Z]{2})?", self.language) else ""
@@ -123,6 +138,7 @@ class ViewSettings:
             return cls()
         if not isinstance(data, dict):
             return cls()
+        data = migrate(data)
         names = {f.name: f for f in fields(cls)}
         kwargs = {}
         for k, v in data.items():

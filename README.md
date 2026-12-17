@@ -57,7 +57,7 @@ steps between sets of channels and stops wherever something is heard.
 - **Activity timeline** showing when each channel was active, and an
   **activity log** (with CTCSS/DCS) that exports to CSV. It plays its recordings
   inside the program, one at a time or one after another.
-- **View options:** dark/light theme; spectrum above or beside the channels;
+- **View options:** six themes, each light or dark (or high contrast), and a font for each kind of text; spectrum above or beside the channels;
   show/hide any panel; a **streamlined view** without the menu bar, toolbar and
   tabs; a **borderless window** mode, full screen, and always-on-top (for a
   dedicated monitor).
@@ -80,12 +80,32 @@ steps between sets of channels and stops wherever something is heard.
 - **Update check.** Optionally checks GitHub for a newer release at start-up
   (off with one click; nothing about you or your computer is sent).
 
+### New in 0.9.5
+
+- **Themes and Appearance, the right way round.** *View → Theme* now picks the
+  design (Original or one of the five below) and *View → Appearance* picks
+  Light, Dark or High contrast **for that theme**: every theme has a light and a
+  dark version, so switching between light and dark no longer throws the theme
+  away. Your 0.9.4 choice carries over.
+- **Five new themes** that take their look from radio's paper-and-hardware past
+  rather than neon-on-black screens: **Logbook**, **Workbench**, **Chart Room**,
+  **Signal Box** and **Bakelite** (see [View options](#view-options)). Each has
+  its own fonts, shapes (ruled rows, key caps, round knobs, hard-edged blocks…)
+  and waterfall colours in both light and dark.
+- **New fonts** come with the program (Alegreya, Courier Prime, Barlow, Chivo
+  Mono, Atkinson Hyperlegible, Archivo, Red Hat Mono, Jost, PT Mono; all under
+  the SIL Open Font License). *View → Fonts…* lists them first as recommended.
+- Fixes: a status-bar message could be drawn over the receiver readouts; wide
+  readout fonts clipped the squelch and pan values on the channel rows; every
+  right-click menu stayed in memory, so theme changes got slower the longer the
+  program ran.
+
 ### New in 0.9.4
 
 - **Appearances** (*View → Appearance*): five new looks besides the **Original**,
   each restyling every part of the program (menus, toolbar, tabs, buttons,
   fields, sliders, tables, scrollbars, channel rows, spectrum, waterfall, meters
-  and timeline): **Tidepool**, **Meadow Morning**, **Mission Control**,
+  and timeline; replaced by new designs in 0.9.5): **Tidepool**, **Meadow Morning**, **Mission Control**,
   **Midnight Mica** and **Sunset Arcade**.
 - **Fonts** (*View → Fonts…*): choose the font and size of each kind of text:
   the interface, channel names, numbers and readouts, and logs and decoder text.
@@ -226,7 +246,7 @@ steps between sets of channels and stops wherever something is heard.
   analyzer, and **Signal average** - the average level of a channel over a
   period you choose, with peak, minimum, best-so-far and an aiming tone, for
   pointing antennas.
-- **Interface.** High-contrast theme, text size, S-meter, bookmarks shown on the
+- **Interface.** High-contrast appearance, text size, S-meter, bookmarks shown on the
   spectrum, panels that pop out into their own windows, spectrum image export,
   translation support.
 - **Plugins.** A plugin hub (install from an index you choose, checked against
@@ -491,15 +511,15 @@ spreadsheet.
 
 | View menu | What it does |
 |---|---|
-| Appearance | The look of the whole program: colours, shapes and fonts of every control, the spectrum, waterfall, meters and timeline. **Original** (the classic look, with its themes), **Tidepool** (dark teal, tonal surfaces, pill-shaped controls), **Meadow Morning** (light and calm, flat header bar, forest green), **Mission Control** (crisp white panels under a navy bar), **Midnight Mica** (layered charcoal, thin outlines, sky-blue underlines), **Sunset Arcade** (plum and tangerine, chunky controls, monospaced readouts) |
-| Fonts… | A font and size for each kind of text: the interface, channel names, numbers and readouts (frequencies, levels, status bar), and logs and decoder text. *Appearance's own* follows the appearance; Inter, Inter Display, JetBrains Mono, Carlito and DejaVu come with the program |
-| Theme (Original appearance) | Dark, light or high contrast (picking one switches back to the Original appearance) |
+| Theme | The design of the whole program: colours, shapes and fonts of every control, the spectrum, waterfall, meters and timeline. **Original** (the classic look), **Logbook** (a ruled paper logbook with typewritten readouts; a blueprint page in the dark), **Workbench** (test-bench instruments: putty panels, key-cap buttons, fader caps, instrument orange), **Chart Room** (a nautical chart with water tints and chart magenta; a dimmed night chart in the dark), **Signal Box** (railway signalling graphics: hard edges, bold rules, signal red, green and yellow), **Bakelite** (a vintage wireless set: cream dial, walnut, brass and round knobs). Every theme has a light and a dark version |
+| Appearance | **Light**, **Dark** or **High contrast**, for whichever theme is chosen. High contrast uses black, white and strong colours for the best legibility (the theme's fonts stay) |
+| Fonts… | A font and size for each kind of text: the interface, channel names, numbers and readouts (frequencies, levels, status bar), and logs and decoder text. *Theme's own* follows the theme; the recommended fonts (listed first) come with the program: Alegreya, Alegreya Sans, Courier Prime, Barlow, Barlow Semi Condensed, Chivo Mono, Atkinson Hyperlegible Next and Mono, Archivo, Archivo Narrow, Red Hat Mono, Jost and PT Mono |
 | Layout | Spectrum above the channels, or side by side (good for wide screens) |
 | Show spectrum / waterfall / channel panel / toolbars / status bar | Hide what you don't need (one panel always stays visible) |
 | Streamlined view (Ctrl+M) | Hides the menu bar, toolbars and panel tabs for a clean second-monitor display |
 | Compact channel strips | One line per channel, for long lists such as the 40 CB channels |
 | Channel labels | Names on the spectrum for all channels, active channels only, or none |
-| Waterfall colours | The appearance's own, inferno, magma, plasma, viridis, cividis, turbo, grayscale |
+| Waterfall colours | The theme's own, inferno, magma, plasma, viridis, cividis, turbo, grayscale |
 | Peak hold | Slowly decaying maximum trace on the spectrum |
 | Zoom to channels (Ctrl+=) / Show full band (Ctrl+0) | The mouse wheel zooms and dragging pans too |
 | Window mode | **Normal**, **Borderless** (Ctrl+B) or **Full screen** (F11; Esc leaves) |

@@ -151,12 +151,12 @@ def test_window_modes(app, window):
 
 
 def test_view_options(app, window):
-    from sdrscanner.gui import theme
+    from sdrscanner.gui import palette
     cfg = AppConfig(channels=[ChannelConfig(name=f"c{i}", frequency=146e6 + i * 25e3) for i in range(5)])
     win = window(cfg)
-    win.set_theme("light")
-    assert theme.name() == "light" and app.palette().window().color().name() == theme.THEMES["light"]["window"]
-    win.set_theme("dark")
+    win.set_appearance("light")
+    assert palette.name() == "light" and app.palette().window().color().name() == palette.PALETTES["light"]["window"]
+    win.set_appearance("dark")
     win.set_layout("horizontal")
     assert win.main_split.orientation() == Qt.Horizontal
     win._set_view("compact_strips", True)
@@ -200,13 +200,15 @@ def test_view_settings_survive_garbage(tmp_path):
                              "show_spectrum": "yes", "geometry": 5, "window_mode": "huge", "tab": 99,
                              "unknown": 1}))
     v = ViewSettings.load(p)
-    assert v.theme == "dark" and v.fft_size == 2048 and v.window_mode == "normal" and v.tab == 0
+    assert v.theme == "original" and v.appearance == "dark" and v.fft_size == 2048
+    assert v.window_mode == "normal" and v.tab == 0
     assert v.level_max > v.level_min and isinstance(v.show_spectrum, bool)
     p.write_text("{not json")
     assert ViewSettings.load(p) == ViewSettings()
-    v.theme, v.compact_strips = "light", True
+    v.appearance, v.theme, v.compact_strips = "light", "workbench", True
     v.save(p)
-    assert ViewSettings.load(p).theme == "light" and ViewSettings.load(p).compact_strips
+    back = ViewSettings.load(p)
+    assert back.appearance == "light" and back.theme == "workbench" and back.compact_strips
 
 
 def test_spectrum_and_waterfall_align(window):

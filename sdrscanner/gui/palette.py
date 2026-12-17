@@ -1,10 +1,12 @@
-"""Light / dark colour themes shared by the Qt palette and custom-painted widgets."""
+"""The colours in use: the Qt palette and the colour tokens of custom-painted widgets (spectrum, meters,
+timeline). "dark", "light" and "contrast" are the Original theme's appearances; each other theme registers a
+palette per appearance ("<theme>-light", "<theme>-dark", see themes.py)."""
 
 from __future__ import annotations
 
 from PySide6.QtGui import QColor, QPalette
 
-THEMES: dict[str, dict[str, str]] = {
+PALETTES: dict[str, dict[str, str]] = {
     "dark": dict(
         window="#2a2a2a", base="#1e1e1e", alt="#2a2a2a", text="#e0e0e0", muted="#aaaaaa",
         button="#333333", highlight="#2f6fb3", highlight_text="#ffffff", disabled="#777777",
@@ -43,16 +45,16 @@ def name() -> str:
 
 
 def tokens() -> dict[str, str]:
-    return THEMES[_current]
+    return PALETTES[_current]
 
 
 def color(token: str) -> QColor:
-    return QColor(THEMES[_current][token])
+    return QColor(PALETTES[_current][token])
 
 
 def is_light() -> bool:
     """The current theme has a light background (an appearance's own theme too)."""
-    c = QColor(THEMES[_current]["base"])
+    c = QColor(PALETTES[_current]["base"])
     return 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue() > 150
 
 
@@ -64,11 +66,11 @@ def channel_text_color(hex_color: str) -> QColor:
     return c
 
 
-def apply(app, theme: str) -> None:
+def apply(app, name: str) -> None:
     """Switch the application palette. Widgets repaint themselves via their own hooks."""
     global _current
-    _current = theme if theme in THEMES else "dark"
-    t = THEMES[_current]
+    _current = name if name in PALETTES else "dark"
+    t = PALETTES[_current]
     p = QPalette()
     p.setColor(QPalette.Window, QColor(t["window"]))
     p.setColor(QPalette.WindowText, QColor(t["text"]))

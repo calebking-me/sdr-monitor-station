@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QPen
 from PySide6.QtWidgets import QApplication, QGraphicsItem, QMenu, QSplitter, QVBoxLayout, QWidget
 
 from ..config import clean_color
-from . import theme
+from . import palette
 from .view import ViewSettings
 
 WATERFALL_ROWS = 300
@@ -42,7 +42,7 @@ class ChannelBands(pg.GraphicsObject):
         if self._bands:
             self._xr = (min(b[0] for b in self._bands), max(b[1] for b in self._bands))
         # Colours and pens are made here, not in every paint (the spectrum repaints ~20 times a second).
-        light = theme.is_light()
+        light = palette.is_light()
         self._styles = []
         for lo, hi, color, active in self._bands:
             base = QColor(color)
@@ -180,7 +180,7 @@ class SpectrumView(QWidget):
 
     # ---------------------------------------------------------------- appearance
     def apply_theme(self) -> None:
-        t = theme.tokens()
+        t = palette.tokens()
         for plot in (self.spec_plot, self.wf_plot):
             plot.setBackground(t["plot_bg"])
             for name in ("left", "bottom"):
@@ -191,7 +191,7 @@ class SpectrumView(QWidget):
         self.peak_curve.setPen(pg.mkPen(t["peak"], width=1, style=Qt.DotLine))
         self.center_line.setPen(pg.mkPen(t["center_line"], style=Qt.DashLine, width=1))
         for m in self._markers.values():
-            m["label"].setColor(theme.channel_text_color(m["color"]))
+            m["label"].setColor(palette.channel_text_color(m["color"]))
         self._refresh_bands()
 
     def set_colormap_stops(self, stops) -> None:
@@ -499,7 +499,7 @@ class SpectrumView(QWidget):
             m["lo"] = (c.frequency - c.bandwidth / 2) / 1e6
             m["hi"] = (c.frequency + c.bandwidth / 2) / 1e6
             m["color"] = clean_color(c.color) or "#ffffff"
-            m["label"].setText(c.name, color=theme.channel_text_color(m["color"]))
+            m["label"].setText(c.name, color=palette.channel_text_color(m["color"]))
             m["label"].setPos(c.frequency / 1e6, top)
             self._update_label_visibility(m)
         self._refresh_bands()
@@ -509,10 +509,10 @@ class SpectrumView(QWidget):
         for item in getattr(self, "_bookmark_items", []):
             self.spec_plot.removeItem(item)
         self._bookmark_items = []
-        pen = pg.mkPen(theme.color("warn"), width=1, style=Qt.DashLine)
+        pen = pg.mkPen(palette.color("warn"), width=1, style=Qt.DashLine)
         for b in list(bookmarks)[:200]:
             line = pg.InfiniteLine(pos=b[0] / 1e6, angle=90, pen=pen)
-            label = pg.TextItem(str(b[1]), color=theme.color("warn"), anchor=(0, 1))   # plain text
+            label = pg.TextItem(str(b[1]), color=palette.color("warn"), anchor=(0, 1))   # plain text
             label.setPos(b[0] / 1e6, (self._applied_range or self._current_levels())[0])
             for it in (line, label):
                 self.spec_plot.addItem(it)
@@ -586,4 +586,5 @@ class SpectrumView(QWidget):
                 menu.addSeparator()
                 for a in self.extra_actions:
                     menu.addAction(a)
+            menu.setAttribute(Qt.WA_DeleteOnClose)      # one per right-click otherwise, kept for good
             menu.popup(ev.screenPos().toPoint())

@@ -31,7 +31,7 @@ from ..engine import LISTEN_ID, Engine
 from ..planner import plan_center, plan_scan
 from ..plugins.api import WORD_WRAP
 from ..plugins.manager import PluginManager, PluginStore, plugin_search_dirs, user_plugin_dir
-from . import appearance, theme
+from . import palette, themes
 from .bulk import BulkEditDialog
 from .channels import ChannelDialog, ChannelList, ChannelStrip, fine_tune_box
 from .lists import ListsDialog
@@ -153,7 +153,7 @@ class MainWindow(QMainWindow):
         self._listen_cfg: ChannelConfig | None = None
         self._listen_engine = self.engine               # the receiver that listens (click on the spectrum)
         self._scan_tip_key = None
-        theme.apply(QApplication.instance(), self.view.theme)
+        palette.apply(QApplication.instance(), themes.palette_id(self.view.theme, self.view.appearance))
         self.menuBar().setNativeMenuBar(False)       # keep it in-window (needed for borderless dragging)
         self.resize(1280, 900)
         self._update_title()
@@ -368,25 +368,28 @@ class MainWindow(QMainWindow):
             m.addAction(a)
 
         m = mb.addMenu("&View")
+        sub = m.addMenu("Theme")
+        self.theme_group = QActionGroup(self)
+        self.theme_actions = {}
+        for key, info in themes.THEMES.items():
+            a = A(info["label"], checkable=True, tip=info["blurb"])
+            a.triggered.connect(lambda _=False, k=key: self.set_theme(k))
+            self.theme_group.addAction(a)
+            sub.addAction(a)
+            self.theme_actions[key] = a
         sub = m.addMenu("Appearance")
         self.appearance_group = QActionGroup(self)
         self.appearance_actions = {}
-        for key, info in appearance.APPEARANCES.items():
-            a = A(info["label"], checkable=True, tip=info["blurb"])
+        tips = {"light": "The light version of the theme", "dark": "The dark version of the theme",
+                "contrast": "Black, white and strong colours for the best legibility (the theme's colours and "
+                            "shapes give way; its fonts stay)"}
+        for key, label in themes.APPEARANCES:
+            a = A(label, checkable=True, tip=tips[key])
             a.triggered.connect(lambda _=False, k=key: self.set_appearance(k))
             self.appearance_group.addAction(a)
             sub.addAction(a)
             self.appearance_actions[key] = a
         m.addAction(A("Fonts…", self.open_fonts, tip="Choose the font of each kind of text"))
-        sub = m.addMenu("Theme (Original appearance)")
-        self.theme_group = QActionGroup(self)
-        self.theme_actions = {}
-        for key, label in (("dark", "Dark"), ("light", "Light"), ("contrast", "High contrast")):
-            a = A(label, checkable=True)
-            a.triggered.connect(lambda _=False, k=key: self.set_theme(k))
-            self.theme_group.addAction(a)
-            sub.addAction(a)
-            self.theme_actions[key] = a
         sub = m.addMenu("Text size")
         self.scale_group = QActionGroup(self)
         self.scale_actions = {}
@@ -613,6 +616,13 @@ class MainWindow(QMainWindow):
         sb.addWidget(self.status_src)
         sb.addWidget(self.status_plan, 1)
         sb.addPermanentWidget(self.status_load)
+        # A temporary message replaces these two. Qt hides them itself, but not always (they could reappear
+        # and be drawn over the message), so their visibility follows the message here.
+        sb.messageChanged.connect(self._status_message_changed)
+
+    def _status_message_changed(self, text: str) -> None:
+        for w in (self.status_src, self.status_plan):
+            w.setVisible(not text)
 
     def _build_window_controls(self) -> None:
         """Title + minimise/maximise/close in the menu bar corner, shown in borderless mode."""
@@ -676,8 +686,8 @@ class MainWindow(QMainWindow):
         self.tabs.tabBar().setVisible(not v.streamlined)
         self.statusBar().setVisible(v.show_statusbar)
         self._update_app_filter()
-        if v.colormap == "appearance":
-            self.spectrum.set_colormap_stops(appearance.APPEARANCES[v.appearance].get("waterfall"))
+        if v.colormap == "theme":
+            self.spectrum.set_colormap_stops(themes.waterfall(v.theme, v.appearance))
         else:
             self.spectrum.set_colormap(v.colormap)
         self.spectrum.set_options(v.averaging, v.waterfall_speed, v.auto_levels, v.level_min,
@@ -790,43 +800,49 @@ class MainWindow(QMainWindow):
         v = self.view
         app = QApplication.instance()
         if not hasattr(self, "_base_font"):
-            appearance.load_fonts()
-            self._base_font = QFont(app.font())
+            themes.load_fonts()
+            if not hasattr(MainWindow, "_system_font"):     # the system's font, before any theme changed it
+                MainWindow._system_font = QFont(app.font())
+            self._base_font = QFont(MainWindow._system_font)
             self._base_point_size = self._base_font.pointSizeF()
-        theme.apply(app, v.theme if v.appearance == "original" else v.appearance)
-        point = self._base_font.pointSizeF() * v.text_scale
-        fonts = appearance.effective_fonts(v.appearance, v.fonts)
-        appearance.set_current(fonts, point)
+        palette.apply(app, themes.palette_id(v.theme, v.appearance))
+        point = themes.base_point_size(v.theme, self._base_font.pointSizeF()) * v.text_scale
+        fonts = themes.effective_fonts(v.theme, v.fonts)
+        themes.set_current(fonts, point)
         f = QFont(self._base_font)
         fam, scale = fonts["ui"]
         if fam:
             f.setFamily(fam)
         f.setPointSizeF(point * scale)
         app.setFont(f)
-        sheet = appearance.style_sheet(v.appearance) + appearance.font_style_sheet(fonts, point)
+        sheet = themes.style_sheet(v.theme, v.appearance) + themes.font_style_sheet(fonts, point)
         if app.styleSheet() != sheet:                   # re-styling every widget is slow: only on a change
             app.setStyleSheet(sheet)
-        self.timeline.setFont(appearance.font_for("names", f))
+        self.timeline.setFont(themes.font_for("names", f))
+
+    def set_theme(self, key: str) -> None:
+        """A whole new design (in the current appearance); the waterfall takes the theme's own colours."""
+        if key not in themes.THEMES:
+            return
+        self.view.theme = key
+        self.view.colormap = "theme"
+        self._refresh_look()
 
     def set_appearance(self, key: str) -> None:
-        """A whole new look; the waterfall takes the appearance's own colours."""
-        if key not in appearance.APPEARANCES:
+        """Light, dark or high contrast: the current theme follows."""
+        if key not in themes.APPEARANCE_KEYS:
             return
         self.view.appearance = key
-        self.view.colormap = "appearance"
-        self.set_theme(self.view.theme, keep_appearance=True)
+        self._refresh_look()
 
     def open_fonts(self) -> None:
         from .fontsdialog import FontsDialog
-        dlg = FontsDialog(self.view.appearance, self.view.fonts, self)
+        dlg = FontsDialog(self.view.theme, self.view.fonts, self)
         if dlg.exec():
             self.view.fonts = dlg.result_fonts()
-            self.set_theme(self.view.theme, keep_appearance=True)
+            self._refresh_look()
 
-    def set_theme(self, name: str, keep_appearance: bool = False) -> None:
-        self.view.theme = name
-        if not keep_appearance:
-            self.view.appearance = "original"          # the themes are the Original appearance's
+    def _refresh_look(self) -> None:
         self._apply_look()
         self.spectrum.apply_theme()
         self.spectrum.set_bookmarks(self.config.bookmarks)
@@ -998,7 +1014,7 @@ class MainWindow(QMainWindow):
         super().paintEvent(ev)
         if self.view.window_mode == "borderless" and not self.isMaximized():
             p = QPainter(self)
-            p.setPen(QPen(theme.color("border"), 1))
+            p.setPen(QPen(palette.color("border"), 1))
             p.drawRect(self.rect().adjusted(0, 0, -1, -1))
 
     # ================================================================ channels
@@ -1506,6 +1522,7 @@ class MainWindow(QMainWindow):
             menu.addSeparator()
             menu.addAction(self.act_streamlined)
         menu.exec(pos)
+        menu.deleteLater()                  # a child of the window: kept for good otherwise, one per right-click
 
     def set_lockout(self, ids: list[str], kind: Optional[str]) -> None:
         """Lock channels out of reception and scanning ('permanent' / 'session'), or clear it (None)."""
@@ -2582,6 +2599,7 @@ class MainWindow(QMainWindow):
             menu.addAction("Stop playing", self.log_player.stop)
         menu.addAction("Open recordings folder", self.open_recordings_folder)
         menu.exec(self.log_table.viewport().mapToGlobal(pos))
+        menu.deleteLater()
 
     def _open_log_recording_outside(self, row: int) -> None:
         p = self._log_recording(row)
@@ -2669,7 +2687,8 @@ class MainWindow(QMainWindow):
             "Scanning": "on" if cfg.scan.enabled else "off",
             "Master volume": f"{cfg.master_volume:.2f}" + (" (muted)" if cfg.master_mute else ""),
             "Spectrum / waterfall show receiver": f"{self.view.spectrum_receiver} / {self.view.waterfall_receiver}",
-            "Window": f"{self.view.window_mode}, layout {self.view.layout}, theme {self.view.theme}",
+            "Window": f"{self.view.window_mode}, layout {self.view.layout}, theme "
+                      f"{themes.label(self.view.theme)} ({self.view.appearance})",
         }
         engines = [(1, self.engine, cfg.radio, "main: channels and scanning")]
         extras = list(self.pool.extra)

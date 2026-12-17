@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 from ..activity import csv_safe
 from ..plugins.api import MARKS, MAX_TEXT_SETTING, Setting
 from ..plugins.manager import LoadedPlugin, PluginManager
-from . import theme
+from . import palette
 
 MAX_TABLE_ROWS = 5000
 INT_LIMIT = 2_000_000_000
@@ -88,7 +88,7 @@ class MarkedTextDelegate(QStyledItemDelegate):
         layout = block.layout()
         if layout is None:
             return
-        pen = QPen(theme.color("bad"))
+        pen = QPen(palette.color("bad"))
         pen.setWidthF(1.2)
         pen.setCapStyle(Qt.RoundCap)
         painter.setPen(pen)
@@ -256,7 +256,7 @@ class RecordTable(QWidget):
                 f = QFont(item.font())
                 f.setBold(True)
                 item.setFont(f)
-                color = QColor(theme.tokens()["warn"])
+                color = QColor(palette.tokens()["warn"])
                 color.setAlpha(60)
                 item.setBackground(QBrush(color))
             self.table.setItem(row, c, item)
@@ -362,7 +362,7 @@ class PluginSettingsDialog(QDialog):
             if s.help:
                 note = QLabel(html.escape(s.help))
                 note.setWordWrap(True)
-                note.setStyleSheet(f"color:{theme.tokens()['muted']}; font-size: 90%")
+                note.setStyleSheet(f"color:{palette.tokens()['muted']}; font-size: 90%")
                 form.addRow("", note)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel | QDialogButtonBox.RestoreDefaults)
         buttons.accepted.connect(self.accept)
@@ -449,7 +449,7 @@ class PluginsDialog(QDialog):
                       "same rights as this program: only add plugins you trust. Attach a plugin to a channel "
                       "in the channel's settings or its right-click menu (Decoders).")
         note.setWordWrap(True)
-        note.setStyleSheet(f"color:{theme.tokens()['muted']}")
+        note.setStyleSheet(f"color:{palette.tokens()['muted']}")
         close = QDialogButtonBox(QDialogButtonBox.Close)
         close.rejected.connect(self.reject)
         row = QHBoxLayout()
@@ -526,9 +526,9 @@ class PluginsDialog(QDialog):
         by = f" by {html.escape(cls.author)}" if cls.author else ""
         self.about.setText(f"<b>{html.escape(cls.name)}</b> {html.escape(str(cls.version))}{by}<br>"
                            f"{html.escape(cls.description)}<br>"
-                           f"<span style='color:{theme.tokens()['muted']}'>Works on {html.escape(modes)} "
+                           f"<span style='color:{palette.tokens()['muted']}'>Works on {html.escape(modes)} "
                            f"channels.</span>" + self._permissions_html(cls)
-                           + (f"<br><span style='color:{theme.tokens()['muted']}'>Files: "
+                           + (f"<br><span style='color:{palette.tokens()['muted']}'>Files: "
                               f"{html.escape(lp.source)}</span>" if lp.from_folder else ""))
         self.settings_btn.setEnabled(bool(cls.settings))
 
