@@ -795,9 +795,12 @@ NEXEDGE 4800) and **NXDN96** (4800 symbols/s, 12.5 kHz). It is modelled on
   for example `453.400c 452.4375 453.125 453.475 …` (tab separated is fine): they
   are numbered 1, 2, 3… in the order given, and the `c` marks the control
   channel. A whole site table works too, and numbered channels can be typed
-  (`1=451.0125, 2=451.0250` or `1-40=451.0125/6.25`). Edit the numbers if your
-  system's differ. *Add control channels* adds a channel for the selected sites'
-  control channels. Calls are then followed like P25 calls: on a dongle that
+  (`1=451.0125, 2=451.0250` or `1-40=451.0125/6.25`). **Check the numbers:**
+  RadioReference doesn't list NXDN channel numbers, and systems use their own
+  (one off-air control channel calls itself channel 60). The top of the *NXDN*
+  tab shows the number the control channel gives itself and warns when the plan
+  numbers its frequency differently; double-click a site to change the numbers.
+  *Add control channels* adds a channel for the selected sites' control channels. Calls are then followed like P25 calls: on a dongle that
   covers the frequency, or on an extra one set to *follow trunked voice calls*.
 - **Talkgroups and systems** work as for P25: talkgroup lists in the *Talkgroups*
   tab (paste, import, edit several at once, export CSV), and a *Systems* tab
@@ -809,9 +812,11 @@ NEXEDGE 4800) and **NXDN96** (4800 symbols/s, 12.5 kHz). It is modelled on
 - **Advanced mode** adds priority, channel, RAN, system and encryption columns, and
   site, service, control channel, adjacent site, registration and disconnect rows.
 
-It was tested end to end with synthetic NXDN signals but not yet with off-air
-recordings; if frames are found but nothing decodes, the tab (and *Messages*) say
-so and ask for a short IQ recording (*Radio → Record IQ*). Details:
+The control channel decoding was checked on an off-air NEXEDGE 4800 control
+channel recording (system and site, RAN, service and site information); traffic
+channels and NXDN96 have been tested with synthetic signals only so far. If frames
+are found but nothing decodes, the tab (and *Messages*) say so and ask for a short
+IQ recording (*Radio → Record IQ*). Details:
 [plugins/nxdn/README.md](plugins/nxdn/README.md).
 
 ### ACARS

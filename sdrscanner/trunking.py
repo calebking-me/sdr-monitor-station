@@ -383,7 +383,7 @@ class Site:
         return {int(n): float(f) for n, f in self.plan}
 
     def number_channels(self, first: int = 1) -> None:
-        """Number the frequencies in the order they are listed (RadioReference lists them in channel order)."""
+        """Number the frequencies in the order they are listed (from `first`; a system's own numbers may differ)."""
         self.plan = [[first + i, f] for i, f in enumerate(self.freqs) if first + i <= MAX_CHANNEL_NUMBER]
 
     def matches_frequency(self, freq: float, tol: float = 500.0) -> bool:

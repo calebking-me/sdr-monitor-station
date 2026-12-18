@@ -33,6 +33,9 @@ C_TG, C_NAME, C_TAG, C_CAT, C_PRIO, C_REC, C_ALERT, C_LOCK, C_ENC, C_RX, C_DEV, 
 SITE_COLS = ("System", "System ID", "RFSS", "Site", "Name", "County", "Control channels (MHz)", "Frequencies")
 PLAN_COLS = ("System", "Site", "Name", "County", "Control channel (MHz)", "Channels (number = MHz)")
 MIXED = "(mixed)"
+NUMBERS_NOTE = ("RadioReference doesn't list NXDN channel numbers, and systems use their own: the top of the "
+                "plugin's tab shows the number the control channel gives itself, and says if the plan numbers "
+                "that frequency differently.")
 
 
 @dataclass
@@ -285,8 +288,8 @@ class PasteDialog(QDialog):
         self.site_no.setPlaceholderText("e.g. 14 (optional)")
         self.first = QSpinBox(minimum=0, maximum=MAX_CHANNEL_NUMBER)
         self.first.setValue(1)
-        self.first.setToolTip("The control channel sends channel numbers; RadioReference lists a site's "
-                              "frequencies in channel order, so they are numbered from this in the order given")
+        self.first.setToolTip("The control channel sends channel numbers: the frequencies are numbered from "
+                              "this in the order given. Systems use their own numbers, so check them")
         if system_fields or site_fields:
             f = QFormLayout()
             f.addRow("System name", self.system)
@@ -954,9 +957,9 @@ class SitePage(QWidget):
                 f"{edit.protocol} control channels send channel numbers, so each site needs its channel plan: "
                 "which frequency each channel number is. On RadioReference, open the system and copy a site's "
                 "frequencies (e.g. 453.400c 452.4375 453.125 ...), or the whole site table, and paste it: the "
-                "frequencies are numbered in the order RadioReference lists them, and 'c' marks the control "
-                "channel. If calls are followed to the wrong frequency, edit the numbers to match your "
-                "system's. The plugin uses the plan of the site whose control channel it is decoding."))
+                "frequencies are numbered 1, 2, 3... in the order given, and 'c' marks the control channel. "
+                + NUMBERS_NOTE + " Double-click a site to change its numbers. The plugin uses the plan of the "
+                "site whose control channel it is decoding."))
         else:
             lay.addWidget(_muted(
                 "Sites name the site a control channel belongs to in the call log, and give you its control "
@@ -1040,9 +1043,9 @@ class SitePage(QWidget):
                                   "On RadioReference, open the system and copy one site's frequencies (e.g. "
                                   "453.400c 452.4375 453.125 ...: 'c' marks the control channel), or the whole site "
                                   "table (Site, Name, County, Freqs). The frequencies are numbered in the order "
-                                  "given. You can also type numbered channels, e.g. 1=451.0125, 2=451.0250, or a "
-                                  "range, 1-40=451.0125/6.25 (every 6.25 kHz). A site with the same system name "
-                                  "and number is replaced.", self, site_fields=True)
+                                  "given. " + NUMBERS_NOTE + " You can also type numbered channels, e.g. "
+                                  "1=451.0125, 2=451.0250, or a range, 1-40=451.0125/6.25 (every 6.25 kHz). A site "
+                                  "with the same system name and number is replaced.", self, site_fields=True)
             else:
                 dlg = PasteDialog("Sites from RadioReference",
                                   "On RadioReference, open the system's page and copy the site table (RFSS, Site, "

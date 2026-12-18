@@ -151,10 +151,15 @@ def test_the_flywheel_ignores_lone_syncs_and_noise():
     got = []
     rx = F.FrameReceiver(lambda k, i: got.append(k))
     one = F.cac_frame(cac_info(M.build_site(LOC)))
-    rx.push(np.array([F.DIBIT_LEVEL[d] for d in one + [0] * 300], np.float32))
-    assert got == []                                         # one frame alone: not confirmed
-    rx.push(np.array([F.DIBIT_LEVEL[d] for d in one], np.float32))
+    garbled = one[:F.FSW_SYMBOLS + F.LICH_SYMBOLS] + [d ^ 1 for d in one[F.FSW_SYMBOLS + F.LICH_SYMBOLS:]]
+    rx.push(np.array([F.DIBIT_LEVEL[d] for d in garbled + [0] * 300], np.float32))
+    assert got == []                                         # a sync alone, nothing decodes: not confirmed
+    rx.push(np.array([F.DIBIT_LEVEL[d] for d in garbled], np.float32))
     assert got.count("lich") == 0                            # 300 symbols later: not a frame apart
+    lone = []
+    F.FrameReceiver(lambda k, i: lone.append(k)).push(np.array([F.DIBIT_LEVEL[d] for d in one + [0] * 300],
+                                                                np.float32))
+    assert lone == ["lich", "cac"]                           # but a good CAC (16-bit CRC) confirms its frame
     rx2 = F.FrameReceiver(lambda k, i: got.append(k))
     rx2.push(np.array([F.DIBIT_LEVEL[d] for d in one * 3], np.float32))
     assert got.count("lich") == 3 and got.count("cac") == 3
@@ -355,3 +360,51 @@ def test_status_lines_show_what_each_channel_is_and_voice_problems(tmp_path):
     assert "DSD-FME program was not found" in host.status_lines["voice"]
     assert any("DSD-FME program was not found" in m for m in host.messages)
     p.stop()
+
+
+# Two frames of an off-air NEXEDGE 4800 (NXDN48) control channel, as received (192 dibits each, 4 to a byte):
+# service information and site information of system 25 site 3, RAN 3, control channel number 60. They pin
+# down what synthetic signals can't: the scrambler (its feedback, and that it starts at the LICH), the CAC's
+# puncturing, interleaving and CRC, and the message layout.
+OFF_AIR = {
+    "services": "cdf595d777f88a193aa88e028208fa088f69aaa31608221a2a082c68285a000a31fa20263e2aa5222285758a085775fd",
+    "site": "cdf595d77fce8b852ea842850288f988abcaaa995708239bf80048a028522408a8ca22e22d2aef202280758a085775fd",
+}
+
+
+def _dibits(hexstr):
+    return [(b >> s) & 3 for b in bytes.fromhex(hexstr) for s in (6, 4, 2, 0)]
+
+
+def test_off_air_control_channel_frames_decode():
+    for kind, hexstr in OFF_AIR.items():
+        got = []
+        rx = F.FrameReceiver(lambda k, i: got.append((k, i)))
+        rx.push(np.array([F.DIBIT_LEVEL[d] for d in _dibits(hexstr)], np.float32))
+        lich = next(i for k, i in got if k == "lich")
+        assert (lich["rf"], lich["fct"], lich["direction"]) == (F.RCCH, F.FCT_CAC, 1)   # control channel, outbound
+        (info,) = [i["bits"] for k, i in got if k == "cac"]
+        assert F.value_of(info[2:8]) == 3                                              # RAN
+        m = M.parse(F.bytes_of(info[8:152]))
+        assert m["kind"] == kind and m["location"] == 0x400323 and (m["system"], m["site"]) == (25, 3)
+        if kind == "services":
+            assert m["service"] == 0xBFD0
+        else:
+            assert m["channels"] == [60]
+    # Through the demodulator and the plugin: the tab's status line says what the channel is.
+    host = Host(csv=False, follow=False)
+    p = NXDNPlugin(host)
+    dib = (_dibits(OFF_AIR["services"]) * 2 + _dibits(OFF_AIR["site"])) * 3
+    feed(p, modulate(np.array(dib), baud=2400, snr_db=25.0, offset_hz=-130.0, timing=0.4))
+    line = host.status_lines["cc"]
+    assert line.startswith("CC (451.0000 MHz): NXDN48 control channel, system 25 site 3 (local), RAN 3")
+    assert "This control channel is channel 60" in line
+
+
+def test_a_channel_plan_whose_numbers_disagree_with_the_control_channel_is_flagged():
+    host = Host(csv=False, follow=False, plan="1=451.0000c, 5=451.5000")      # numbered 1, 2... as pasted
+    p = NXDNPlugin(host)
+    feed(p, control_signal())                                # the site information: control channel 7
+    line = host.status_lines["cc"]
+    assert "This control channel is channel 7" in line
+    assert "but it has 451.0000 MHz as channel 1: the plan's numbers probably aren't the system's" in line

@@ -175,6 +175,7 @@ class _Site:
     last_traffic: float = 0.0
     created: float = field(default_factory=time.time)
     missing: set = field(default_factory=set)     # channel numbers granted that the channel plan doesn't have
+    cc_numbers: list = field(default_factory=list)  # the control channel numbers its site information gives
     undecoded: int = 0                            # frames found, nothing in them decoded (shown as a problem)
     status: str = ""                              # its line at the top of the tab, as last shown
     status_at: float = 0.0
@@ -362,11 +363,19 @@ class NXDNPlugin(Plugin):
             if s.rf == F.RCCH:
                 site = self._plan_site(s)
                 plan = (site or {}).get("channels") or {}
+                own = s.cc_numbers[0] if s.cc_numbers else None
+                if own is not None:
+                    text += f". This control channel is channel {own}"
                 if plan:
                     sysinfo = self._lookup("system", {"frequency": s.freq})
                     label = site.get("name") or f"site {site.get('site')}"
                     text += f". Channel plan: {label} ({len(plan)} channels" + \
                         (f", system {sysinfo['name']})" if sysinfo and sysinfo.get("name") else ")")
+                    mine = sorted(n for n, f in plan.items() if abs(f - s.freq) < 500)
+                    if own is not None and mine and own not in mine:
+                        text += (f", but it has {s.freq / 1e6:.4f} MHz as channel {mine[0]}: the plan's numbers "
+                                 f"probably aren't the system's, so calls would be followed to the wrong frequencies "
+                                 "(edit the numbers in the Channel plans tab)")
                 else:
                     text += (". No channel plan for this control channel: paste the site's frequencies from "
                              "RadioReference in the Channel plans tab of the settings to follow its calls")
@@ -547,6 +556,9 @@ class NXDNPlugin(Plugin):
             if s.loc is None or s.loc["location"] != m["location"]:
                 s.loc = {x: m[x] for x in ("location", "category", "system", "site")}
                 self._announce(s)
+            if m.get("channels") and m["channels"] != s.cc_numbers:
+                s.cc_numbers = list(m["channels"])
+                self._site_status(s, now)
         elif k == "adjacent":
             for a in m["sites"]:
                 s.adjacent[a["location"]] = a["channel"]

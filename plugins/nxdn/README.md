@@ -26,9 +26,11 @@ It is modelled on the P25 trunking plugin and works the same way.
    and paste the site's frequencies as copied from the system's RadioReference page, e.g. for TN
    Homeland Security District 7, site 014 (Clarksville West):
    `453.400c	452.4375	453.125	453.475	461.7875	462.1375	463.2625	463.2875	464.150`.
-   They are numbered 1, 2, 3… in the order given (RadioReference lists a site's frequencies in
-   channel order; *Number the channels from* changes the first number), and `c` marks the control
-   channel. Give the site's name and number; pasting the whole site table (Site, Name, County,
+   They are numbered 1, 2, 3… in the order given (*Number the channels from* changes the first
+   number), and `c` marks the control channel. **Check the numbers:** RadioReference doesn't list
+   NXDN channel numbers, and systems use their own (the off-air control channel this plugin was
+   checked on calls itself channel 60). The top of the NXDN tab shows the number the control channel
+   gives itself, and warns when the plan numbers its frequency differently. Give the site's name and number; pasting the whole site table (Site, Name, County,
    Freqs) adds every site at once. Numbered channels can be typed too: `1=451.0125, 2=451.0250`,
    or a range `1-40=451.0125/6.25` (channel 1 at 451.0125 MHz, then every 6.25 kHz). Double-click
    a site to correct its numbers. Each control channel uses the plan of the site it belongs to
@@ -113,10 +115,17 @@ titles to hide single columns.
 
 ## How far it has been tested
 
-The decoding follows the NXDN Common Air Interface as described in its specification. It has been
-tested end to end with synthetic NXDN signals (both rates, with noise, frequency offset and timing
-error, through the demodulator, the frame layer and the plugin), but **not yet with off-air
-recordings**. If frames are found but nothing decodes, the tab and *Messages* say so: please record the channel
+The control channel was checked on an **off-air recording** of a NEXEDGE 4800 (NXDN48) Type-C
+control channel: the demodulator, the frame sync, the LICH, the scrambler, the CAC's interleaving,
+puncturing and CRC, and the service and site information messages (two of its frames are in the
+tests). That recording corrected what had been written from the specification alone: the
+scrambling starts at the LICH and its feedback taps bits 0 and 4, the CAC's puncturing removes the
+second bit of pairs 2 and 6 of every 7, and the transmitter's pulses need a plain low-pass receive
+filter rather than a root-raised-cosine one. On that recording about half the control channel blocks
+decode (its symbol timing jumps now and then); the rest are dropped by the CRC, never misread.
+Not checked off the air yet: traffic channels (SACCH and FACCH1: the decoder tries both likely
+puncturing patterns and the CRC decides), call grants and NXDN96. If frames are found but nothing
+decodes, the tab and *Messages* say so: please record the channel
 for a minute (*Radio → Record IQ*) and report it (*Help → Report a bug*), so the decoding can be
 checked against it. Not decoded: Type-D (IDAS) trunking, direct frequency assignment (DFA) messages,
 data calls' contents, talker aliases. Nothing is ever decrypted.

@@ -14,8 +14,9 @@ the [README](README.md) describes the program as it is now.
   your channel plan, reads the calls' signalling on the traffic channel, plays
   the voice through your own DSD-FME (on followed calls and conventional
   channels), mutes or ignores encrypted calls, and has an Advanced mode (site,
-  service, control channel, adjacent site, registration rows). Tested with
-  synthetic NXDN signals; not yet with off-air recordings.
+  service, control channel, adjacent site, registration rows). The control
+  channel decoding was checked on an off-air NEXEDGE 4800 recording; traffic
+  channels and NXDN96 so far only with synthetic signals.
 - **P25 Advanced mode.** A new setting of the *P25 trunking* decoder gathers all
   the metadata a system sends in the clear, with a tick box per kind:
   - talkgroup affiliations and location registrations;
@@ -60,6 +61,8 @@ the [README](README.md) describes the program as it is now.
   *Channel plans* tab: paste a site's frequencies as copied from RadioReference
   (`453.400c 452.4375 453.125 …`, numbered in the order given, `c` for the control
   channel) or a whole site table. Each control channel uses its own site's plan.
+  RadioReference doesn't give NXDN channel numbers, so the tab shows the number
+  the control channel gives itself and warns when the plan disagrees.
 - A talkgroup missing from the list is no longer followed when *Follow unknown
   talkgroups* is off and *Add talkgroups not in the list* is off too.
 - **Decoder status on its tab.** *NXDN* and *P25 trunking* show their status at the
