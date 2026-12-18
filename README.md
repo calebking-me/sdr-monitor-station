@@ -762,8 +762,9 @@ decoded too.
    handled. Press OK.
 6. *Radio → Receivers → Extra receivers… → Add*, *Use for: Follow trunked voice
    calls*.
-7. Start. *Messages* shows the system and site once the control channel is
-   decoded, and calls appear in the *P25 trunking* tab.
+7. Start. The top of the *P25 trunking* tab shows the system and site once the
+   control channel is decoded (and what is missing, such as the DSD-FME
+   program), and the calls are listed below it.
 
 If nothing decodes, try *Control channel modulation*, check the frequency and
 PPM correction, and give the control channel a strong signal. The decoder was
@@ -780,7 +781,10 @@ NEXEDGE 4800) and **NXDN96** (4800 symbols/s, 12.5 kHz). It is modelled on
 
 - Put an FM channel (6.25 or 12.5 kHz) on a **Type-C trunking control channel** or
   on a **conventional** NXDN channel and attach *NXDN*. It finds the symbol rate
-  and the kind of channel by itself; *Messages* shows the system, site and RAN.
+  and the kind of channel by itself. The top of the *NXDN* tab shows what each
+  channel is (e.g. *NXDN48 control channel*), its system, site and RAN, the
+  channel plan it uses, and what is missing: channels not in the plan, no
+  DSD-FME program.
 - **Calls** are listed with the talkgroup (or the unit called), the calling unit's
   ID, the channel and frequency, emergency and encryption (scrambler, DES or AES,
   and the key ID), in its tab and a daily `nxdn-calls-YYYY-MM-DD.csv`.
@@ -806,8 +810,8 @@ NEXEDGE 4800) and **NXDN96** (4800 symbols/s, 12.5 kHz). It is modelled on
   site, service, control channel, adjacent site, registration and disconnect rows.
 
 It was tested end to end with synthetic NXDN signals but not yet with off-air
-recordings; if frames are found but nothing decodes, *Messages* says so and asks
-for a short IQ recording (*Radio → Record IQ*). Details:
+recordings; if frames are found but nothing decodes, the tab (and *Messages*) say
+so and ask for a short IQ recording (*Radio → Record IQ*). Details:
 [plugins/nxdn/README.md](plugins/nxdn/README.md).
 
 ### ACARS
@@ -1128,6 +1132,7 @@ a jump means samples were skipped), `deviation_hz` and, for IQ input,
 | `setting(key)` | The current value of one of its settings |
 | `publish(record)` | Adds a row (a dict) to its tab. A `"_key"` replaces the earlier row with the same key; `"alert": True` highlights it; `"_marks": {"column": [(start, end), …]}` underlines doubtful characters |
 | `alert(text)`, `message(text)` | An alert (as set for channel alerts); a line in *Messages* |
+| `status(key, text)` | API 5: a status line at the top of its tab (one per key, e.g. a channel id; `""` removes it): what a channel is, what it found, what is missing |
 | `play(channel_id, samples, rate)` | Audio played instead of the channel's own (with `replaces_audio`) |
 | `data_dir()` | A folder for its files: `<recordings folder>/<plugin id>` |
 | `position(report)` | A position for the Map (API 3) |

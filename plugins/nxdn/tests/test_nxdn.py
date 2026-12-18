@@ -202,8 +202,12 @@ def test_control_channel_calls_follow_and_csv(tmp_path):
     assert rows[1000]["source"] == 2001 and rows[1000]["tg_name"] == "Fire Ops" and rows[1000]["site"] == "123-45"
     assert rows[1000]["status"] == "following" and rows[1000]["frequency"] == 451.5
     assert rows[1100]["status"] == "channel 6 (not in the channel plan)"
-    assert any("system 123 site 45" in m and "RAN 9" in m for m in host.messages)
-    assert any("channel 6 isn't in the channel plan" in m for m in host.messages)
+    # What the channel is and what is missing: at the top of the plugin's tab (not in Messages).
+    line = host.status_lines["cc"]
+    assert line.startswith("CC (451.0000 MHz): NXDN48 control channel, system 123 site 45")
+    assert "RAN 9" in line and "Channel plan: Test site (1 channels, system Test)" in line
+    assert "Not in the channel plan: channel 6 (calls there aren't followed)" in line
+    assert not host.messages
     time.sleep(1.2)
     feed(p, control_signal(repeats=2))                       # no more grants: the calls end
     assert host.ended == ["n-1"]
@@ -221,7 +225,7 @@ def test_nxdn96_found_automatically():
     feed(p, control_signal(M.build_grant(2001, 1000, 5), baud=4800))
     assert any(r["talkgroup"] == 1000 and r["frequency"] == 452.0 for r in host.final())
     assert next(iter(p._sites.values())).link.baud == 4800
-    assert any("NXDN96 control channel" in m for m in host.messages)
+    assert "NXDN96 control channel" in host.status_lines["cc"]
 
 
 def _followed(tmp_path, **settings):
@@ -269,7 +273,9 @@ def test_conventional_channel(tmp_path):
     assert rows[-1]["type"] == "group (conventional)" and rows[-1]["status"] == "ended" and rows[-1]["alert"]
     assert host.alerts and "talkgroup 77" in host.alerts[0]
     assert any(seen_voice)                              # its noise is replaced by the decoded voice meanwhile
-    assert any("conventional" in m for m in host.messages)
+    assert "NXDN48 conventional" in host.status_lines["conv"]
+    p.channel_removed("conv")
+    assert "conv" not in host.status_lines                   # the channel's line goes with it
 
 
 def test_basic_and_advanced_columns_and_rows(tmp_path):
@@ -303,7 +309,8 @@ def test_frames_that_never_decode_are_reported(monkeypatch):
     p = NXDNPlugin(host)
     monkeypatch.setattr(F, "MAX_ERRORS", {"sacch": -1, "facch1": -1, "cac": -1})     # as if the coding differed
     feed(p, control_signal(repeats=70))
-    assert any("none of their contents decoded" in m for m in host.messages)
+    assert any("none of their contents decoded" in m for m in host.messages)      # a problem: kept in Messages
+    assert "none of their contents decoded" in host.status_lines["cc"]            # and shown on the tab
 
 
 def test_each_control_channel_uses_its_own_sites_channel_plan():
@@ -327,4 +334,24 @@ def test_each_control_channel_uses_its_own_sites_channel_plan():
     feed(p, control_signal(M.build_grant(2001, 1100, 2)), freq=460.0e6)
     assert [r["status"] for r in host.final() if r.get("talkgroup") == 1100][-1] == \
         "channel 2 (not in the channel plan)"
-    assert any("Channel plans tab" in m for m in host.messages)
+    assert "No channel plan for this control channel" in host.status_lines["cc"]
+    assert "Channel plans tab" in host.status_lines["cc"]
+
+
+def test_status_lines_show_what_each_channel_is_and_voice_problems(tmp_path):
+    host = Host(data_dir=tmp_path, csv=False, plan="5=451.5000")
+    p = NXDNPlugin(host)
+    p.process(ChannelBlock("cc", "CC", 451.0e6, "FM", 48_000, np.zeros(2400, np.complex64), time.time(), -40.0,
+                           True, 0, True, iq_center=451.0e6))
+    assert host.status_lines["cc"] == "CC (451.0000 MHz): looking for NXDN frames…"
+    feed(p, control_signal(M.build_grant(2001, 1000, 5)))
+    assert host.status_lines["cc"].startswith("CC (451.0000 MHz): NXDN48 control channel")
+    # Followed without a DSD-FME program: the tab says the calls aren't heard and where to set it.
+    assert "Set the DSD-FME program in the Settings tab" in host.status_lines["voice"]
+    host.values["decoder"] = str(tmp_path / "missing-dsd-fme.exe")
+    p.settings_changed()
+    assert "voice" not in host.status_lines
+    p._new_decoder((host.values["decoder"], [], 2400), lambda a: None)
+    assert "DSD-FME program was not found" in host.status_lines["voice"]
+    assert any("DSD-FME program was not found" in m for m in host.messages)
+    p.stop()

@@ -512,3 +512,26 @@ def test_nxdn_channel_plan_pasted_from_radioreference(window, monkeypatch):
     assert site["name"] == "Clarksville West" and site["channels"][2] == 452_437_500.0
     cc = [c for c in win.config.channels if c.decoders == ["nxdn"]]
     assert len(cc) == 1 and round(cc[0].frequency) == 453_400_000 and cc[0].name == "TN HSD 7 Clarksville West CC"
+
+
+def test_plugin_status_lines_show_at_the_top_of_its_tab(window):
+    win = window()
+    pm = win.plugins
+    panel = win._plugin_tabs["nxdn"]
+    assert panel.status.isHidden()                                   # nothing to say: no space taken
+    pm.get("nxdn").host.status("cc", "CC (453.4000 MHz): NXDN48 control channel, system 123 site 45")
+    pm.get("nxdn").host.status("voice", "Voice: calls are followed but not heard. <b>Set</b> DSD-FME")
+    win._poll_plugins()
+    assert not panel.status.isHidden()
+    assert panel.status.text() == ("CC (453.4000 MHz): NXDN48 control channel, system 123 site 45\n"
+                                   "Voice: calls are followed but not heard. <b>Set</b> DSD-FME")   # as written
+    pm.get("nxdn").host.status("voice", "")
+    pm.get("nxdn").host.status("cc", "CC (453.4000 MHz): NXDN48 control channel, RAN 9")      # replaced
+    win._poll_plugins()
+    assert panel.status.text() == "CC (453.4000 MHz): NXDN48 control channel, RAN 9"
+    for i in range(40):                                              # a plugin can't flood the tab
+        pm.get("nxdn").host.status(f"k{i}", "x\x00y" * 300)
+    seq, lines = pm.status_of("nxdn")
+    assert len(lines) == 24 and all(len(t) <= 400 and "\x00" not in t for t in lines)
+    pm.set_enabled("nxdn", False)                                    # turned off: its lines go
+    assert pm.status_of("nxdn")[1] == []

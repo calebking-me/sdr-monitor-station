@@ -57,6 +57,8 @@ ENTRY_POINT_GROUP = "sdrscanner.plugins"   # installed packages: [project.entry-
 MAX_USER_PLUGINS = 100
 MAX_POSITIONS = 5000           # positions kept for the map (oldest dropped)
 MAX_FOLLOWS = 16               # temporary "follow" channels plugins may hold at once
+MAX_STATUS_LINES = 24          # status lines one plugin may show at the top of its tab
+MAX_STATUS_TEXT = 400
 
 
 def user_plugin_dir() -> Path:
@@ -351,6 +353,9 @@ class _Host(PluginHost):
     def end_follow(self, follow_id: str) -> None:
         self._m._end_follow(str(follow_id))
 
+    def status(self, key: str, text: str) -> None:
+        self._m._set_status(self._lp.id, key, text)
+
     def lookup(self, kind: str, key: Any) -> Optional[dict]:
         fn = self._m.lookup_fn
         if fn is None:
@@ -396,6 +401,11 @@ class PluginManager:
         self._records: dict[str, deque] = {}
         self._alerts: deque[tuple[str, str]] = deque(maxlen=200)
         self._messages: deque[str] = deque(maxlen=500)
+        # Status lines at the top of each plugin's tab (host.status): plugin id -> {key: text}, and a counter
+        # that changes with them, so the window redraws only what changed.
+        self._status: dict[str, dict[str, str]] = {}
+        self._status_seq: dict[str, int] = {}
+        self._status_lock = threading.Lock()
         self._audio: dict[str, deque] = {}
         self._audio_owner: dict[str, str] = {}      # channel id -> plugin id playing for it
         self._attached: dict[str, set[str]] = {}    # plugin id -> channel ids it has been fed
@@ -662,6 +672,9 @@ class PluginManager:
                     self._audio.pop(cid, None)
                     self._resample.pop(cid, None)
         self._attached.pop(lp.id, None)
+        with self._status_lock:
+            if self._status.pop(lp.id, None):
+                self._status_seq[lp.id] = self._status_seq.get(lp.id, 0) + 1
 
     def set_isolated(self, pid: str, on: bool) -> Optional[str]:
         """Run a plugin-folder plugin in its own process (or not). Returns a problem text or None."""
@@ -939,6 +952,26 @@ class PluginManager:
     def _message(self, text: str) -> None:
         self._messages.append(f"[{datetime.now():%H:%M:%S}] {text}")
         self._bus_publish("message", {"text": text})
+
+    def _set_status(self, pid: str, key, text) -> None:
+        key = str(key)[:64]
+        text = " ".join("".join(c if c.isprintable() else " " for c in str(text or "")).split())[:MAX_STATUS_TEXT]
+        with self._status_lock:
+            lines = self._status.setdefault(pid, {})
+            if (lines.get(key) or "") == text:
+                return
+            if not text:
+                lines.pop(key, None)
+            elif key in lines or len(lines) < MAX_STATUS_LINES:
+                lines[key] = text
+            else:
+                return
+            self._status_seq[pid] = self._status_seq.get(pid, 0) + 1
+
+    def status_of(self, pid: str) -> tuple[int, list[str]]:
+        """(a number that changes when they do, the plugin's status lines in the order they were first set)."""
+        with self._status_lock:
+            return self._status_seq.get(pid, 0), list(self._status.get(pid, {}).values())
 
     def take_records(self, pid: str) -> list[dict]:
         d = self._records.get(pid)

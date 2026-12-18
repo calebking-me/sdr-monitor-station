@@ -178,6 +178,13 @@ def test_plugin_logs_grants_follows_and_writes_csv(tmp_path):
     assert host.follows and host.follows[0]["freq"] == BASE_TDMA + 49 * SPACING
     assert host.follows[0]["tg"] == 17500 and host.follows[0]["decoders"] == ["p25"]
     assert "THP D7" in host.follows[0]["label"]
+    # What the control channel is, at the top of the plugin's tab (not in Messages); the voice line says
+    # why the calls are silent.
+    line = host.status_lines["cc"]
+    assert line.startswith("CC (851.0000 MHz): P25 control channel (CQPSK), system 2A5 (WACN BEE00)")
+    assert "NAC" in line and "System configuration: System" in line
+    assert "Set the DSD-FME program in the Settings tab" in host.status_lines["voice"]
+    assert not any("system 2A5" in m for m in host.messages)
     rows = [r for r in host.final() if r.get("talkgroup") == 17500]
     assert rows and rows[-1]["tg_name"] == "THP D7" and rows[-1]["slot"] == "TDMA 1"
     assert rows[-1]["source"] == 1234567 and rows[-1]["status"] == "following"
@@ -590,6 +597,7 @@ def test_csv_log_problem_names_the_file_and_header_written_once(tmp_path):
     _feed_iq(p, _cc_signal([M.tsbk_grant(0x2062, 17500, 1)]))
     p.stop()
     assert any("cannot write the CSV call log" in m and "not-a-folder" in m for m in host.messages)
+    assert "not-a-folder" in host.status_lines["csv"]                 # and on the tab
     host = _Host(data_dir=tmp_path, csv_folder=f'"{tmp_path / "logs"}"')   # pasted with quotes
     for _ in range(2):
         p = P25Plugin(host)

@@ -55,6 +55,8 @@ MAX_DECODERS = 6
 IDLE_DECODER_S = 60.0
 MAX_IDLE_DECODERS = 2
 DIAGNOSE_FRAMES = 60                # frames without a single decoded message: say so (once)
+NO_FRAMES_S = 10.0                  # no frames this long after a channel starts: say so in its status
+STATUS_REFRESH_S = 5.0              # a channel's status line is checked this often (channel plans can change)
 FOLLOWING = ("following", "encrypted (muted)")
 CIPHER_NAMES = M.CIPHERS
 CSV_FIELDS = ("start", "end", "seconds", "site", "type", "talkgroup", "talkgroup_name", "unit", "channel",
@@ -171,6 +173,11 @@ class _Site:
     decoder: Optional[VoiceDecoder] = None         # conventional channels: the voice
     muted: bool = False
     last_traffic: float = 0.0
+    created: float = field(default_factory=time.time)
+    missing: set = field(default_factory=set)     # channel numbers granted that the channel plan doesn't have
+    undecoded: int = 0                            # frames found, nothing in them decoded (shown as a problem)
+    status: str = ""                              # its line at the top of the tab, as last shown
+    status_at: float = 0.0
 
 
 @dataclass
@@ -286,6 +293,7 @@ class NXDNPlugin(Plugin):
 
     # ------------------------------------------------------------ settings
     def settings_changed(self) -> None:
+        self._status("voice", "")                     # worked out again with the new settings
         self._ranges = parse_ranges(self.host.setting("alert_tgs"))
         self._adv = bool(self.host.setting("advanced"))
         mode = str(self.host.setting("nxdn_type"))
@@ -320,6 +328,64 @@ class NXDNPlugin(Plugin):
             self._said.add(key)
             self.host.message(text)
 
+    # ------------------------------------------------------------ status lines (top of the tab)
+    def _status(self, key: str, text: str) -> None:
+        """A line at the top of the plugin's tab, where the user looks ("" removes it)."""
+        fn = getattr(self.host, "status", None)
+        if fn is not None:
+            try:
+                fn(key, text)
+            except Exception:
+                pass
+        elif text:
+            self._say_once(f"status:{key}:{text}", text)       # programs before 0.9.6: in Messages
+
+    def _problem(self, key: str, text: str) -> None:
+        """Something the user must fix: on the tab until it's fixed, and in Messages to keep."""
+        self._status(key, text)
+        self.host.message(text)
+
+    def _site_status(self, s: _Site, now: float) -> None:
+        """A channel's line: what it is, its system, site and RAN, the channel plan it uses, what is missing."""
+        s.status_at = now
+        if s.rf is None:
+            text = ("looking for NXDN frames…" if now - s.created < NO_FRAMES_S else
+                    "no NXDN frames found yet: check the frequency, the signal and the NXDN type (Settings tab)")
+        else:
+            what = {2400: "NXDN48", 4800: "NXDN96"}.get(s.link.baud or 0, "NXDN")
+            parts = [f"{what} {F.RF_NAMES.get(s.rf, 'channel')}"]
+            if s.loc:
+                parts.append(M.location_text(s.loc))
+            if s.ran is not None:
+                parts.append(f"RAN {s.ran}")
+            text = ", ".join(parts)
+            if s.rf == F.RCCH:
+                site = self._plan_site(s)
+                plan = (site or {}).get("channels") or {}
+                if plan:
+                    sysinfo = self._lookup("system", {"frequency": s.freq})
+                    label = site.get("name") or f"site {site.get('site')}"
+                    text += f". Channel plan: {label} ({len(plan)} channels" + \
+                        (f", system {sysinfo['name']})" if sysinfo and sysinfo.get("name") else ")")
+                else:
+                    text += (". No channel plan for this control channel: paste the site's frequencies from "
+                             "RadioReference in the Channel plans tab of the settings to follow its calls")
+                if s.link.last_frame and now - s.link.last_frame > NO_FRAMES_S:
+                    text += f". No frames for {now - s.link.last_frame:.0f} s"
+                s.missing = {c for c in s.missing if c not in plan}
+                if s.missing:
+                    nums = sorted(s.missing)
+                    text += (f". Not in the channel plan: channel{'s' if len(nums) > 1 else ''} "
+                             + ", ".join(str(n) for n in nums[:8]) + (" and more" if len(nums) > 8 else "")
+                             + " (calls there aren't followed)")
+        if s.undecoded:
+            text += (f". {s.undecoded} NXDN frames received but none of their contents decoded: please record the "
+                     "channel (Radio > Record IQ) for a minute and report it (Help > Report a bug)")
+        line = f"{s.name} ({s.freq / 1e6:.4f} MHz): {text}"
+        if line != s.status:
+            s.status = line
+            self._status(s.cid, line)
+
     # ------------------------------------------------------------ blocks
     def process(self, block: ChannelBlock) -> None:
         cid, now = block.channel_id, time.time()
@@ -336,6 +402,7 @@ class NXDNPlugin(Plugin):
         if s is None:
             link = _Link(str(self.host.setting("nxdn_type")), lambda k, i, cid=cid: self._site_frame(cid, k, i))
             s = self._sites[cid] = _Site(cid, block.channel_name, block.frequency, link)
+            self._site_status(s, now)
         s.name, s.freq = block.channel_name, block.frequency
         s.link.push(np.asarray(block.samples), now)
         if s.rf not in (None, F.RCCH) and now - s.last_traffic < CONV_END_S and len(s.link.soft):
@@ -354,6 +421,7 @@ class NXDNPlugin(Plugin):
             return
         s = self._sites.pop(channel_id, None)
         if s is not None:
+            self._status(channel_id, "")
             for call in list(s.calls.values()):
                 self._end_call(s, call, time.time())
             if s.decoder is not None:
@@ -377,9 +445,7 @@ class NXDNPlugin(Plugin):
         if kind == "lich":
             if s.rf != info["rf"]:
                 s.rf = info["rf"]
-                baud = s.link.baud or 0
-                what = {2400: "NXDN48", 4800: "NXDN96"}.get(baud, "NXDN")
-                self.host.message(f"{s.name}: {what} {F.RF_NAMES.get(s.rf, 'channel')}")
+                self._site_status(s, now)
             if s.rf != F.RCCH:
                 s.last_traffic = now
             return
@@ -425,7 +491,7 @@ class NXDNPlugin(Plugin):
         text = ", ".join(parts)
         if text and text != s.announced:
             s.announced = text
-            self.host.message(f"{s.name}: {text}")
+            self._site_status(s, time.time())
 
     def _site_text(self, s: _Site) -> str:
         if s.loc:
@@ -440,14 +506,18 @@ class NXDNPlugin(Plugin):
     def _tg_info(self, s: _Site, tg: int) -> Optional[dict]:
         return self._lookup("talkgroup", {"tg": tg, "system": self._system(s)})
 
-    def _plan(self, s: _Site) -> dict[int, float]:
-        """{channel number: Hz}: the channel plan of the site whose control channel this is (its frequency), or
-        of the site with this site number, in the system configuration's channel plans."""
+    def _plan_site(self, s: _Site) -> Optional[dict]:
+        """The site whose control channel this is (its frequency), or else the one with this site number, in the
+        system configuration's channel plans."""
         system = self._system(s)
         info = self._lookup("site", {"system": system, "frequency": s.freq})
         if (info is None or not info.get("channels")) and s.loc:
             info = self._lookup("site", {"system": system, "site": s.loc["site"]})
-        chans = (info or {}).get("channels") or {}
+        return info
+
+    def _plan(self, s: _Site) -> dict[int, float]:
+        """{channel number: Hz}: the channel plan of the site (see _plan_site)."""
+        chans = (self._plan_site(s) or {}).get("channels") or {}
         out = {}
         for n, f in chans.items():
             try:
@@ -517,17 +587,17 @@ class NXDNPlugin(Plugin):
         if not self.host.setting("follow"):
             return "on air"
         if call.freq is None:
-            self._say_once(f"plan{call.channel}", f"channel {call.channel} isn't in the channel plan of {s.name} "
-                           f"({s.freq / 1e6:.4f} MHz): paste the site's frequencies from RadioReference in the "
-                           "Channel plans tab of the NXDN plugin's settings to follow its calls")
+            if call.channel is not None and call.channel not in s.missing:
+                s.missing.add(call.channel)
+                self._site_status(s, time.time())
             return f"channel {call.channel} (not in the channel plan)"
         if not call.group and not self.host.setting("private"):
             return "on air (individual call, not followed)"
         if info and info.get("lockout"):
             return "locked out"
         if not str(self.host.setting("decoder")).strip():
-            self._say_once("nodecoder", "calls are followed but not heard: set the DSD-FME program in the NXDN "
-                                        "plugin's settings to hear them")
+            self._status("voice", "Voice: calls are followed but not heard. Set the DSD-FME program in the "
+                                  "Settings tab to hear them (NXDN voice needs it)")
         label = call.name or (f"TG {call.dest}" if call.group else f"Unit {call.dest}")
         if call.source:
             label += f" ← {call.source}"
@@ -799,13 +869,15 @@ class NXDNPlugin(Plugin):
                 if fh.tell() == 0:
                     w.writerow(header)
                 w.writerow([csv_safe(v) for v in row])
-            self._csv_failed = False
+            if self._csv_failed:
+                self._csv_failed = False
+                self._status("csv", "")
         except (OSError, ValueError) as e:
             self._made_dirs.clear()
             if not self._csv_failed:
                 self._csv_failed = True
-                self.host.message(f"cannot write the CSV {what} ({path}): {e}. Check 'CSV log folder' in the "
-                                  "plugin's settings")
+                self._problem("csv", f"CSV log: cannot write the CSV {what} ({path}): {e}. Check 'CSV log folder' "
+                                     "in the Settings tab")
 
     def _write_csv(self, s: _Site, call: _Call) -> None:
         if not self.host.setting("csv"):
@@ -850,15 +922,17 @@ class NXDNPlugin(Plugin):
         exe, args, baud = key
         if not os.path.isfile(exe):
             self._decoder_failed = time.monotonic()
-            self.host.message(f"DSD-FME program not found: {exe}")
+            self._problem("voice", f"Voice: the DSD-FME program was not found: {exe}. Check 'DSD-FME program' in "
+                                   "the Settings tab")
             return None
         try:
             dec = VoiceDecoder(exe, args, baud, on_audio, self.host.message)
         except (OSError, ValueError) as e:
             self._decoder_failed = time.monotonic()
-            self.host.message(f"cannot start DSD-FME ({exe}): {e}")
+            self._problem("voice", f"Voice: cannot start DSD-FME ({exe}): {e}")
             return None
         dec.key = key
+        self._status("voice", "")
         return dec
 
     def _decoder_for(self, f: _Follow, baud: int) -> Optional[VoiceDecoder]:
@@ -870,7 +944,8 @@ class NXDNPlugin(Plugin):
             _close_later(dec)
             if not dec.alive and not dec.closing:
                 self._decoder_failed = time.monotonic()
-                self.host.message(f"the DSD-FME program stopped; trying again in {DECODER_RETRY_S:.0f} s")
+                self._problem("voice", f"Voice: the DSD-FME program stopped; trying again in "
+                                       f"{DECODER_RETRY_S:.0f} s")
                 return None
         f.decoder = self._new_decoder(key, lambda a, fid=f.fid: self._decoded(fid, a))
         return f.decoder
@@ -910,11 +985,19 @@ class NXDNPlugin(Plugin):
         for s in list(self._sites.values()):
             self._expire_calls(s, now)
             st = s.link.stats()
+            first = False
             if st["syncs"] >= DIAGNOSE_FRAMES and not sum(st["decoded"].values()):
-                self._say_once(f"undecoded:{s.cid}", (
-                    f"{s.name}: {st['syncs']} NXDN frames received, but none of their contents decoded. This "
-                    "decoder hasn't been checked against every system yet: please record the channel (Radio > "
-                    "Record IQ) for a minute and report it (Help > Report a bug)"))
+                first = not s.undecoded
+                if first:
+                    self._say_once(f"undecoded:{s.cid}", (
+                        f"{s.name}: {st['syncs']} NXDN frames received, but none of their contents decoded. This "
+                        "decoder hasn't been checked against every system yet: please record the channel (Radio > "
+                        "Record IQ) for a minute and report it (Help > Report a bug)"))
+                s.undecoded = st["syncs"]
+            elif s.undecoded and sum(st["decoded"].values()):
+                s.undecoded = 0
+            if first or now - s.status_at >= STATUS_REFRESH_S:
+                self._site_status(s, now)
             if s.decoder is not None and now - s.last_traffic > 30.0:
                 _close_later(s.decoder)
                 s.decoder = None

@@ -22,7 +22,7 @@ from typing import Optional
 
 from .api import Plugin, PluginHost
 
-CALLS = ("publish", "alert", "message", "position", "play", "end_follow")
+CALLS = ("publish", "alert", "message", "position", "play", "end_follow", "status")
 
 
 class _ChildHost(PluginHost):
@@ -64,6 +64,9 @@ class _ChildHost(PluginHost):
 
     def end_follow(self, follow_id):
         self._send("end_follow", follow_id)
+
+    def status(self, key, text):
+        self._send("status", str(key), str(text))
 
     def data_dir(self):
         self._dir.mkdir(parents=True, exist_ok=True)

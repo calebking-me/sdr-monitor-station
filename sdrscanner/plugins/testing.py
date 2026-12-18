@@ -91,6 +91,8 @@ class FakeHost(PluginHost):
         self.records: list[dict] = []
         self.alerts: list[str] = []
         self.messages: list[str] = []
+        self.status_lines: dict[str, str] = {}         # what the plugin's tab shows at its top now (host.status)
+        self.statuses: list[tuple[str, str]] = []      # every status call, in order
         self.audio: list[tuple[str, np.ndarray, int]] = []
         self._dir = data_dir
 
@@ -105,6 +107,13 @@ class FakeHost(PluginHost):
 
     def message(self, text):
         self.messages.append(text)
+
+    def status(self, key, text):
+        self.statuses.append((str(key), str(text)))
+        if text:
+            self.status_lines[str(key)] = str(text)
+        else:
+            self.status_lines.pop(str(key), None)
 
     def play(self, channel_id, samples, rate):
         self.audio.append((channel_id, np.asarray(samples), rate))

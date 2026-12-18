@@ -52,6 +52,8 @@ from .voice import OUT_RATE, VoiceDecoder
 RATE = 48_000
 FOLLOW_PREFIX = "follow:"
 MODULATION_SWITCH_S = 2.5          # no frame sync for this long: try the other demodulator ("auto")
+NO_SYNC_S = 10.0                   # no control channel this long after a channel starts: say so in its status
+STATUS_REFRESH_S = 5.0             # a channel's status line is checked this often
 DECODER_RETRY_S = 20.0
 MAX_DECODERS = 6
 VOICE_HOLD_S = 1.0                 # voice channel quiet this long: the follow ends (the call may go on)
@@ -146,6 +148,9 @@ class _Site:
     demod: SymbolDemod
     receiver: FrameReceiver
     c4fm: bool = False
+    status: str = ""                              # its line at the top of the tab, as last shown
+    status_at: float = 0.0
+    created: float = field(default_factory=time.time)
     started: float = 0.0
     last_sync: float = 0.0
     nac: Optional[int] = None
@@ -317,6 +322,8 @@ class P25Plugin(Plugin):
 
     # ------------------------------------------------------------ settings
     def settings_changed(self) -> None:
+        self._status("voice", "")                     # worked out again with the new settings
+        self._no_decoder_said = False
         self._ranges = parse_ranges(self.host.setting("alert_tgs"))
         self._adv = bool(self.host.setting("advanced"))
         for f in list(self._follows.values()):
@@ -364,6 +371,7 @@ class P25Plugin(Plugin):
             s.receiver = FrameReceiver(lambda k, info, cid=cid: self._control_frame(cid, k, info))
             self._sites[cid] = s
             self._apply_modulation(s, reset=True)
+            self._site_status(s, now)
         s.name, s.freq = block.channel_name, block.frequency
         before = s.receiver.syncs
         s.receiver.push(s.demod.push(self._iq(s, block)))
@@ -390,6 +398,7 @@ class P25Plugin(Plugin):
             return
         s = self._sites.pop(channel_id, None)
         if s is not None:
+            self._status(channel_id, "")
             for call in list(s.calls.values()):
                 self._end_call(s, call, time.time())
 
@@ -463,7 +472,46 @@ class P25Plugin(Plugin):
             text += f", NAC {s.nac:03X}"
         if text != s.announced:
             s.announced = text
-            self.host.message(f"{s.name}: {text}")
+            self._site_status(s, time.time())
+
+    # ------------------------------------------------------------ status lines (top of the tab)
+    def _status(self, key: str, text: str) -> None:
+        """A line at the top of the plugin's tab, where the user looks ("" removes it)."""
+        fn = getattr(self.host, "status", None)
+        if fn is not None:
+            try:
+                fn(key, text)
+            except Exception:
+                pass
+        elif text:
+            self.host.message(text)                   # programs before 0.9.6: in Messages
+
+    def _problem(self, key: str, text: str) -> None:
+        """Something the user must fix: on the tab until it's fixed, and in Messages to keep."""
+        self._status(key, text)
+        self.host.message(text)
+
+    def _site_status(self, s: _Site, now: float) -> None:
+        """A control channel's line: found or not, its system and site, the system configuration it uses."""
+        s.status_at = now
+        mod = "C4FM" if s.c4fm else "CQPSK"
+        if not s.receiver.syncs:
+            text = (f"looking for the control channel ({mod})…" if now - s.created < NO_SYNC_S else
+                    "no P25 control channel found yet: check the frequency, the signal and 'Control channel "
+                    "modulation' (Settings tab)")
+        else:
+            text = f"P25 control channel ({mod})"
+            if s.announced:
+                text += f", {s.announced}"
+            conf = self._lookup("system", {"frequency": s.freq, "sysid": s.sysid, "rfss": s.rfss, "site": s.site})
+            if conf and conf.get("name"):
+                text += f". System configuration: {conf['name']}"
+            if s.last_sync and now - s.last_sync > NO_SYNC_S:
+                text += f". No control channel frames for {now - s.last_sync:.0f} s"
+        line = f"{s.name} ({s.freq / 1e6:.4f} MHz): {text}"
+        if line != s.status:
+            s.status = line
+            self._status(s.cid, line)
 
     def _system(self, s: _Site) -> Optional[str]:
         """The id of the user's system configuration this control channel belongs to (its talkgroups and
@@ -730,8 +778,8 @@ class P25Plugin(Plugin):
         decoder = str(self.host.setting("decoder")).strip()
         if not decoder and not self._no_decoder_said:
             self._no_decoder_said = True
-            self.host.message("calls are followed but not heard: set the DSD-FME program in the P25 trunking "
-                              "plugin's settings to hear them")
+            self._status("voice", "Voice: calls are followed but not heard. Set the DSD-FME program in the "
+                                  "Settings tab to hear them (P25 voice needs it)")
         # Phase 2: another call may already be on this carrier's other slot.
         for f in self._follows.values():
             if abs(f.freq - call.freq) < 1 and f.site_cid == s.cid:
@@ -886,15 +934,17 @@ class P25Plugin(Plugin):
                        "" if call.slot is None else call.slot + 1, "group" if call.group else "private",
                        "yes" if call.encrypted else "no", "yes" if call.emergency else "no", call.status)
                 w.writerow([csv_safe(v) for v in row])
-            self._csv_failed = False
+            if self._csv_failed:
+                self._csv_failed = False
+                self._status("csv", "")
         except (OSError, ValueError) as e:
             self._made_dirs.clear()
             if not self._csv_failed:
                 self._csv_failed = True
                 where = f" ({path})" if path is not None else ""
-                self.host.message(f"cannot write the CSV call log{where}: {e}. Check 'CSV log folder' in the "
-                                  "plugin's settings (a local folder you can write to); calls are still listed "
-                                  "in the tab, and Export CSV saves them")
+                self._problem("csv", f"CSV log: cannot write the CSV call log{where}: {e}. Check 'CSV log folder' "
+                                     "in the Settings tab (a local folder you can write to); calls are still "
+                                     "listed in the tab, and Export CSV saves them")
 
     def _write_event_csv(self, s: _Site, event: str, e: dict, freq: Optional[float], name: str, now: float) -> None:
         if not self.host.setting("csv"):
@@ -920,7 +970,7 @@ class P25Plugin(Plugin):
             if not self._csv_failed:
                 self._csv_failed = True
                 where = f" ({path})" if path is not None else ""
-                self.host.message(f"cannot write the CSV event log{where}: {err}")
+                self._problem("csv", f"CSV log: cannot write the CSV event log{where}: {err}")
 
     # ------------------------------------------------------------ voice channels
     def _voice_block(self, f: _Follow, block: ChannelBlock, now: float) -> None:
@@ -1014,8 +1064,8 @@ class P25Plugin(Plugin):
             _close_later(dec)
             if not dec.alive and not dec.closing:
                 self._decoder_failed = time.monotonic()
-                self.host.message("the DSD-FME program stopped; trying again in "
-                                  f"{DECODER_RETRY_S:.0f} s")
+                self._problem("voice", f"Voice: the DSD-FME program stopped; trying again in "
+                                       f"{DECODER_RETRY_S:.0f} s")
                 return None
         if key is None or time.monotonic() - self._decoder_failed < DECODER_RETRY_S:
             return None
@@ -1031,16 +1081,18 @@ class P25Plugin(Plugin):
         exe, args, phase, p2 = key
         if not os.path.isfile(exe):
             self._decoder_failed = time.monotonic()
-            self.host.message(f"DSD-FME program not found: {exe}")
+            self._problem("voice", f"Voice: the DSD-FME program was not found: {exe}. Check 'DSD-FME program' in "
+                                   "the Settings tab")
             return None
         try:
             f.decoder = VoiceDecoder(exe, args, phase, p2, lambda a, fid=f.fid: self._decoded(fid, a),
                                      self.host.message)
         except (OSError, ValueError) as e:
             self._decoder_failed = time.monotonic()
-            self.host.message(f"cannot start DSD-FME ({exe}): {e}")
+            self._problem("voice", f"Voice: cannot start DSD-FME ({exe}): {e}")
             return None
         f.decoder.key = key
+        self._status("voice", "")
         return f.decoder
 
     def _decoded(self, fid: str, a: np.ndarray) -> None:
@@ -1083,6 +1135,9 @@ class P25Plugin(Plugin):
     def _housekeeping(self, now: float) -> None:
         for s in list(self._sites.values()):
             self._expire_calls(s, now)
+            found_now = s.receiver.syncs and "P25 control channel" not in s.status
+            if found_now or now - s.status_at >= STATUS_REFRESH_S:
+                self._site_status(s, now)
         if self._idle:
             keep = []
             for item in self._idle:

@@ -106,6 +106,7 @@ class MainWindow(QMainWindow):
         # Plugins: the user's plugin folder and settings only for a real session (not tests / self-test).
         self.plugins = plugins if plugins is not None else self._make_plugins(persist_view)
         self._plugin_tabs: dict[str, QWidget] = {}
+        self._status_seen: dict[str, tuple] = {}        # plugin id -> (status version, panel) shown
         self._plugin_beep = 0.0
         ChannelStrip.decoder_name = staticmethod(self.plugins.name_of)
         self.engine = Engine(config)
@@ -2487,6 +2488,13 @@ class MainWindow(QMainWindow):
             if records:
                 try:
                     panel.add_records(records)
+                except Exception as e:
+                    self.messages.appendPlainText(f"Plugin {pm.name_of(pid)}: its panel failed: {e}")
+            seq, lines = pm.status_of(pid)
+            if self._status_seen.get(pid) != (seq, id(panel)) and hasattr(panel, "set_status"):
+                self._status_seen[pid] = (seq, id(panel))
+                try:
+                    panel.set_status(lines)
                 except Exception as e:
                     self.messages.appendPlainText(f"Plugin {pm.name_of(pid)}: its panel failed: {e}")
 

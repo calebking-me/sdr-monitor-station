@@ -39,6 +39,14 @@ Change them in *Plugins → Plugins… → Settings…*. They are kept per user 
 | Advanced: messages not decoded | off | Other messages as hex, for study |
 | Wrap long text in the table | off | Long messages wrap onto several lines instead of being cut off at the column edge |
 
+## Status at the top of the tab
+
+A line for each control channel says whether it has been found yet (and with which modulation), then
+the system, WACN, RFSS, site (with its name from the Sites tab) and NAC, and the system configuration
+it uses; it notes when the control channel goes quiet. Further lines say why calls are silent (no
+DSD-FME program, not found, stopped) or that the CSV log can't be written; those problems also go to
+*Messages*.
+
 ## Talkgroups, sites and systems
 
 The settings dialog has more tabs than *Settings*:

@@ -12,7 +12,7 @@ import html
 import os
 from typing import Callable, Optional
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QPainterPath, QPalette, QPen, QTextCharFormat, QTextCursor, QTextDocument, QTextOption,
 )
@@ -202,11 +202,35 @@ class RecordTable(QWidget):
         row.addWidget(self.count)
         row.addWidget(clear)
         row.addWidget(export)
+        # The plugin's status lines (host.status): what each channel is, what it found, what is missing.
+        self.status = QLabel()
+        self.status.setObjectName("pluginStatus")
+        self.status.setTextFormat(Qt.PlainText)
+        self.status.setWordWrap(True)
+        self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.status.setVisible(False)
+        self._style_status()
         lay = QVBoxLayout(self)
         lay.setContentsMargins(2, 2, 2, 2)
+        lay.addWidget(self.status)
         lay.addLayout(row)
         lay.addWidget(self.table)
         self._sized = False
+
+    def _style_status(self) -> None:
+        t = palette.tokens()
+        self.status.setStyleSheet(f"QLabel#pluginStatus {{ background: {t['alt']}; color: {t['text']}; "
+                                  f"border-left: 3px solid {t['highlight']}; padding: 4px 8px; }}")
+
+    def set_status(self, lines: list[str]) -> None:
+        """The plugin's status lines at the top of its tab (hidden when there are none)."""
+        self.status.setText("\n".join(lines))
+        self.status.setVisible(bool(lines))
+
+    def changeEvent(self, e) -> None:
+        if e.type() == QEvent.PaletteChange:
+            self._style_status()                    # light / dark or another theme
+        super().changeEvent(e)
 
     def add_records(self, records: list[dict]) -> None:
         if not records:

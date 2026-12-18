@@ -41,7 +41,8 @@ download something, and may fill in the setting); 5 (0.9.6) adds
 Plugin.visible_columns() (which columns of its table to show with the current
 settings; users can also hide columns themselves, right-click the column titles),
 Plugin.trunking (the program's talkgroup, site and system-configuration tabs in
-the plugin's settings), host.follow(system=...) and the "system" lookup.
+the plugin's settings), host.follow(system=...), the "system" lookup and
+host.status() (status lines at the top of the plugin's tab).
 A plugin sets `api_version` to the version it needs; newer than this program's
 API_VERSION and it isn't loaded.
 """
@@ -222,6 +223,13 @@ class PluginHost:
 
     def end_follow(self, follow_id: str) -> None:
         raise NotImplementedError
+
+    # API 5, program 0.9.6 (check with getattr: older programs don't have it)
+    def status(self, key: str, text: str) -> None:
+        """A status line at the top of the plugin's tab, where the user looks: what a channel turned out
+        to be, the system it found, what is missing. One line per `key` (e.g. a channel id), replaced by
+        the next call with the same key; "" removes it. Not logged: message() is for events to keep."""
+        return None
 
     # API 3, program 0.9.0 (check with getattr: older programs don't have it)
     def lookup(self, kind: str, key: Any) -> Optional[dict]:

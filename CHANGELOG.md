@@ -43,7 +43,8 @@ the [README](README.md) describes the program as it is now.
 - **Plugin API 5:** `Plugin.visible_columns()` picks the columns to show for the
   current settings; `Plugin.trunking` adds the program's trunking tabs to a
   plugin's settings, with `lookup("system", …)`, talkgroup and site lookups per
-  system, and `follow(…, system=…)`.
+  system, and `follow(…, system=…)`; `host.status()` sets status lines at the
+  top of the plugin's tab.
 - **System configurations for trunking.** *Radio → Talkgroups & trunking* moved to
   tabs in the settings of the *P25 trunking*, *NXDN* and *DMR* decoders
   (*Plugins → Plugins… → Settings…*): *Systems*, *Talkgroups*, *Sites* (NXDN:
@@ -61,6 +62,12 @@ the [README](README.md) describes the program as it is now.
   channel) or a whole site table. Each control channel uses its own site's plan.
 - A talkgroup missing from the list is no longer followed when *Follow unknown
   talkgroups* is off and *Add talkgroups not in the list* is off too.
+- **Decoder status on its tab.** *NXDN* and *P25 trunking* show their status at the
+  top of their tab instead of in *Messages*: what each channel is (looking for
+  frames, NXDN48 control channel, P25 control channel and its modulation), the
+  system, site and RAN or NAC, the channel plan or system configuration in use,
+  and what is missing (channels not in the plan, the DSD-FME program). Problems
+  still go to *Messages* too. Plugins set these lines with `host.status()`.
 - Fix: in plugin settings, apostrophes and some other characters in the help
   text showed as codes ("can&#x27;t" instead of "can't").
 - Fix: on a channel with a CTCSS tone or DCS code, a transmission with the right

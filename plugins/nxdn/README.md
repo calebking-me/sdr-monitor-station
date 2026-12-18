@@ -17,8 +17,9 @@ It is modelled on the P25 trunking plugin and works the same way.
 
 1. **Add a channel** on the system's control channel, or on a conventional NXDN channel: FM, with a
    **6.25 kHz** bandwidth for NXDN48 / NEXEDGE 4800 or **12.5 kHz** for NXDN96. Attach *NXDN* to it
-   (channel dialog → *Decoders*). The plugin finds out which kind it is: *Messages* says e.g.
-   "NXDN48 control channel", then the system, site and RAN once they are decoded.
+   (channel dialog → *Decoders*). The plugin finds out which kind it is: the top of its tab says e.g.
+   "CC (453.4000 MHz): NXDN48 control channel", then the system, site and RAN once they are decoded,
+   the channel plan it uses, and what is missing.
 2. **Channel plan** (trunked systems). Type-C control channels send channel *numbers*, not
    frequencies: the radios are programmed with the frequencies, and so must the plugin be. In
    *Plugins → Plugins… → NXDN → Settings…*, *Channel plans* tab, press *Paste from RadioReference…*
@@ -32,7 +33,7 @@ It is modelled on the P25 trunking plugin and works the same way.
    or a range `1-40=451.0125/6.25` (channel 1 at 451.0125 MHz, then every 6.25 kHz). Double-click
    a site to correct its numbers. Each control channel uses the plan of the site it belongs to
    (the one whose control channel it is); a call on a channel that isn't in the plan is listed
-   with its number and not followed, and *Messages* says so. *Add control channels* adds a channel
+   with its number and not followed, and the top of the tab lists the missing numbers. *Add control channels* adds a channel
    for the selected sites' control channels.
 3. **Talkgroups and systems.** The *Talkgroups* tab holds talkgroup lists (names, priority, record,
    alert, lock-out...): paste the system's talkgroup table from RadioReference or import a CSV,
@@ -77,6 +78,12 @@ a shared profile); the talkgroups, channel plans and systems are kept in the pro
 
 ## What it shows
 
+At the top of the tab, a line for each channel the plugin decodes says what it is (looking for frames,
+NXDN48 or NXDN96, control channel or conventional), the system, site and RAN, the channel plan it uses
+(or that it has none) and the channel numbers granted that aren't in the plan. Another line says why
+calls are silent (no DSD-FME program, not found, stopped) and one appears if the CSV log can't be
+written. Problems also go to *Messages*, to keep.
+
 Each call has a row: when it started, the site (system-site), the talkgroup (or, for an individual
 call, the unit called) and its name from the *Talkgroups* tab, the calling unit's ID, the
 frequency, group or individual (conventional calls are marked so), emergency and encryption flags,
@@ -109,7 +116,7 @@ titles to hide single columns.
 The decoding follows the NXDN Common Air Interface as described in its specification. It has been
 tested end to end with synthetic NXDN signals (both rates, with noise, frequency offset and timing
 error, through the demodulator, the frame layer and the plugin), but **not yet with off-air
-recordings**. If frames are found but nothing decodes, *Messages* says so: please record the channel
+recordings**. If frames are found but nothing decodes, the tab and *Messages* say so: please record the channel
 for a minute (*Radio → Record IQ*) and report it (*Help → Report a bug*), so the decoding can be
 checked against it. Not decoded: Type-D (IDAS) trunking, direct frequency assignment (DFA) messages,
 data calls' contents, talker aliases. Nothing is ever decrypted.
